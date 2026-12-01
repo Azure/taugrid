@@ -28,6 +28,6 @@ dependencies:
     repository: oci://mcr.microsoft.com/aks/ai-runtime/helm
     condition: components.taugridCore.enabled
   - name: gpu-monitoring
-    version: 0.1.9
+    version: 0.1.10
     repository: oci://mcr.microsoft.com/aks/ai-runtime/helm
     condition: components.gpuMonitoring.enabled,components.tauCoreController.enabled
