@@ -73,8 +73,8 @@ The coordinator performs this order:
 1. Resolve the annotated tag to one exact `main` SHA and derive `X.Y.Z`.
 2. Build the allowlisted CLI, SDK, installer, license, checksum, image, and
    chart artifact set from that SHA.
-3. Queue the four protected image publishers with the exact source identity,
-   stable version, and `forcePublish=false`.
+3. Build and publish all four coordinated image indexes directly in the single
+   protected coordinator with the exact source identity and stable version.
 4. Queue the protected chart publisher with the interface below.
 5. Run the public verifier in `--artifacts-only` mode and verify the image
    indexes and chart packages, including architectures, source revision, chart
@@ -177,7 +177,12 @@ not run it from an ordinary developer session.
 ## Recovery
 
 Retries must use the same tag, source SHA, version, protected control revision,
-publisher definitions, and exact asset allowlist. A retry may reuse only:
+publisher definitions, and exact asset allowlist. New publication starts only
+from the current protected `main` revision. If `main` advances after partial
+chart publication, the protected chart publisher accepts the original
+protected-main ancestor only after it verifies the existing coordinated chart
+for that release and preflights every already-published chart package and
+digest before pushing another package. A retry may reuse only:
 
 - an image index with the exact source revision and required architectures;
 - a chart package with matching version, source tree, and revision provenance;

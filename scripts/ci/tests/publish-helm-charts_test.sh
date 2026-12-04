@@ -80,6 +80,8 @@ EOF
 for chart in tau-core-controller gpu-monitoring taugrid-core adx-mon taugrid; do
   write_chart "$chart"
 done
+mkdir -p "${SOURCE_ROOT}/charts/adx-mon/charts"
+touch "${SOURCE_ROOT}/charts/adx-mon/charts/kube-state-metrics-8.5.0.tgz"
 cat >"${SOURCE_ROOT}/charts/taugrid/tests/scripts_test.sh" <<EOF
 #!/usr/bin/env bash
 touch "${MALICIOUS_SENTINEL}"
@@ -120,7 +122,13 @@ case "$1 $2" in
     version=$(awk '$1 == "version:" {print $2}' "$2/Chart.yaml")
     tar -czf "${4}/${name}-${version}.tgz" -C "$(dirname "$2")" "$name"
     ;;
-  "repo "*|"dependency build"|"lint "*|"template "*)
+  "dependency build")
+    if [[ "${3##*/}" == "adx-mon" ]]; then
+      rm -f "$3/charts/kube-state-metrics-8.5.0.tgz"
+      touch "$3/charts/kube-state-metrics-8.8.0.tgz"
+    fi
+    ;;
+  "repo "*|"lint "*|"template "*)
     ;;
   *)
     echo "unexpected helm command: $*" >&2
@@ -202,12 +210,30 @@ RELEASE_SOURCE_COMMIT=$(git -C "$SOURCE_ROOT" rev-parse HEAD)
   fail "package must seal release metadata"
 [[ ! -e "$MALICIOUS_SENTINEL" ]] ||
   fail "release-selected chart scripts must not execute"
+[[ -f "${SOURCE_ROOT}/charts/adx-mon/charts/kube-state-metrics-8.5.0.tgz" ]] ||
+  fail "dependency build mutated the tagged checkout"
+[[ ! -e "${SOURCE_ROOT}/charts/adx-mon/charts/kube-state-metrics-8.8.0.tgz" ]] ||
+  fail "dependency build wrote into the tagged checkout"
+[[ -z "$(git -C "$SOURCE_ROOT" status --porcelain --untracked-files=all -- charts)" ]] ||
+  fail "packaging left the tagged checkout dirty"
 rm -rf "$SOURCE_ROOT"
 unset TAUGRID_SOURCE_ROOT
 
 run_publish() {
   "${CONTROL_ROOT}/scripts/ci/publish-helm-charts.sh" publish "$PACKAGE_DIR"
 }
+
+: >"$COMMAND_LOG"
+export REQUIRE_EXISTING_RELEASE=true
+export FAKE_UNPUBLISHED_CHART=tau-core-controller
+if retry_without_product_output=$(run_publish 2>&1); then
+  fail "historical-control retry without an existing coordinated chart unexpectedly published"
+fi
+unset FAKE_UNPUBLISHED_CHART
+unset REQUIRE_EXISTING_RELEASE
+assert_output_contains "$retry_without_product_output" \
+  "Historical-control retry requires an existing tau-core-controller release chart."
+assert_log_excludes "helm push"
 
 : >"$COMMAND_LOG"
 existing_output=$(run_publish)
@@ -270,6 +296,45 @@ from pathlib import Path
 import re
 import tarfile
 
+path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "taugrid-0.3.0.tgz"
+with tarfile.open(path) as archive:
+    members = []
+    for member in archive:
+        content = archive.extractfile(member).read() if member.isfile() else None
+        if member.name == "taugrid/Chart.yaml":
+            content, replacements = re.subn(
+                rb'(org\.opencontainers\.image\.revision:[ \t]*")[0-9a-f]{40}(")',
+                rb"\g<1>" + b"e" * 40 + rb"\g<2>",
+                content,
+                count=1,
+            )
+            if replacements != 1:
+                raise SystemExit("release revision annotation not found")
+            member.size = len(content)
+        members.append((member, content))
+with tarfile.open(path, "w:gz") as archive:
+    for member, content in members:
+        archive.addfile(member, io.BytesIO(content) if content is not None else None)
+PY
+: >"$COMMAND_LOG"
+export REQUIRE_EXISTING_RELEASE=true
+export FAKE_UNPUBLISHED_CHART=gpu-monitoring
+if preflight_conflict_output=$(run_publish 2>&1); then
+  fail "retry published before detecting a later immutable conflict"
+fi
+unset FAKE_UNPUBLISHED_CHART
+unset REQUIRE_EXISTING_RELEASE
+assert_output_contains "$preflight_conflict_output" "chart release provenance mismatch"
+assert_log_excludes "helm push"
+cp "${PACKAGE_DIR}/taugrid-0.3.0.tgz" "${REMOTE_PACKAGE_DIR}/"
+
+python3 - <<'PY'
+import io
+import os
+from pathlib import Path
+import re
+import tarfile
+
 path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "gpu-monitoring-0.3.0.tgz"
 with tarfile.open(path) as archive:
     members = []
@@ -290,6 +355,7 @@ with tarfile.open(path, "w:gz") as archive:
     for member, content in members:
         archive.addfile(member, io.BytesIO(content) if content is not None else None)
 PY
+: >"$COMMAND_LOG"
 independent_output=$(run_publish)
 assert_output_contains "$independent_output" \
   "Chart gpu-monitoring:0.3.0 already exists with matching source provenance; reusing."

@@ -55,8 +55,12 @@ grep -Fq 'verify_protected_chart_packages.py' \
   fail "the publisher must verify sealed packages without a source checkout"
 grep -Fq 'test "$release_version" = "${release_tag#v}"' "$PUBLISHER" ||
   fail "release tag and version must agree"
-grep -Fq 'rev-parse origin/main^{commit}' "$PUBLISHER" ||
-  fail "publisher control must execute from current protected main"
+grep -Fq 'merge-base --is-ancestor' "$PUBLISHER" ||
+  fail "publisher control must be a protected-main commit"
+grep -Fq 'REQUIRE_EXISTING_RELEASE' "$PUBLISHER" ||
+  fail "historical protected control must require an existing release"
+grep -Fq 'task.setvariable variable=REQUIRE_EXISTING_RELEASE' "$PUBLISHER" ||
+  fail "retry mode must be derived by protected control"
 grep -Fq 'persistCredentials: false' "$PUBLISHER" ||
   fail "publisher checkouts must not persist repository credentials"
 

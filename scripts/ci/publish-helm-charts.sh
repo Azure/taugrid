@@ -10,6 +10,7 @@ readonly RELEASE_TAG="${RELEASE_TAG:-}"
 readonly RELEASE_SOURCE_COMMIT="${RELEASE_SOURCE_COMMIT:-}"
 readonly RELEASE_VERSION="${RELEASE_VERSION:-}"
 readonly PUBLICATION_STATUS_PATH="${PUBLICATION_STATUS_PATH:-}"
+readonly REQUIRE_EXISTING_RELEASE="${REQUIRE_EXISTING_RELEASE:-false}"
 CONTROL_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly CONTROL_ROOT
 SOURCE_ROOT="$(cd -- "${TAUGRID_SOURCE_ROOT:-$CONTROL_ROOT}" && pwd)"
@@ -45,10 +46,16 @@ require_release() {
     echo "RELEASE_TAG and RELEASE_VERSION must agree." >&2
     return 2
   }
+  [[ "$REQUIRE_EXISTING_RELEASE" == "true" ||
+    "$REQUIRE_EXISTING_RELEASE" == "false" ]] || {
+    echo "REQUIRE_EXISTING_RELEASE must be true or false." >&2
+    return 2
+  }
 }
 
 package_charts() {
   local output_dir="$1"
+  local build_charts_dir
   require_release
   mkdir -p "$output_dir"
   output_dir="$(cd -- "$output_dir" && pwd)"
@@ -61,6 +68,10 @@ package_charts() {
     echo "Release chart sources must not contain symbolic links." >&2
     return 1
   fi
+  WORK_ROOT=$(mktemp -d)
+  trap cleanup_work_root EXIT
+  build_charts_dir="${WORK_ROOT}/charts"
+  cp -R "${SOURCE_ROOT}/charts" "$build_charts_dir"
 
   helm repo add \
     prometheus-community \
@@ -69,7 +80,7 @@ package_charts() {
   helm repo update prometheus-community
 
   for chart in "${CHARTS[@]}"; do
-    local chart_path="${SOURCE_ROOT}/charts/${chart}"
+    local chart_path="${build_charts_dir}/${chart}"
     echo "Validating ${chart_path}"
     if [[ "$chart" == "taugrid" ]]; then
       "${CONTROL_ROOT}/scripts/ci/vendor-taugrid-dependencies.sh" "$chart_path"
@@ -87,6 +98,7 @@ package_charts() {
 
   (
     cd "$SOURCE_ROOT"
+    python3 "${CONTROL_ROOT}/scripts/ci/release_artifacts.py" validate-source
     python3 "${CONTROL_ROOT}/scripts/ci/release_artifacts.py" seal "$output_dir"
   )
 }
@@ -245,6 +257,7 @@ publish_charts() {
   WORK_ROOT=$(mktemp -d)
   trap cleanup_work_root EXIT
   : >"${WORK_ROOT}/publication.tsv"
+  : >"${WORK_ROOT}/existing.tsv"
 
   ensure_registry_login() {
     if [[ "$registry_logged_in" == false ]]; then
@@ -255,34 +268,63 @@ publish_charts() {
 
   for chart in "${CHARTS[@]}"; do
     local chart_version
-    local archive
     local digest
     local repository
     local tags
     local verified_digest
 
     chart_version=$(chart_version "$package_dir" "$chart")
-    archive="${package_dir}/${chart}-${chart_version}.tgz"
     repository="${REPOSITORY_NAME}/helm/${chart}"
     tags=$(repository_tags "$repository")
 
-    if grep -Fxq "$chart_version" <<<"$tags"; then
-      digest=$(repository_digest "$repository" "$chart_version")
-      mkdir -p "${WORK_ROOT}/${chart}-existing"
-      ensure_registry_login
-      helm pull \
-        "oci://${ACR_NAME}.azurecr.io/${repository}" \
-        --version "$chart_version" \
-        --destination "${WORK_ROOT}/${chart}-existing"
-      verify_archive \
-        "$package_dir" \
-        "$chart" \
-        "${WORK_ROOT}/${chart}-existing/${chart}-${chart_version}.tgz"
-      verified_digest=$(repository_digest "$repository" "$chart_version")
-      if [[ "$verified_digest" != "$digest" ]]; then
-        echo "Immutable chart tag changed during verification: ${chart}:${chart_version}." >&2
-        return 1
-      fi
+    if ! grep -Fxq "$chart_version" <<<"$tags"; then
+      continue
+    fi
+
+    digest=$(repository_digest "$repository" "$chart_version")
+    mkdir -p "${WORK_ROOT}/${chart}-existing"
+    ensure_registry_login
+    helm pull \
+      "oci://${ACR_NAME}.azurecr.io/${repository}" \
+      --version "$chart_version" \
+      --destination "${WORK_ROOT}/${chart}-existing"
+    verify_archive \
+      "$package_dir" \
+      "$chart" \
+      "${WORK_ROOT}/${chart}-existing/${chart}-${chart_version}.tgz"
+    verified_digest=$(repository_digest "$repository" "$chart_version")
+    if [[ "$verified_digest" != "$digest" ]]; then
+      echo "Immutable chart tag changed during verification: ${chart}:${chart_version}." >&2
+      return 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' \
+      "$chart" "$chart_version" "$repository" "$digest" \
+      >>"${WORK_ROOT}/existing.tsv"
+  done
+
+  if [[ "$REQUIRE_EXISTING_RELEASE" == "true" ]] &&
+    ! grep -Fq $'tau-core-controller\t' "${WORK_ROOT}/existing.tsv"; then
+    echo "Historical-control retry requires an existing tau-core-controller release chart." >&2
+    return 1
+  fi
+
+  for chart in "${CHARTS[@]}"; do
+    local chart_version
+    local archive
+    local digest
+    local existing_record
+    local repository
+    local verified_digest
+
+    chart_version=$(chart_version "$package_dir" "$chart")
+    archive="${package_dir}/${chart}-${chart_version}.tgz"
+    repository="${REPOSITORY_NAME}/helm/${chart}"
+    existing_record=$(
+      awk -F '\t' -v chart="$chart" '$1 == chart { print; exit }' \
+        "${WORK_ROOT}/existing.tsv"
+    )
+    if [[ -n "$existing_record" ]]; then
+      IFS=$'\t' read -r _ _ _ digest <<<"$existing_record"
       record_publication "$chart" "$chart_version" "$repository" "$digest" true
       echo "Chart ${chart}:${chart_version} already exists with matching source provenance; reusing."
       continue
