@@ -184,7 +184,9 @@ if [[ "$1 $2 $3" == "acr repository show" ]]; then
     count=$(cat "$AUTHORIZATION_QUERY_COUNT")
     count=$((count + 1))
     printf '%s\n' "$count" >"$AUTHORIZATION_QUERY_COUNT"
-    if [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
+    if [[ "${FAKE_BAD_AUTHORIZATION_ANNOTATION:-}" == "true" ]]; then
+      echo "$AUTHORIZATION_BAD_ANNOTATION_DIGEST"
+    elif [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
       echo "$AUTHORIZATION_CHANGED_DIGEST"
     else
       echo "$AUTHORIZATION_DIGEST"
@@ -208,7 +210,10 @@ printf 'docker %s\n' "$*" >>"$COMMAND_LOG"
 raw="$AUTHORIZATION_RAW"
 digest="$AUTHORIZATION_DIGEST"
 count=$(cat "$AUTHORIZATION_QUERY_COUNT")
-if [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
+if [[ "${FAKE_BAD_AUTHORIZATION_ANNOTATION:-}" == "true" ]]; then
+  raw="$AUTHORIZATION_BAD_ANNOTATION_RAW"
+  digest="$AUTHORIZATION_BAD_ANNOTATION_DIGEST"
+elif [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
   raw="$AUTHORIZATION_CHANGED_RAW"
   digest="$AUTHORIZATION_CHANGED_DIGEST"
 fi
@@ -217,12 +222,8 @@ if [[ "$*" == *" --raw" ]]; then
   exit 0
 fi
 if [[ "$*" == *" --format "* ]]; then
-  control="$RELEASE_CONTROL_COMMIT"
-  if [[ "${FAKE_BAD_AUTHORIZATION_ANNOTATION:-}" == "true" ]]; then
-    control=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
-  fi
   printf '{"digest":"%s","annotations":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s","org.taugrid.release.chart-control":"%s","org.taugrid.release.authorization-schema":"1"}}' \
-    "$digest" "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION" "$control"
+    "$digest" "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION" "$RELEASE_CONTROL_COMMIT"
   exit 0
 fi
 exit 64
@@ -234,12 +235,6 @@ export PACKAGE_DIR
 export ACR_NAME=testacr
 export RELEASE_CONTROL_COMMIT=ffffffffffffffffffffffffffffffffffffffff
 export AUTHORIZATION_QUERY_COUNT="${TEST_ROOT}/authorization-query-count"
-export AUTHORIZATION_RAW='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}'
-export AUTHORIZATION_CHANGED_RAW='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}'
-export AUTHORIZATION_DIGEST
-AUTHORIZATION_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_RAW" | shasum -a 256 | awk '{print $1}')"
-export AUTHORIZATION_CHANGED_DIGEST
-AUTHORIZATION_CHANGED_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_CHANGED_RAW" | shasum -a 256 | awk '{print $1}')"
 printf '0\n' >"$AUTHORIZATION_QUERY_COUNT"
 export TAUGRID_SOURCE_ROOT="$SOURCE_ROOT"
 PATH="${TEST_ROOT}/bin:${PATH}"
@@ -266,6 +261,22 @@ rm "${SOURCE_ROOT}/charts/taugrid/control-link"
   git commit --quiet -m "remove symlink"
 )
 RELEASE_SOURCE_COMMIT=$(git -C "$SOURCE_ROOT" rev-parse HEAD)
+
+export AUTHORIZATION_RAW
+AUTHORIZATION_RAW=$(printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[],"annotations":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s","org.taugrid.release.chart-control":"%s","org.taugrid.release.authorization-schema":"1"}}' \
+  "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION" "$RELEASE_CONTROL_COMMIT")
+export AUTHORIZATION_BAD_ANNOTATION_RAW
+AUTHORIZATION_BAD_ANNOTATION_RAW=$(printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[],"annotations":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s","org.taugrid.release.chart-control":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","org.taugrid.release.authorization-schema":"1"}}' \
+  "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION")
+export AUTHORIZATION_CHANGED_RAW
+AUTHORIZATION_CHANGED_RAW=$(printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}],"annotations":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s","org.taugrid.release.chart-control":"%s","org.taugrid.release.authorization-schema":"1"}}' \
+  "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION" "$RELEASE_CONTROL_COMMIT")
+export AUTHORIZATION_DIGEST
+AUTHORIZATION_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_RAW" | shasum -a 256 | awk '{print $1}')"
+export AUTHORIZATION_BAD_ANNOTATION_DIGEST
+AUTHORIZATION_BAD_ANNOTATION_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_BAD_ANNOTATION_RAW" | shasum -a 256 | awk '{print $1}')"
+export AUTHORIZATION_CHANGED_DIGEST
+AUTHORIZATION_CHANGED_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_CHANGED_RAW" | shasum -a 256 | awk '{print $1}')"
 
 "${CONTROL_ROOT}/scripts/ci/publish-helm-charts.sh" package "$PACKAGE_DIR"
 [[ -s "${PACKAGE_DIR}/release-manifest.json" ]] ||

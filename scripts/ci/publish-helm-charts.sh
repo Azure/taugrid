@@ -247,7 +247,6 @@ release_authorization_tag() {
 release_authorization_digest() {
   local authorization_tag
   local digest
-  local manifest_file
   local raw_file
   local reference
   authorization_tag=$(release_authorization_tag)
@@ -267,13 +266,9 @@ release_authorization_digest() {
     return 1
   }
   raw_file="${WORK_ROOT}/release-authorization-raw.json"
-  manifest_file="${WORK_ROOT}/release-authorization-manifest.json"
   docker buildx imagetools inspect "$reference" --raw >"$raw_file"
-  docker buildx imagetools inspect "$reference" \
-    --format '{{json .Manifest}}' >"$manifest_file"
   python3 - \
     "$raw_file" \
-    "$manifest_file" \
     "$digest" \
     "$RELEASE_SOURCE_COMMIT" \
     "$RELEASE_VERSION" \
@@ -283,13 +278,11 @@ import json
 from pathlib import Path
 import sys
 
-raw_path, manifest_path, digest, source, version, control = sys.argv[1:]
+raw_path, digest, source, version, control = sys.argv[1:]
 raw = Path(raw_path).read_bytes()
 if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
     raise SystemExit("protected release authorization raw digest mismatch")
-manifest = json.loads(Path(manifest_path).read_text())
-if manifest.get("digest") != digest:
-    raise SystemExit("protected release authorization manifest digest mismatch")
+manifest = json.loads(raw)
 expected = {
     "org.opencontainers.image.revision": source,
     "org.opencontainers.image.version": version,
