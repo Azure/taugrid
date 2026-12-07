@@ -28,6 +28,8 @@ variables:
     value: public/aks/ai-runtime
   - name: azureServiceConnection
     value: aks ai runtime - prod
+  - name: RELEASE_AUTHORIZATION_REPOSITORY
+    value: unlisted/aks/ai-runtime/release-authorizations
 
 stages:
   - stage: PublishReleaseHelmCharts
@@ -125,12 +127,6 @@ stages:
               test "$control_commit" = "$BUILD_SOURCEVERSION"
               git -C "$(Pipeline.Workspace)/s/control" merge-base --is-ancestor \
                 "$control_commit" origin/main
-              require_existing_release=false
-              if test "$control_commit" != \
-                "$(git -C "$(Pipeline.Workspace)/s/control" rev-parse origin/main^{commit})"; then
-                require_existing_release=true
-              fi
-              echo "##vso[task.setvariable variable=REQUIRE_EXISTING_RELEASE]${require_existing_release}"
             displayName: Revalidate protected control
             env:
               RELEASE_TAG: ${{ parameters.releaseTag }}
@@ -160,8 +156,9 @@ stages:
               RELEASE_TAG: ${{ parameters.releaseTag }}
               RELEASE_SOURCE_COMMIT: ${{ parameters.releaseSourceCommit }}
               RELEASE_VERSION: ${{ parameters.releaseVersion }}
+              RELEASE_CONTROL_COMMIT: $(Build.SourceVersion)
+              RELEASE_AUTHORIZATION_REPOSITORY: $(RELEASE_AUTHORIZATION_REPOSITORY)
               PUBLICATION_STATUS_PATH: $(Build.ArtifactStagingDirectory)/publication/publication.json
-              REQUIRE_EXISTING_RELEASE: $(REQUIRE_EXISTING_RELEASE)
 
           - task: PublishPipelineArtifact@1
             displayName: Publish chart publication status

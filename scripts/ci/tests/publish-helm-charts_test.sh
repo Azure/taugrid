@@ -168,6 +168,29 @@ if [[ "$1 $2 $3" == "acr repository show-tags" ]]; then
   exit 0
 fi
 if [[ "$1 $2 $3" == "acr repository show" ]]; then
+  image=""
+  while [[ "$#" -gt 0 ]]; do
+    if [[ "$1" == "--image" ]]; then
+      image="$2"
+      break
+    fi
+    shift
+  done
+  if [[ "$image" == unlisted/aks/ai-runtime/release-authorizations:* ]]; then
+    if [[ "${FAKE_MISSING_AUTHORIZATION:-}" == "true" ]]; then
+      echo "authorization marker not found" >&2
+      exit 1
+    fi
+    count=$(cat "$AUTHORIZATION_QUERY_COUNT")
+    count=$((count + 1))
+    printf '%s\n' "$count" >"$AUTHORIZATION_QUERY_COUNT"
+    if [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
+      echo "$AUTHORIZATION_CHANGED_DIGEST"
+    else
+      echo "$AUTHORIZATION_DIGEST"
+    fi
+    exit 0
+  fi
   echo "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   exit 0
 fi
@@ -176,9 +199,48 @@ exit 64
 EOF
 chmod +x "${TEST_ROOT}/bin/az"
 
+cat >"${TEST_ROOT}/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+printf 'docker %s\n' "$*" >>"$COMMAND_LOG"
+[[ "$1 $2 $3" == "buildx imagetools inspect" ]] || exit 64
+raw="$AUTHORIZATION_RAW"
+digest="$AUTHORIZATION_DIGEST"
+count=$(cat "$AUTHORIZATION_QUERY_COUNT")
+if [[ "${FAKE_CHANGED_AUTHORIZATION:-}" == "true" && "$count" -gt 1 ]]; then
+  raw="$AUTHORIZATION_CHANGED_RAW"
+  digest="$AUTHORIZATION_CHANGED_DIGEST"
+fi
+if [[ "$*" == *" --raw" ]]; then
+  printf '%s' "$raw"
+  exit 0
+fi
+if [[ "$*" == *" --format "* ]]; then
+  control="$RELEASE_CONTROL_COMMIT"
+  if [[ "${FAKE_BAD_AUTHORIZATION_ANNOTATION:-}" == "true" ]]; then
+    control=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+  fi
+  printf '{"digest":"%s","annotations":{"org.opencontainers.image.revision":"%s","org.opencontainers.image.version":"%s","org.taugrid.release.chart-control":"%s","org.taugrid.release.authorization-schema":"1"}}' \
+    "$digest" "$RELEASE_SOURCE_COMMIT" "$RELEASE_VERSION" "$control"
+  exit 0
+fi
+exit 64
+EOF
+chmod +x "${TEST_ROOT}/bin/docker"
+
 export COMMAND_LOG
 export PACKAGE_DIR
 export ACR_NAME=testacr
+export RELEASE_CONTROL_COMMIT=ffffffffffffffffffffffffffffffffffffffff
+export AUTHORIZATION_QUERY_COUNT="${TEST_ROOT}/authorization-query-count"
+export AUTHORIZATION_RAW='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}'
+export AUTHORIZATION_CHANGED_RAW='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}'
+export AUTHORIZATION_DIGEST
+AUTHORIZATION_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_RAW" | shasum -a 256 | awk '{print $1}')"
+export AUTHORIZATION_CHANGED_DIGEST
+AUTHORIZATION_CHANGED_DIGEST="sha256:$(printf '%s' "$AUTHORIZATION_CHANGED_RAW" | shasum -a 256 | awk '{print $1}')"
+printf '0\n' >"$AUTHORIZATION_QUERY_COUNT"
 export TAUGRID_SOURCE_ROOT="$SOURCE_ROOT"
 PATH="${TEST_ROOT}/bin:${PATH}"
 export PATH
@@ -224,19 +286,46 @@ run_publish() {
 }
 
 : >"$COMMAND_LOG"
-export REQUIRE_EXISTING_RELEASE=true
-export FAKE_UNPUBLISHED_CHART=tau-core-controller
-if retry_without_product_output=$(run_publish 2>&1); then
-  fail "historical-control retry without an existing coordinated chart unexpectedly published"
+export FAKE_MISSING_AUTHORIZATION=true
+if missing_authorization_output=$(run_publish 2>&1); then
+  fail "release without protected authorization unexpectedly published"
 fi
-unset FAKE_UNPUBLISHED_CHART
-unset REQUIRE_EXISTING_RELEASE
-assert_output_contains "$retry_without_product_output" \
-  "Historical-control retry requires an existing tau-core-controller release chart."
+unset FAKE_MISSING_AUTHORIZATION
+assert_output_contains "$missing_authorization_output" \
+  "Protected release authorization is unavailable"
 assert_log_excludes "helm push"
 
 : >"$COMMAND_LOG"
+printf '0\n' >"$AUTHORIZATION_QUERY_COUNT"
+export FAKE_BAD_AUTHORIZATION_ANNOTATION=true
+if bad_authorization_output=$(run_publish 2>&1); then
+  fail "release with mismatched protected authorization unexpectedly published"
+fi
+unset FAKE_BAD_AUTHORIZATION_ANNOTATION
+assert_output_contains "$bad_authorization_output" \
+  "protected release authorization annotation mismatch"
+assert_log_excludes "helm push"
+
+: >"$COMMAND_LOG"
+printf '0\n' >"$AUTHORIZATION_QUERY_COUNT"
+export FAKE_CHANGED_AUTHORIZATION=true
+if changed_authorization_output=$(run_publish 2>&1); then
+  fail "release with a changing protected authorization unexpectedly published"
+fi
+unset FAKE_CHANGED_AUTHORIZATION
+assert_output_contains "$changed_authorization_output" \
+  "Protected release authorization changed during chart publication."
+assert_log_excludes "helm push"
+
+: >"$COMMAND_LOG"
+printf '0\n' >"$AUTHORIZATION_QUERY_COUNT"
 existing_output=$(run_publish)
+expected_authorization_tag=$(
+  printf '%s-%s-%s' \
+    "$RELEASE_VERSION" \
+    "$RELEASE_SOURCE_COMMIT" \
+    "$RELEASE_CONTROL_COMMIT"
+)
 for chart in tau-core-controller gpu-monitoring taugrid-core adx-mon taugrid; do
   assert_output_contains "$existing_output" \
     "Chart ${chart}:0.3.0 already exists with matching source provenance; reusing."
@@ -244,6 +333,10 @@ done
 assert_log_excludes "helm push"
 assert_log_count 5 "helm pull"
 assert_log_count 1 "az acr login"
+assert_log_count 2 \
+  "az acr repository show --name testacr --image unlisted/aks/ai-runtime/release-authorizations:${expected_authorization_tag}"
+assert_log_contains \
+  "unlisted/aks/ai-runtime/release-authorizations:${expected_authorization_tag}"
 
 : >"$COMMAND_LOG"
 export FAKE_UNPUBLISHED_CHART=taugrid
@@ -282,7 +375,7 @@ if lookup_error_output=$(run_publish 2>&1); then
 fi
 unset FAKE_ERROR_CHART
 assert_output_contains "$lookup_error_output" "authorization failed"
-assert_log_excludes "az acr login"
+assert_log_count 1 "az acr login"
 assert_log_excludes "helm push"
 
 : >"$COMMAND_LOG"

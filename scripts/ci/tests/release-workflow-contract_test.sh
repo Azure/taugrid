@@ -8,7 +8,7 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly REPO_ROOT
 readonly PUBLISHER="${REPO_ROOT}/.pipelines/publish-helm-charts.yml"
 readonly READINESS_PIPELINE="${REPO_ROOT}/.github/workflows/release-ready.yaml"
-readonly LEGACY_RELEASE="${REPO_ROOT}/.github/workflows/release-tau.yaml"
+readonly ASSET_BUILD="${REPO_ROOT}/.github/workflows/release-tau.yaml"
 
 fail() {
   echo "release publisher contract test failed: $*" >&2
@@ -57,10 +57,10 @@ grep -Fq 'test "$release_version" = "${release_tag#v}"' "$PUBLISHER" ||
   fail "release tag and version must agree"
 grep -Fq 'merge-base --is-ancestor' "$PUBLISHER" ||
   fail "publisher control must be a protected-main commit"
-grep -Fq 'REQUIRE_EXISTING_RELEASE' "$PUBLISHER" ||
-  fail "historical protected control must require an existing release"
-grep -Fq 'task.setvariable variable=REQUIRE_EXISTING_RELEASE' "$PUBLISHER" ||
-  fail "retry mode must be derived by protected control"
+grep -Fq 'RELEASE_CONTROL_COMMIT: $(Build.SourceVersion)' "$PUBLISHER" ||
+  fail "publisher must bind the release to its protected control SHA"
+grep -Fq 'RELEASE_AUTHORIZATION_REPOSITORY' "$PUBLISHER" ||
+  fail "publisher must verify protected release authorization"
 grep -Fq 'persistCredentials: false' "$PUBLISHER" ||
   fail "publisher checkouts must not persist repository credentials"
 
@@ -132,7 +132,14 @@ if grep -Eq 'AzureCLI@2|azureServiceConnection|az acr login|helm push' \
   "$READINESS_PIPELINE"; then
   fail "public readiness must not receive publication credentials"
 fi
-[[ -e "$LEGACY_RELEASE" ]] ||
-  fail "the supported GitHub release workflow must remain available"
+[[ -e "$ASSET_BUILD" ]] ||
+  fail "the supported GitHub release asset build must remain available"
+if grep -Eq 'contents:[[:space:]]*write|gh (api|release)' \
+  "$ASSET_BUILD"; then
+  fail "standalone release asset builds must not publish a GitHub Release"
+fi
+if grep -Eq '^[[:space:]]+(publish|smoke|smoke-windows):' "$ASSET_BUILD"; then
+  fail "standalone release workflow must remain build-only"
+fi
 
 echo "Release publisher contract tests passed"

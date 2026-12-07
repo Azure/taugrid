@@ -113,9 +113,14 @@ as data, and the job transfers only sealed packages plus
 The credentialed publisher job starts on a fresh worker, checks out only
 protected control, downloads the sealed pipeline artifact, and revalidates the
 manifest, package hashes, chart identities, versions, source trees, and embedded
-revision annotations before registry access. Existing immutable tags are pulled
-and verified before reuse. New packages are pulled back, verified, and compared
-byte-for-byte after publication. On success it publishes the
+revision annotations before registry access. Before the coordinator publishes
+any image, it writes a protected registry authorization bound to the exact tag,
+source SHA, and selected chart-control SHA. The chart publisher verifies that
+authorization before and after immutable-chart preflight, so an advancing
+protected branch cannot strand an already-authorized release or authorize a
+different control revision. Existing immutable tags are pulled and verified
+before reuse. New packages are pulled back, verified, and compared byte-for-byte
+after publication. On success it publishes the
 `taugrid-chart-publication` pipeline artifact containing `publication.json`.
 That document records schema version `1`, the release tag, version, source SHA,
 registry, repository root, and the five chart names, versions, repositories,
@@ -125,6 +130,12 @@ The public readiness pipeline contains no registry credentials or mutation
 tasks. Its `--artifacts-only` mode is the pre-release publication gate; the full
 mode is the post-release completion gate. Neither mode can queue publishers,
 repair artifacts, or replace a release.
+
+The GitHub **Build TauGrid Release Assets** workflow is also read only. It
+reproduces and validates the CLI, SDK, installer, license, and checksum payload
+as short-lived workflow artifacts, but it cannot create, update, or publish a
+GitHub Release. Only the protected coordinator may finalize the verified
+payload after image and chart publication succeeds.
 
 ## Local release checks
 
@@ -178,11 +189,12 @@ not run it from an ordinary developer session.
 
 Retries must use the same tag, source SHA, version, protected control revision,
 publisher definitions, and exact asset allowlist. New publication starts only
-from the current protected `main` revision. If `main` advances after partial
-chart publication, the protected chart publisher accepts the original
-protected-main ancestor only after it verifies the existing coordinated chart
-for that release and preflights every already-published chart package and
-digest before pushing another package. A retry may reuse only:
+from the current protected `main` revision. Before image publication, the
+coordinator records that selection in the protected release authorization. If
+`main` advances, the chart publisher accepts the original protected-main
+ancestor only when that exact authorization remains stable; it also preflights
+every already-published chart package and digest before pushing another
+package. A retry may reuse only:
 
 - an image index with the exact source revision and required architectures;
 - a chart package with matching version, source tree, and revision provenance;

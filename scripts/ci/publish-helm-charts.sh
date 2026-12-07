@@ -9,8 +9,9 @@ readonly REPOSITORY_NAME="${REPOSITORY_NAME:-public/aks/ai-runtime}"
 readonly RELEASE_TAG="${RELEASE_TAG:-}"
 readonly RELEASE_SOURCE_COMMIT="${RELEASE_SOURCE_COMMIT:-}"
 readonly RELEASE_VERSION="${RELEASE_VERSION:-}"
+readonly RELEASE_CONTROL_COMMIT="${RELEASE_CONTROL_COMMIT:-}"
+readonly RELEASE_AUTHORIZATION_REPOSITORY="${RELEASE_AUTHORIZATION_REPOSITORY:-unlisted/aks/ai-runtime/release-authorizations}"
 readonly PUBLICATION_STATUS_PATH="${PUBLICATION_STATUS_PATH:-}"
-readonly REQUIRE_EXISTING_RELEASE="${REQUIRE_EXISTING_RELEASE:-false}"
 CONTROL_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly CONTROL_ROOT
 SOURCE_ROOT="$(cd -- "${TAUGRID_SOURCE_ROOT:-$CONTROL_ROOT}" && pwd)"
@@ -44,11 +45,6 @@ require_release() {
   }
   [[ "$RELEASE_VERSION" == "${RELEASE_TAG#v}" ]] || {
     echo "RELEASE_TAG and RELEASE_VERSION must agree." >&2
-    return 2
-  }
-  [[ "$REQUIRE_EXISTING_RELEASE" == "true" ||
-    "$REQUIRE_EXISTING_RELEASE" == "false" ]] || {
-    echo "REQUIRE_EXISTING_RELEASE must be true or false." >&2
     return 2
   }
 }
@@ -239,8 +235,88 @@ repository_digest() {
     --output tsv
 }
 
+release_authorization_tag() {
+  local tag="${RELEASE_VERSION}-${RELEASE_SOURCE_COMMIT}-${RELEASE_CONTROL_COMMIT}"
+  [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] || {
+    echo "Protected release authorization tag is invalid." >&2
+    return 1
+  }
+  printf '%s\n' "$tag"
+}
+
+release_authorization_digest() {
+  local authorization_tag
+  local digest
+  local manifest_file
+  local raw_file
+  local reference
+  authorization_tag=$(release_authorization_tag)
+  reference="${ACR_NAME}.azurecr.io/${RELEASE_AUTHORIZATION_REPOSITORY}:${authorization_tag}"
+  if ! digest=$(
+    az acr repository show \
+      --name "$ACR_NAME" \
+      --image "${RELEASE_AUTHORIZATION_REPOSITORY}:${authorization_tag}" \
+      --query digest \
+      --output tsv
+  ); then
+    echo "Protected release authorization is unavailable for ${RELEASE_TAG}." >&2
+    return 1
+  fi
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    echo "Protected release authorization returned an invalid digest." >&2
+    return 1
+  }
+  raw_file="${WORK_ROOT}/release-authorization-raw.json"
+  manifest_file="${WORK_ROOT}/release-authorization-manifest.json"
+  docker buildx imagetools inspect "$reference" --raw >"$raw_file"
+  docker buildx imagetools inspect "$reference" \
+    --format '{{json .Manifest}}' >"$manifest_file"
+  python3 - \
+    "$raw_file" \
+    "$manifest_file" \
+    "$digest" \
+    "$RELEASE_SOURCE_COMMIT" \
+    "$RELEASE_VERSION" \
+    "$RELEASE_CONTROL_COMMIT" <<'PY' || return 1
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+raw_path, manifest_path, digest, source, version, control = sys.argv[1:]
+raw = Path(raw_path).read_bytes()
+if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+    raise SystemExit("protected release authorization raw digest mismatch")
+manifest = json.loads(Path(manifest_path).read_text())
+if manifest.get("digest") != digest:
+    raise SystemExit("protected release authorization manifest digest mismatch")
+expected = {
+    "org.opencontainers.image.revision": source,
+    "org.opencontainers.image.version": version,
+    "org.taugrid.release.chart-control": control,
+    "org.taugrid.release.authorization-schema": "1",
+}
+annotations = manifest.get("annotations", {})
+for key, value in expected.items():
+    if annotations.get(key) != value:
+        raise SystemExit(f"protected release authorization annotation mismatch: {key}")
+PY
+  printf '%s\n' "$digest"
+}
+
+verify_release_authorization() {
+  local expected_digest="$1"
+  local digest
+  digest=$(release_authorization_digest)
+  if [[ "$digest" != "$expected_digest" ]]; then
+    echo "Protected release authorization changed during chart publication." >&2
+    return 1
+  fi
+}
+
 publish_charts() {
   local package_dir="$1"
+  local authorization_digest
   local registry_logged_in=false
   require_release
 
@@ -252,6 +328,10 @@ publish_charts() {
     echo "PUBLICATION_STATUS_PATH must be set to publish Helm charts." >&2
     return 2
   fi
+  [[ "$RELEASE_CONTROL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+    echo "RELEASE_CONTROL_COMMIT must be a full lowercase SHA." >&2
+    return 2
+  }
 
   verify_directory "$package_dir"
   WORK_ROOT=$(mktemp -d)
@@ -265,6 +345,9 @@ publish_charts() {
       registry_logged_in=true
     fi
   }
+
+  ensure_registry_login
+  authorization_digest=$(release_authorization_digest)
 
   for chart in "${CHARTS[@]}"; do
     local chart_version
@@ -302,11 +385,7 @@ publish_charts() {
       >>"${WORK_ROOT}/existing.tsv"
   done
 
-  if [[ "$REQUIRE_EXISTING_RELEASE" == "true" ]] &&
-    ! grep -Fq $'tau-core-controller\t' "${WORK_ROOT}/existing.tsv"; then
-    echo "Historical-control retry requires an existing tau-core-controller release chart." >&2
-    return 1
-  fi
+  verify_release_authorization "$authorization_digest"
 
   for chart in "${CHARTS[@]}"; do
     local chart_version
@@ -335,6 +414,7 @@ publish_charts() {
       return 1
     fi
 
+    verify_release_authorization "$authorization_digest"
     ensure_registry_login
     helm push \
       "$archive" \
