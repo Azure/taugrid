@@ -10,8 +10,6 @@ from pathlib import Path
 import re
 import tarfile
 
-CHARTS = ("tau-core-controller", "gpu-monitoring", "taugrid-core", "adx-mon", "taugrid")
-PRODUCT_CHARTS = ("tau-core-controller", "taugrid-core", "taugrid")
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -27,7 +25,7 @@ def load_release_artifacts():
     return module
 
 
-def load_release(directory, commit, version):
+def load_release(directory, commit, version, charts, product_charts):
     if SHA.fullmatch(commit) is None:
         raise ValueError("release source commit must be a full lowercase SHA")
     if STABLE.fullmatch(version) is None:
@@ -37,7 +35,7 @@ def load_release(directory, commit, version):
         raise ValueError("release manifest fields are invalid")
     if manifest["commit"] != commit or manifest["version"] != version:
         raise ValueError("release manifest source or version mismatch")
-    if set(manifest["charts"]) != set(CHARTS):
+    if set(manifest["charts"]) != set(charts):
         raise ValueError("release manifest chart set is invalid")
     for name, chart in manifest["charts"].items():
         if set(chart) != {"version", "source_tree"}:
@@ -46,7 +44,7 @@ def load_release(directory, commit, version):
             raise ValueError(f"release manifest chart version is invalid: {name}")
         if SHA.fullmatch(str(chart["source_tree"])) is None:
             raise ValueError(f"release manifest source tree is invalid: {name}")
-        if name in PRODUCT_CHARTS and chart["version"] != version:
+        if name in product_charts and chart["version"] != version:
             raise ValueError(f"release manifest product version mismatch: {name}")
     expected_packages = {
         f"{name}-{chart['version']}.tgz"
@@ -66,8 +64,8 @@ def load_release(directory, commit, version):
     }
 
 
-def normalized_chart(data, name):
-    if name in PRODUCT_CHARTS:
+def normalized_chart(data, name, product_charts):
+    if name in product_charts:
         return data
     revision = re.compile(
         rb"^  " + re.escape(b"org.opencontainers.image.revision") + rb":.*\n?",
@@ -79,7 +77,7 @@ def normalized_chart(data, name):
     return normalized
 
 
-def archive_contents(path, chart):
+def archive_contents(path, chart, product_charts):
     contents = {}
     with tarfile.open(path, mode="r:gz") as archive:
         for member in archive:
@@ -94,7 +92,7 @@ def archive_contents(path, chart):
             elif member.isfile():
                 data = archive.extractfile(member).read()
                 if member.name == f"{chart}/Chart.yaml":
-                    data = normalized_chart(data, chart)
+                    data = normalized_chart(data, chart, product_charts)
                 contents[member.name] = (
                     "file",
                     member.mode,
@@ -106,17 +104,23 @@ def archive_contents(path, chart):
 
 
 def main():
+    verifier = load_release_artifacts()
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("directory", "archive"))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--chart", choices=CHARTS)
+    parser.add_argument("--chart", choices=verifier.CHARTS)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--expected", type=Path)
     args = parser.parse_args()
-    release = load_release(args.directory, args.commit, args.version)
-    verifier = load_release_artifacts()
+    release = load_release(
+        args.directory,
+        args.commit,
+        args.version,
+        verifier.CHARTS,
+        verifier.PRODUCT_CHARTS,
+    )
     try:
         if args.command == "directory":
             if args.chart is not None or args.archive is not None:
@@ -128,8 +132,10 @@ def main():
                     "archive verification requires a chart, archive, and expected package"
                 )
             verifier.verify_chart(args.archive.read_bytes(), args.chart, release)
-            if archive_contents(args.archive, args.chart) != archive_contents(
-                args.expected, args.chart
+            if archive_contents(
+                args.archive, args.chart, verifier.PRODUCT_CHARTS
+            ) != archive_contents(
+                args.expected, args.chart, verifier.PRODUCT_CHARTS
             ):
                 raise ValueError(
                     f"archive contents differ from sealed candidate: {args.chart}"

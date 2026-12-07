@@ -439,6 +439,58 @@ from pathlib import Path
 import re
 import tarfile
 
+path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "taugrid-core-0.3.0.tgz"
+with tarfile.open(path) as archive:
+    members = []
+    for member in archive:
+        content = archive.extractfile(member).read() if member.isfile() else None
+        if member.name == "taugrid-core/Chart.yaml":
+            content, replacements = re.subn(
+                rb'(org\.opencontainers\.image\.revision:[ \t]*")[0-9a-f]{40}(")',
+                rb"\g<1>" + b"b" * 40 + rb"\g<2>",
+                content,
+                count=1,
+            )
+            if replacements != 1:
+                raise SystemExit("release revision annotation not found")
+            member.size = len(content)
+        members.append((member, content))
+with tarfile.open(path, "w:gz") as archive:
+    for member, content in members:
+        archive.addfile(member, io.BytesIO(content) if content is not None else None)
+PY
+cp \
+  "${CONTROL_ROOT}/scripts/ci/release_artifacts.py" \
+  "${CONTROL_ROOT}/scripts/ci/release_artifacts.py.original"
+python3 - "${CONTROL_ROOT}/scripts/ci/release_artifacts.py" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+old = 'PRODUCT_CHARTS = ("tau-core-controller", "taugrid-core", "taugrid")'
+new = 'PRODUCT_CHARTS = ("tau-core-controller", "taugrid")'
+if source.count(old) != 1:
+    raise SystemExit("product chart fixture not found")
+path.write_text(source.replace(old, new))
+PY
+: >"$COMMAND_LOG"
+shared_classification_output=$(run_publish)
+assert_output_contains "$shared_classification_output" \
+  "Chart taugrid-core:0.3.0 already exists with matching source provenance; reusing."
+assert_log_excludes "helm push"
+mv \
+  "${CONTROL_ROOT}/scripts/ci/release_artifacts.py.original" \
+  "${CONTROL_ROOT}/scripts/ci/release_artifacts.py"
+cp "${PACKAGE_DIR}/taugrid-core-0.3.0.tgz" "${REMOTE_PACKAGE_DIR}/"
+
+python3 - <<'PY'
+import io
+import os
+from pathlib import Path
+import re
+import tarfile
+
 path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "gpu-monitoring-0.3.0.tgz"
 with tarfile.open(path) as archive:
     members = []
