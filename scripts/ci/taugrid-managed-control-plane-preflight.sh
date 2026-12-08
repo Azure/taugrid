@@ -60,7 +60,8 @@ main() {
   command -v "$KUBECTL_BIN" >/dev/null 2>&1 || fail "${KUBECTL_BIN} is required"
 
   api_ready "$context" /apis/kueue.x-k8s.io/v1beta2 \
-    workloads clusterqueues localqueues resourceflavors topologies
+    workloads clusterqueues localqueues resourceflavors topologies \
+    workloadpriorityclasses cohorts
   api_ready "$context" /apis/ray.io/v1 \
     rayjobs rayclusters rayservices
   deployment_ready "$context" "$KUEUE_NAMESPACE" "$KUEUE_DEPLOYMENT"

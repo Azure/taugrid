@@ -161,6 +161,10 @@ grep -Fq -- '--set "components.kuberayOperator.enabled=false"' "$PIPELINE" ||
   fail "managed Kueue and KubeRay must pass preflight and postflight readiness checks"
 grep -Fq '"$(kubectl config current-context)"' "$PIPELINE" ||
   fail "managed control-plane readiness must use the isolated kubeconfig context"
+grep -Fq 'if ! scripts/ci/taugrid-managed-control-plane-preflight.sh \' "$PIPELINE" ||
+  fail "managed control-plane postflight failures must enter deployment recovery"
+grep -Fq 'recover_failed_deployment "managed control-plane postflight failed"' "$PIPELINE" ||
+  fail "managed control-plane postflight recovery must record its failure reason"
 if grep -Eq -- '--take-ownership|kubectl .*(label|annotate|delete).*crd' "$PIPELINE" "$MANAGED_PREFLIGHT"; then
   fail "nightly must never adopt, relabel, or delete externally managed CRDs"
 fi
@@ -236,6 +240,10 @@ if grep -Eqi \
 fi
 
 "$IMAGE_BUILDER_TEST"
-"$MANAGED_PREFLIGHT_TEST"
+TAUGRID_MANAGED_KUEUE_NAMESPACE=unexpected-kueue \
+  TAUGRID_MANAGED_KUEUE_DEPLOYMENT=unexpected-kueue-controller \
+  TAUGRID_MANAGED_KUBERAY_NAMESPACE=unexpected-kuberay \
+  TAUGRID_MANAGED_KUBERAY_DEPLOYMENT=unexpected-kuberay-controller \
+  "$MANAGED_PREFLIGHT_TEST"
 
 echo "TauGrid unbounded-stable nightly contract tests passed"

@@ -8,6 +8,11 @@ REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly REPO_ROOT
 readonly PREFLIGHT="${REPO_ROOT}/scripts/ci/taugrid-managed-control-plane-preflight.sh"
 
+export TAUGRID_MANAGED_KUEUE_NAMESPACE=kueue-system
+export TAUGRID_MANAGED_KUEUE_DEPLOYMENT=kueue-controller-manager
+export TAUGRID_MANAGED_KUBERAY_NAMESPACE=kuberay-system
+export TAUGRID_MANAGED_KUBERAY_DEPLOYMENT=kuberay-operator
+
 fail() {
   echo "TauGrid managed control-plane preflight test failed: $*" >&2
   exit 1
@@ -22,11 +27,19 @@ set -euo pipefail
 
 case "$*" in
   *"get --raw /apis/kueue.x-k8s.io/v1beta2"*)
-    if [[ "${FAKE_MISSING_KUEUE_RESOURCE:-0}" == "1" ]]; then
-      printf '%s\n' '{"resources":[{"name":"workloads"},{"name":"clusterqueues"},{"name":"localqueues"},{"name":"resourceflavors"}]}'
-    else
-      printf '%s\n' '{"resources":[{"name":"workloads"},{"name":"clusterqueues"},{"name":"localqueues"},{"name":"resourceflavors"},{"name":"topologies"}]}'
-    fi
+    jq -cn --arg missing "${FAKE_MISSING_KUEUE_RESOURCE:-}" '
+      {
+        resources: [
+          "workloads",
+          "clusterqueues",
+          "localqueues",
+          "resourceflavors",
+          "topologies",
+          "workloadpriorityclasses",
+          "cohorts"
+        ] | map(select(. != $missing) | {name: .})
+      }
+    '
     ;;
   *"get --raw /apis/ray.io/v1"*)
     printf '%s\n' '{"resources":[{"name":"rayjobs"},{"name":"rayclusters"},{"name":"rayservices"}]}'
@@ -57,15 +70,17 @@ output="$(
 grep -Fq "Managed Kueue and KubeRay control planes are ready" <<<"$output" ||
   fail "ready managed control planes were not accepted"
 
-missing_api_output="${fake_bin}/missing-api.txt"
-if PATH="${fake_bin}:${PATH}" \
-  KUBECTL_BIN="${fake_bin}/kubectl" \
-  FAKE_MISSING_KUEUE_RESOURCE=1 \
-  "$PREFLIGHT" target-cluster >"$missing_api_output" 2>&1; then
-  fail "missing managed Kueue API was accepted"
-fi
-grep -Fq "does not serve required resource topologies" "$missing_api_output" ||
-  fail "missing managed Kueue API error was not actionable"
+for resource in topologies workloadpriorityclasses cohorts; do
+  missing_api_output="${fake_bin}/missing-${resource}.txt"
+  if PATH="${fake_bin}:${PATH}" \
+    KUBECTL_BIN="${fake_bin}/kubectl" \
+    FAKE_MISSING_KUEUE_RESOURCE="${resource}" \
+    "$PREFLIGHT" target-cluster >"$missing_api_output" 2>&1; then
+    fail "missing managed Kueue resource ${resource} was accepted"
+  fi
+  grep -Fq "does not serve required resource ${resource}" "$missing_api_output" ||
+    fail "missing managed Kueue resource ${resource} error was not actionable"
+done
 
 unavailable_output="${fake_bin}/unavailable.txt"
 if PATH="${fake_bin}:${PATH}" \

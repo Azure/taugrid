@@ -451,9 +451,12 @@ jobs:
                     recover_failed_deployment "post-install readiness validation failed"
                     exit 1
                   fi
-                  scripts/ci/taugrid-managed-control-plane-preflight.sh \
+                  if ! scripts/ci/taugrid-managed-control-plane-preflight.sh \
                     "$(kubectl config current-context)" |
-                    tee "${diagnostics_dir}/managed-control-plane-postflight.txt"
+                    tee "${diagnostics_dir}/managed-control-plane-postflight.txt"; then
+                    recover_failed_deployment "managed control-plane postflight failed"
+                    exit 1
+                  fi
 
                   smoke_run_name="taugrid-nightly-${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT:-1}"
                   if ! "${tools_dir}/taugrid-nightly-smoke" \
