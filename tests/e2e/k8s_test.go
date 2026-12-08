@@ -414,7 +414,7 @@ func managerDynamicClient(t *testing.T) (dynamic.Interface, func() []string) {
 		case strings.Contains(r.URL.Path, "/rayjobs/"):
 			writeJSONResponse(w, http.StatusNotFound, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)
 		case strings.HasSuffix(r.URL.Path, "/workloads"):
-			writeJSONResponse(w, http.StatusOK, `{"kind":"WorkloadList","apiVersion":"kueue.x-k8s.io/v1beta1","items":[]}`)
+			writeJSONResponse(w, http.StatusOK, `{"kind":"WorkloadList","apiVersion":"kueue.x-k8s.io/v1beta2","items":[]}`)
 		default:
 			t.Errorf("unexpected manager API request: %s %s", r.Method, r.URL.Path)
 			writeJSONResponse(w, http.StatusNotFound, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`)

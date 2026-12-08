@@ -462,15 +462,30 @@ func requireTopologyAssignment(t *testing.T, workload, rayJob *unstructured.Unst
 		}
 		topology, ok := assignment["topologyAssignment"].(map[string]any)
 		require.True(t, ok, "worker PodSetAssignment should contain topologyAssignment")
-		domains, ok := topology["domains"].([]any)
-		require.True(t, ok, "topologyAssignment should contain domains")
+		// Kueue v1beta2 stores the assignment as slices of domains. Each slice
+		// gives one pod count for all of its domains, or one count per domain.
+		slices, ok := topology["slices"].([]any)
+		require.True(t, ok, "topologyAssignment should contain slices")
 		total := int64(0)
-		for _, rawDomain := range domains {
-			domain, ok := rawDomain.(map[string]any)
+		for _, rawSlice := range slices {
+			slice, ok := rawSlice.(map[string]any)
 			require.True(t, ok)
-			count, ok := domain["count"].(int64)
-			require.True(t, ok)
-			total += count
+			domainCount, ok := slice["domainCount"].(int64)
+			require.True(t, ok, "topology slice should contain domainCount")
+			podCounts, ok := slice["podCounts"].(map[string]any)
+			require.True(t, ok, "topology slice should contain podCounts")
+			if universal, ok := podCounts["universal"].(int64); ok {
+				total += universal * domainCount
+				continue
+			}
+			individual, ok := podCounts["individual"].([]any)
+			require.True(t, ok, "podCounts should contain universal or individual")
+			require.Len(t, individual, int(domainCount))
+			for _, rawCount := range individual {
+				count, ok := rawCount.(int64)
+				require.True(t, ok)
+				total += count
+			}
 		}
 		require.Equal(t, int64(workers), total, "topology assignment should cover every worker")
 		return
@@ -657,6 +672,28 @@ func TestNativeTauMatrixRendering(t *testing.T) {
 	}
 }
 
+func topologyAssignmentFixture(slices ...map[string]any) map[string]any {
+	rawSlices := make([]any, 0, len(slices))
+	for _, slice := range slices {
+		rawSlices = append(rawSlices, slice)
+	}
+	return map[string]any{"levels": []any{"kubernetes.io/hostname"}, "slices": rawSlices}
+}
+
+// workerTopologyAssignmentFixture covers both pod count forms: one slice with
+// a count per domain, and one slice with one count for all of its domains.
+func workerTopologyAssignmentFixture(workers int) map[string]any {
+	if workers < 2 {
+		return topologyAssignmentFixture(
+			map[string]any{"domainCount": 1, "podCounts": map[string]any{"universal": workers}},
+		)
+	}
+	return topologyAssignmentFixture(
+		map[string]any{"domainCount": 1, "podCounts": map[string]any{"individual": []any{workers - 1}}},
+		map[string]any{"domainCount": 1, "podCounts": map[string]any{"universal": 1}},
+	)
+}
+
 func matrixTopologyAdmission(t *testing.T, workerPodSet string, workers int) *unstructured.Unstructured {
 	t.Helper()
 	workload := &unstructured.Unstructured{}
@@ -669,15 +706,13 @@ func matrixTopologyAdmission(t *testing.T, workerPodSet string, workers int) *un
 					map[string]any{"name": "head"},
 					map[string]any{
 						"name": "unrelated-workers",
-						"topologyAssignment": map[string]any{
-							"domains": []any{map[string]any{"count": workers + 1}},
-						},
+						"topologyAssignment": topologyAssignmentFixture(
+							map[string]any{"domainCount": 1, "podCounts": map[string]any{"universal": workers + 1}},
+						),
 					},
 					map[string]any{
-						"name": workerPodSet,
-						"topologyAssignment": map[string]any{
-							"domains": []any{map[string]any{"count": workers}},
-						},
+						"name":               workerPodSet,
+						"topologyAssignment": workerTopologyAssignmentFixture(workers),
 					},
 				},
 			},
