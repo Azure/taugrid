@@ -19,8 +19,8 @@ import (
 
 var (
 	admissionCheckListGVK = schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta2", Kind: "AdmissionCheckList"}
-	multiKueueConfigGVK   = schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta1", Kind: "MultiKueueConfig"}
-	multiKueueClusterGVK  = schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta1", Kind: "MultiKueueCluster"}
+	multiKueueConfigGVK   = schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta2", Kind: "MultiKueueConfig"}
+	multiKueueClusterGVK  = schema.GroupVersionKind{Group: "kueue.x-k8s.io", Version: "v1beta2", Kind: "MultiKueueCluster"}
 )
 
 type MultiKueuePrerequisiteStatus struct {

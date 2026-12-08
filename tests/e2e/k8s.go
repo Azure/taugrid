@@ -35,13 +35,13 @@ const pollInterval = 2 * time.Second
 
 var WorkloadGVR = schema.GroupVersionResource{
 	Group:    "kueue.x-k8s.io",
-	Version:  "v1beta1",
+	Version:  "v1beta2",
 	Resource: "workloads",
 }
 
 var localQueueGVR = schema.GroupVersionResource{
 	Group:    "kueue.x-k8s.io",
-	Version:  "v1beta1",
+	Version:  "v1beta2",
 	Resource: "localqueues",
 }
 
@@ -866,9 +866,10 @@ func (tc *TestContext) DumpWorkloads(ns string) {
 			wl.GetUID(), wl.GetResourceVersion(), formatMetaTime(wl.GetCreationTimestamp()))
 		fmt.Fprintf(w, "  OwnerReferences=[%s]\n", formatOwnerRefs(wl.GetOwnerReferences()))
 		queueName, _, _ := unstructured.NestedString(wl.Object, "spec", "queueName")
-		priorityClassName, _, _ := unstructured.NestedString(wl.Object, "spec", "priorityClassName")
+		priorityClassKind, _, _ := unstructured.NestedString(wl.Object, "spec", "priorityClassRef", "kind")
+		priorityClassName, _, _ := unstructured.NestedString(wl.Object, "spec", "priorityClassRef", "name")
 		clusterQueue, _, _ := unstructured.NestedString(wl.Object, "status", "admission", "clusterQueue")
-		fmt.Fprintf(w, "  Spec queueName=%q priorityClassName=%q\n", queueName, priorityClassName)
+		fmt.Fprintf(w, "  Spec queueName=%q priorityClassRef=%s/%q\n", queueName, priorityClassKind, priorityClassName)
 		fmt.Fprintf(w, "  Admission clusterQueue=%q\n", clusterQueue)
 		podSetAssignments, _, _ := unstructured.NestedSlice(wl.Object, "status", "admission", "podSetAssignments")
 		for _, raw := range podSetAssignments {

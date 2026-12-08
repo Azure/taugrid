@@ -3279,9 +3279,7 @@ func TestTeamWorkspaceCutsOverToManagedQueue(t *testing.T) {
 	previousQueue := testLocalQueue(workspace.Name, workspace.Spec.Queue, workspace.Spec.Queue)
 	previousQueue.SetLabels(workspaceLabels(workspace.Name))
 	setOwnerUIDAnnotation(previousQueue, workspace.UID)
-	workload := newQueueObject(schema.GroupVersionKind{
-		Group: "kueue.x-k8s.io", Version: "v1beta1", Kind: "Workload",
-	})
+	workload := newQueueObject(workloadGVK)
 	workload.SetName("running")
 	workload.SetNamespace(workspace.Name)
 	workload.Object["spec"] = map[string]any{"queueName": workspace.Spec.Queue}

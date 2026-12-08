@@ -325,7 +325,7 @@ spec:
     singular: workload
   scope: Namespaced
   versions:
-    - name: v1beta1
+    - name: v1beta2
       served: true
       storage: true
       schema:
