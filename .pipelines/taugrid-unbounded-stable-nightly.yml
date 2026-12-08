@@ -339,7 +339,8 @@ jobs:
                     --overwrite-existing
                   kubelogin convert-kubeconfig --kubeconfig "${KUBECONFIG}" --login azurecli
                   kubectl --context unbounded-stable version
-                  scripts/ci/taugrid-managed-control-plane-preflight.sh unbounded-stable |
+                  scripts/ci/taugrid-managed-control-plane-preflight.sh \
+                    "$(kubectl config current-context)" |
                     tee "${diagnostics_dir}/managed-control-plane-preflight.txt"
 
                   release_state="$(
@@ -450,7 +451,8 @@ jobs:
                     recover_failed_deployment "post-install readiness validation failed"
                     exit 1
                   fi
-                  scripts/ci/taugrid-managed-control-plane-preflight.sh unbounded-stable |
+                  scripts/ci/taugrid-managed-control-plane-preflight.sh \
+                    "$(kubectl config current-context)" |
                     tee "${diagnostics_dir}/managed-control-plane-postflight.txt"
 
                   smoke_run_name="taugrid-nightly-${BUILD_BUILDID}-${SYSTEM_JOBATTEMPT:-1}"

@@ -52,7 +52,7 @@ chmod +x "${fake_bin}/kubectl"
 output="$(
   PATH="${fake_bin}:${PATH}" \
     KUBECTL_BIN="${fake_bin}/kubectl" \
-    "$PREFLIGHT" unbounded-stable
+    "$PREFLIGHT" target-cluster
 )"
 grep -Fq "Managed Kueue and KubeRay control planes are ready" <<<"$output" ||
   fail "ready managed control planes were not accepted"
@@ -61,7 +61,7 @@ missing_api_output="${fake_bin}/missing-api.txt"
 if PATH="${fake_bin}:${PATH}" \
   KUBECTL_BIN="${fake_bin}/kubectl" \
   FAKE_MISSING_KUEUE_RESOURCE=1 \
-  "$PREFLIGHT" unbounded-stable >"$missing_api_output" 2>&1; then
+  "$PREFLIGHT" target-cluster >"$missing_api_output" 2>&1; then
   fail "missing managed Kueue API was accepted"
 fi
 grep -Fq "does not serve required resource topologies" "$missing_api_output" ||
@@ -71,7 +71,7 @@ unavailable_output="${fake_bin}/unavailable.txt"
 if PATH="${fake_bin}:${PATH}" \
   KUBECTL_BIN="${fake_bin}/kubectl" \
   FAKE_KUBERAY_AVAILABLE=0 \
-  "$PREFLIGHT" unbounded-stable >"$unavailable_output" 2>&1; then
+  "$PREFLIGHT" target-cluster >"$unavailable_output" 2>&1; then
   fail "unavailable managed KubeRay deployment was accepted"
 fi
 grep -Fq "Deployment kuberay-system/kuberay-operator is not available" "$unavailable_output" ||

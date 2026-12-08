@@ -157,8 +157,10 @@ grep -Fq -- '--set "components.kueue.enabled=false"' "$PIPELINE" ||
   fail "nightly must not install or own managed Kueue"
 grep -Fq -- '--set "components.kuberayOperator.enabled=false"' "$PIPELINE" ||
   fail "nightly must not install or own managed KubeRay"
-[ "$(grep -Fc 'taugrid-managed-control-plane-preflight.sh unbounded-stable' "$PIPELINE")" -eq 2 ] ||
+[ "$(grep -Fc 'taugrid-managed-control-plane-preflight.sh \' "$PIPELINE")" -eq 2 ] ||
   fail "managed Kueue and KubeRay must pass preflight and postflight readiness checks"
+grep -Fq '"$(kubectl config current-context)"' "$PIPELINE" ||
+  fail "managed control-plane readiness must use the isolated kubeconfig context"
 if grep -Eq -- '--take-ownership|kubectl .*(label|annotate|delete).*crd' "$PIPELINE" "$MANAGED_PREFLIGHT"; then
   fail "nightly must never adopt, relabel, or delete externally managed CRDs"
 fi
