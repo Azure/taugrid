@@ -57,6 +57,11 @@ ${PAYLOAD_INIT_CONTAINERS_HEAD}          containers:
                 - { name: HF_HOME, value: "/tmp/hf" }
                 - { name: GIT_PYTHON_REFRESH, value: "quiet" }
                 - { name: TAU_DATA_DIR, value: "/data" }
+                - { name: TAU_HOT_DIR, value: "/mnt" }
+                - { name: TAU_DATASETS_DIR, value: "/mnt/datasets" }
+                - { name: TAU_CHECKPOINTS_DIR, value: "/mnt/checkpoints" }
+                - { name: TAU_DURABLE_DATASETS_DIR, value: "/data/datasets" }
+                - { name: TAU_DURABLE_CHECKPOINTS_DIR, value: "/data/checkpoints" }
                 - { name: TAU_METRICS_HISTORY, value: "/data/checkpoints/finetunes/${NAME}/metrics-history.jsonl" }
 ${RUNTIME_ENV_HEAD}
               resources:
@@ -76,6 +81,7 @@ ${RUNTIME_ENV_HEAD}
                 - { name: script,   mountPath: /script,   readOnly: true }
                 - { name: manifest, mountPath: /manifest, readOnly: true }
                 - { name: data,     mountPath: /data }
+                - { name: tau-hot, mountPath: /mnt }
                 - { name: dshm,     mountPath: /dev/shm }
 ${EXTRA_VOLUME_MOUNTS_HEAD}
 ${DRIVER_LOG_OFFLOAD_SIDECAR}
@@ -87,6 +93,8 @@ ${DRIVER_LOG_OFFLOAD_SIDECAR}
             - name: data{{if .DataPVC}}
               persistentVolumeClaim: { claimName: ${DATA_PVC} }{{else}}
               emptyDir: {}{{end}}
+            - name: tau-hot
+              emptyDir: {}
             - name: dshm
               emptyDir: { medium: Memory, sizeLimit: 4Gi }
 ${EXTRA_VOLUMES_HEAD}
@@ -118,6 +126,11 @@ ${PAYLOAD_INIT_CONTAINERS_WORKER}            containers:
                   - { name: HF_HOME, value: "/tmp/hf" }
                   - { name: GIT_PYTHON_REFRESH, value: "quiet" }
                   - { name: TAU_DATA_DIR, value: "/data" }
+                  - { name: TAU_HOT_DIR, value: "/mnt" }
+                  - { name: TAU_DATASETS_DIR, value: "/mnt/datasets" }
+                  - { name: TAU_CHECKPOINTS_DIR, value: "/mnt/checkpoints" }
+                  - { name: TAU_DURABLE_DATASETS_DIR, value: "/data/datasets" }
+                  - { name: TAU_DURABLE_CHECKPOINTS_DIR, value: "/data/checkpoints" }
                   - { name: TAU_METRICS_HISTORY, value: "/data/checkpoints/finetunes/${NAME}/metrics-history.jsonl" }
 ${RUNTIME_ENV_WORKER}
 {{if .RDMAEnabled}}                securityContext:
@@ -140,6 +153,7 @@ ${RUNTIME_ENV_WORKER}
                 volumeMounts:
                   - { name: script,   mountPath: /script,   readOnly: true }
                   - { name: data,     mountPath: /data }
+                  - { name: tau-hot, mountPath: /mnt }
                   - { name: dshm,     mountPath: /dev/shm }
 ${EXTRA_VOLUME_MOUNTS_WORKER}
             volumes:
@@ -148,6 +162,8 @@ ${EXTRA_VOLUME_MOUNTS_WORKER}
               - name: data{{if .DataPVC}}
                 persistentVolumeClaim: { claimName: ${DATA_PVC} }{{else}}
                 emptyDir: {}{{end}}
+              - name: tau-hot
+                emptyDir: {}
               - name: dshm
                 emptyDir: { medium: Memory, sizeLimit: 4Gi }
 ${EXTRA_VOLUMES_WORKER}

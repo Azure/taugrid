@@ -1668,3 +1668,82 @@ runtime:
 		t.Fatalf("expected service-account error, got %v\nstderr:\n%s", err, stderr)
 	}
 }
+
+func TestManagedWorkflowSubmitCPURayJobDryRunIncludesHotVolumeAndEnv(t *testing.T) {
+	manifestPath := writeFinetuneManifest(t, `
+schema_version: 1
+name: cpu-ray-hot
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+`)
+	mainScript := writeMainScript(t)
+	o := defaultRunDispatchOptions()
+	o.file = manifestPath
+	o.mainScript = mainScript
+	o.dryRun = "client"
+	out, stderr, err := runManagedWorkflowDispatch(t, o)
+	if err != nil {
+		t.Fatalf("managed cpu ray dry-run: %v\nstderr:\n%s", err, stderr)
+	}
+	var doc map[string]any
+	dec := yaml.NewDecoder(strings.NewReader(out))
+	for {
+		var candidate map[string]any
+		if decErr := dec.Decode(&candidate); decErr != nil {
+			break
+		}
+		if candidate["kind"] == "RayJob" {
+			doc = candidate
+			break
+		}
+	}
+	if doc == nil {
+		t.Fatalf("dry-run output missing RayJob document:\n%s", out)
+	}
+	spec, _ := doc["spec"].(map[string]any)
+	rayCluster, _ := spec["rayClusterSpec"].(map[string]any)
+	headGroup, _ := rayCluster["headGroupSpec"].(map[string]any)
+	headTmpl, _ := headGroup["template"].(map[string]any)
+	headSpec, _ := headTmpl["spec"].(map[string]any)
+	workerGroups, _ := rayCluster["workerGroupSpecs"].([]any)
+	if len(workerGroups) != 1 {
+		t.Fatalf("expected 1 workerGroupSpec, got %d", len(workerGroups))
+	}
+	workerGroup, _ := workerGroups[0].(map[string]any)
+	workerTmpl, _ := workerGroup["template"].(map[string]any)
+	workerSpec, _ := workerTmpl["spec"].(map[string]any)
+	for label, podSpec := range map[string]any{
+		"head":   headSpec,
+		"worker": workerSpec,
+	} {
+		podMap, _ := podSpec.(map[string]any)
+		rawPod, marshalErr := yaml.Marshal(podMap)
+		if marshalErr != nil {
+			t.Fatalf("marshal %s podSpec: %v", label, marshalErr)
+		}
+		podYAML := string(rawPod)
+		for _, want := range []string{
+			"name: tau-hot",
+			"mountPath: /mnt",
+			"name: TAU_HOT_DIR",
+			"value: /mnt",
+			"name: TAU_DATASETS_DIR",
+			"value: /mnt/datasets",
+			"name: TAU_CHECKPOINTS_DIR",
+			"value: /mnt/checkpoints",
+			"name: TAU_DURABLE_DATASETS_DIR",
+			"value: /data/datasets",
+			"name: TAU_DURABLE_CHECKPOINTS_DIR",
+			"value: /data/checkpoints",
+		} {
+			if !strings.Contains(podYAML, want) {
+				t.Fatalf("%s pod missing %q:\n%s", label, want, podYAML)
+			}
+		}
+	}
+}

@@ -4536,3 +4536,116 @@ func TestWorkloadTemplatesPutUserSiteBinOnPath(t *testing.T) {
 		}
 	}
 }
+
+func assertContainerHotMountAndStorageEnv(t *testing.T, label string, podSpec any, container map[string]any) {
+	t.Helper()
+	for name, value := range map[string]string{
+		"TAU_DATA_DIR":                "/data",
+		"TAU_HOT_DIR":                 "/mnt",
+		"TAU_DATASETS_DIR":            "/mnt/datasets",
+		"TAU_CHECKPOINTS_DIR":         "/mnt/checkpoints",
+		"TAU_DURABLE_DATASETS_DIR":    "/data/datasets",
+		"TAU_DURABLE_CHECKPOINTS_DIR": "/data/checkpoints",
+	} {
+		assertEnvVar(t, label, container, name, value)
+	}
+	mounts, ok := container["volumeMounts"].([]any)
+	if !ok {
+		t.Fatalf("%s: volumeMounts missing: %+v", label, container)
+	}
+	foundMount := false
+	for _, raw := range mounts {
+		entry, ok := raw.(map[string]any)
+		if ok && entry["name"] == "tau-hot" {
+			if entry["mountPath"] != "/mnt" {
+				t.Fatalf("%s: tau-hot mountPath=%v, want /mnt", label, entry["mountPath"])
+			}
+			foundMount = true
+			break
+		}
+	}
+	if !foundMount {
+		t.Fatalf("%s: volumeMounts missing tau-hot: %+v", label, mounts)
+	}
+	volumes, ok := dig(podSpec, "volumes").([]any)
+	if !ok {
+		t.Fatalf("%s: pod volumes missing: %+v", label, podSpec)
+	}
+	for _, raw := range volumes {
+		entry, ok := raw.(map[string]any)
+		if ok && entry["name"] == "tau-hot" {
+			emptyDir, ok := entry["emptyDir"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s: tau-hot volume is not an emptyDir: %+v", label, entry)
+			}
+			if len(emptyDir) != 0 {
+				t.Fatalf("%s: tau-hot emptyDir = %+v, want empty map", label, emptyDir)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s: pod volumes missing tau-hot: %+v", label, volumes)
+}
+
+func TestRenderCPURayJobMountsHotVolumeAndStorageEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "without data pvc",
+			raw: []byte(`
+schema_version: 1
+name: cpu-hot-nopvc
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+`),
+		},
+		{
+			name: "with data pvc",
+			raw: []byte(`
+schema_version: 1
+name: cpu-hot-pvc
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+storage:
+  data_pvc: research-data
+`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := Render(RenderOptions{
+				Manifest:         m,
+				ManifestRaw:      tc.raw,
+				ManifestFilename: "cpu-hot.yaml",
+				Namespace:        "ray",
+				WorkloadKind:     WorkloadKindRayJob,
+				MainScript:       []byte("# trainer\n"),
+			})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			rj := unmarshalLast(t, out)
+			headPodSpec := dig(rj, "spec", "rayClusterSpec", "headGroupSpec", "template", "spec")
+			workerPodSpec := dig(rj, "spec", "rayClusterSpec", "workerGroupSpecs", 0, "template", "spec")
+			assertContainerHotMountAndStorageEnv(t, "cpu rayjob head", headPodSpec, rayJobHeadContainer(t, rj))
+			assertContainerHotMountAndStorageEnv(t, "cpu rayjob worker", workerPodSpec, rayJobWorkerContainer(t, rj))
+		})
+	}
+}
