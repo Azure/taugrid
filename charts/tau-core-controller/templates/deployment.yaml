@@ -18,6 +18,10 @@ spec:
         {{- include "tau-core-controller.labels" . | nindent 8 }}
     spec:
       serviceAccountName: tau-core-controller
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
