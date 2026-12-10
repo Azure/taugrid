@@ -72,7 +72,7 @@ offline or CI test suite.
 
 The script resolves `tau` for the active OS and, before it accesses Azure,
 requires `tau version --short` to be exactly `v<TauGridVersion>` (by default
-`v0.4.9`). It rejects development builds and stale CLIs because the CLI and
+`v0.4.10`). It rejects development builds and stale CLIs because the CLI and
 chart readiness contracts must match. Pass `-TauCommand` with an absolute path
 to a matching released binary when it is not on PATH; paths containing spaces
 are supported.
@@ -83,7 +83,7 @@ target. Running `make install-tau-cli` without `VERSION` produces a `dev` build
 even from a release tag:
 
 ```bash
-TAUGRID_VERSION=0.4.9
+TAUGRID_VERSION=0.4.10
 git fetch origin "refs/tags/v${TAUGRID_VERSION}:refs/tags/v${TAUGRID_VERSION}"
 git switch --detach "v${TAUGRID_VERSION}"
 GOBIN="$HOME/.local/bin" make install-tau-cli VERSION="v${TAUGRID_VERSION}"
