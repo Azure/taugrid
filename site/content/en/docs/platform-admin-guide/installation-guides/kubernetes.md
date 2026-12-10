@@ -38,7 +38,7 @@ Install these tools on the operator workstation:
 - Git
 - the released `tau` CLI
 
-On Linux amd64 or arm64, install the latest Tau CLI release with standard user permissions:
+On macOS or Linux (amd64 or arm64), install the latest Tau CLI release with standard user permissions:
 
 ```bash
 curl -fsSL https://github.com/Azure/taugrid/releases/latest/download/install.sh | sh
@@ -50,11 +50,8 @@ helm version --short
 ```
 
 Add `$HOME/.local/bin` to your shell startup file so future terminals can find
-the CLI. The shell installer supports Linux on amd64 and arm64, verifies the
-release checksum, and installs only the CLI.
-
-macOS release downloads are not supported. Use a Linux or Windows workstation,
-or [build from source](https://github.com/Azure/taugrid#install-the-tau-cli) on macOS.
+the CLI. The shell installer supports macOS and Linux on amd64 and arm64,
+verifies the release checksum, and installs only the CLI.
 
 On Windows amd64, download the PowerShell installer and run it with standard
 user permissions:

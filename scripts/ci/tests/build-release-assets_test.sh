@@ -48,7 +48,7 @@ done
 test -n "$out"
 mkdir -p "$out"
 for binary in tau tau-gen; do
-  for target in linux-amd64 linux-arm64 windows-amd64.exe; do
+  for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64.exe; do
     cat > "$out/$binary-$target" <<'BINARY'
 #!/usr/bin/env bash
 set -euo pipefail

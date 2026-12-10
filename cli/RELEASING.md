@@ -18,9 +18,9 @@ publishes all artifacts and the public verifier confirms their provenance.
 
 The GitHub Release contains:
 
-- `tau-linux-{amd64,arm64}`
+- `tau-{darwin,linux}-{amd64,arm64}`
 - `tau-windows-amd64.exe`
-- `tau-gen-linux-{amd64,arm64}`
+- `tau-gen-{darwin,linux}-{amd64,arm64}`
 - `tau-gen-windows-amd64.exe`
 - `tau-<sdk-version>-py3-none-any.whl`
 - `install.sh`
@@ -28,10 +28,12 @@ The GitHub Release contains:
 - `LICENSE`
 - `SHA256SUMS`
 
-Linux binaries are statically linked. Windows binaries are native PE
-executables. macOS release downloads are not supported. macOS source builds
-remain available with CGO for Keychain access. The Python SDK wheel is built
-twice and compared before publication.
+All release binaries are cross-compiled on Linux with `CGO_ENABLED=0` for
+reproducibility without native macOS build hosts. Linux binaries are statically
+linked, Darwin binaries are pure-Go Mach-O executables (local macOS source
+builds with CGO retain Keychain token caching), and Windows binaries are native
+PE executables. The Python SDK wheel is built twice and compared before
+publication.
 
 The four coordinated image indexes must contain `linux/amd64` and
 `linux/arm64` manifests and carry
@@ -144,8 +146,8 @@ exact asset inventory, checksum verification, and native Linux smoke checks.
 ## Local release checks
 
 Build the CLI/SDK asset set twice from a clean Linux checkout using Microsoft Go
-`1.27.5-1` (`go1.27.5-1-microsoft`). Linux amd64/arm64 and Windows amd64 release
-binaries use CGO disabled:
+`1.27.5-1` (`go1.27.5-1-microsoft`). macOS amd64/arm64, Linux amd64/arm64, and
+Windows amd64 release binaries use CGO disabled:
 
 ```bash
 python3 -m venv /tmp/tau-release-venv

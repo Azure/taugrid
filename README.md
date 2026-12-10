@@ -74,7 +74,7 @@ helm install taugrid \
 
 ### Install the tau CLI
 
-On Linux amd64 or arm64, install the latest stable GitHub Release with `curl`:
+On macOS or Linux (amd64 or arm64), install the latest stable GitHub Release with `curl`:
 
 ```bash
 TAU_RELEASE_URL="$(
@@ -106,12 +106,9 @@ tau version --short
 
 The installer verifies the release checksum and version. It does not change the
 user PATH; it prints the command for making that change in future terminals.
-
-macOS release downloads are not supported. To build `tau` and `tau-gen` from
-source on macOS, install Go (the version in `.go-version`) and Xcode Command
-Line Tools, then run `make install-tau-cli` from a checkout of this repository.
-Keep CGO enabled for macOS Keychain support and add `$(go env GOPATH)/bin` (or
-your configured `GOBIN`) to PATH.
+Prebuilt macOS binaries are pure Go (`CGO_ENABLED=0`) and use `az` CLI
+credentials or in-memory token caching; build from source on macOS with CGO
+enabled (`make install-tau-cli`) if you want macOS Keychain token caching.
 
 See the [installation guide](site/content/en/docs/platform-admin-guide/installation-guides/kubernetes.md#1-install-the-tau-cli)
 for PATH persistence, pinned versions, the Python SDK wheel, upgrades, and the

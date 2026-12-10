@@ -29,8 +29,9 @@ wheel builds, and exercises native Linux and Windows binaries. It produces
 short-lived workflow artifacts only. It cannot create, update, or publish a
 GitHub Release.
 
-The `tau` and `tau-gen` downloads support Linux amd64/arm64 and Windows amd64.
-macOS downloads are not supported; macOS users can build from source.
+The `tau` and `tau-gen` downloads support macOS amd64/arm64, Linux amd64/arm64,
+and Windows amd64, all cross-compiled on Linux with `CGO_ENABLED=0`. Local
+macOS source builds with CGO remain available for Keychain token caching.
 
 The Python SDK keeps its own package version, but its source-aligned
 `tau-*.whl` is published in the same GitHub Release as the CLI.

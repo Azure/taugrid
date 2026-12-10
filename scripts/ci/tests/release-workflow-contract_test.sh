@@ -172,8 +172,8 @@ grep -Fq 'runs-on: windows-latest' <<<"${windows_block}" ||
   fail "Windows binaries must retain a native Windows validation host"
 readonly PREFLIGHT="${REPO_ROOT}/.github/workflows/taugrid-validation.yml"
 for workflow in "${ASSET_BUILD}" "${PREFLIGHT}"; do
-  if grep -Eiq 'darwin|macos' "${workflow}"; then
-    fail "release workflows must not require macOS hosts or assets"
+  if grep -Eiq 'macos' "${workflow}"; then
+    fail "release workflows must not require macOS build hosts"
   fi
   grep -Fq 'run: bash scripts/ci/build-release-assets.sh' "${workflow}" ||
     fail "both release jobs must invoke the shared reproducible build"
@@ -185,8 +185,8 @@ for changed_file in scripts/ci/build-release-assets.sh scripts/ci/tests/build-re
   grep -Eq "${scope_expression}" <<<"${changed_file}" ||
     fail "${changed_file} changes must enable release preflight"
 done
-grep -Fxq 'RELEASE_TARGETS := linux/amd64 linux/arm64 windows/amd64' "${REPO_ROOT}/cli/Makefile" ||
-  fail "both binaries must use the supported Linux and Windows release targets"
+grep -Fxq 'RELEASE_TARGETS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64' "${REPO_ROOT}/cli/Makefile" ||
+  fail "both binaries must use the supported macOS, Linux, and Windows release targets"
 if grep -Fq 'GOHOSTOS' "${REPO_ROOT}/cli/Makefile"; then
   fail "cross-compiled release assets must not require a macOS host"
 fi
