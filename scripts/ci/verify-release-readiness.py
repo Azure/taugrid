@@ -37,23 +37,55 @@ class IncompleteRelease(ReleaseError):
     pass
 
 
-RELEASE_ASSETS = (
+COMMON_RELEASE_ASSETS = (
     "LICENSE",
     "SHA256SUMS",
     "install.ps1",
     "install.sh",
-    "tau-gen-linux-amd64",
-    "tau-gen-linux-arm64",
-    "tau-gen-windows-amd64.exe",
-    "tau-linux-amd64",
-    "tau-linux-arm64",
-    "tau-windows-amd64.exe",
 )
 SDK_VERSION = (
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     r"(?:[A-Za-z0-9.]+)?"
 )
 WHEEL = re.compile(rf"tau-({SDK_VERSION})-py3-none-any\.whl")
+
+
+def release_assets(commit):
+    try:
+        source = git("show", f"{commit}:cli/Makefile")
+    except subprocess.CalledProcessError as error:
+        raise ReleaseError("cannot read tagged release asset contract") from error
+    declarations = re.findall(
+        r"^[^\n]*\bRELEASE_TARGETS[ \t]*[:+?!]?=[^\n]*$",
+        source,
+        flags=re.MULTILINE,
+    )
+    match = (
+        re.fullmatch(r"RELEASE_TARGETS[ \t]*:=[ \t]*([a-z0-9/ \t]+)", declarations[0])
+        if len(declarations) == 1
+        else None
+    )
+    if not match:
+        raise ReleaseError(
+            "tagged release asset contract requires one literal RELEASE_TARGETS"
+        )
+    targets = match[1].split()
+    required = {"linux/amd64", "linux/arm64", "windows/amd64"}
+    historical = required | {"darwin/amd64", "darwin/arm64"}
+    if len(targets) != len(set(targets)) or set(targets) not in (
+        required,
+        historical,
+    ):
+        raise ReleaseError("unsupported tagged release asset contract targets")
+    binaries = []
+    for target in targets:
+        operating_system, architecture = target.split("/")
+        suffix = ".exe" if operating_system == "windows" else ""
+        binaries.extend(
+            f"{binary}-{operating_system}-{architecture}{suffix}"
+            for binary in ("tau", "tau-gen")
+        )
+    return (*COMMON_RELEASE_ASSETS, *binaries)
 
 
 def sdk_wheel(commit):
@@ -148,7 +180,7 @@ class GitHub:
             raise ReleaseError("release tag returned an invalid source SHA")
         return ref["sha"], commit["sha"]
 
-    def release(self, tag, wheel):
+    def release(self, tag, wheel, expected_assets):
         if not WHEEL.fullmatch(wheel):
             raise ReleaseError("invalid expected Tau SDK wheel name")
         release = self.get(f"releases/tags/{tag}")
@@ -163,7 +195,7 @@ class GitHub:
         names = [asset["name"] for asset in assets]
         if len(names) != len(set(names)):
             raise ReleaseError("GitHub release contains duplicate asset names")
-        expected = set(RELEASE_ASSETS) | {wheel}
+        expected = set(expected_assets) | {wheel}
         if set(names) != expected:
             raise ReleaseError("GitHub release asset set does not match the contract")
         by_name = {asset["name"]: asset for asset in assets}
@@ -358,7 +390,7 @@ def main():
     else:
         wait_ready(registry, release, deadline, args.interval, check_identity)
     if not args.artifacts_only:
-        github.release(tag, sdk_wheel(commit))
+        github.release(tag, sdk_wheel(commit), release_assets(commit))
         check_identity()
     if args.artifacts_only:
         conclusion = (

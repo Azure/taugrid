@@ -137,6 +137,10 @@ as short-lived workflow artifacts, but it cannot create, update, or publish a
 GitHub Release. Only the protected coordinator may finalize the verified
 payload after image and chart publication succeeds.
 
+The standalone build and release-preflight jobs share
+`scripts/ci/build-release-assets.sh` for wheel and binary reproducibility,
+exact asset inventory, checksum verification, and native Linux smoke checks.
+
 ## Local release checks
 
 Build the CLI/SDK asset set twice from a clean Linux checkout using Microsoft Go
@@ -227,6 +231,11 @@ Exit `0` means the exact public distribution is ready. Exit `3` means one or
 more expected public artifacts still return `404`. Verification, provenance,
 authentication, rate-limit, server, and network failures return `1`; invalid
 usage returns `2`.
+
+The trusted verifier reads the verified source commit's literal
+`RELEASE_TARGETS` declaration as data without executing tagged code. Historical
+tags retain their Darwin asset contract; new Linux/Windows-only tags use their
+own exact inventory. Unknown or dynamic target declarations fail verification.
 
 Distribution-contract changes apply only to newly reviewed source. Existing
 annotated tags and published assets remain immutable. A tag whose source still
