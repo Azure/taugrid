@@ -157,11 +157,11 @@ asset_job_block() {
 }
 
 build_block="$(asset_job_block build)"
-grep -Fq 'go-version: "1.27.4-1"' <<<"${build_block}" ||
-  fail "release assets must use Microsoft Go 1.27.4-1"
+grep -Fq 'go-version: "1.27.5-1"' <<<"${build_block}" ||
+  fail "release assets must use Microsoft Go 1.27.5-1"
 grep -Fq 'go-download-base-url: https://aka.ms/golang/release/latest' <<<"${build_block}" ||
   fail "release assets must use the Microsoft Go download source"
-grep -Fq 'microsoft_toolset_version=go1.27.4-1-microsoft' <<<"${build_block}" ||
+grep -Fq 'microsoft_toolset_version=go1.27.5-1-microsoft' <<<"${build_block}" ||
   fail "release assets must verify the Microsoft Go toolset identity"
 grep -Fq 'runs-on: ubuntu-latest' <<<"${build_block}" ||
   fail "release assets must build on Linux"

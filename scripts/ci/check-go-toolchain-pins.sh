@@ -6,9 +6,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly REPO_ROOT
-readonly TOOLCHAIN_VERSION="1.27.4"
+readonly TOOLCHAIN_VERSION="1.27.5"
 readonly MODULE_VERSION="1.27.2"
-readonly EXPECTED_MICROSOFT_GO_COMMIT="38d00402d139f69e0f5533f297788cd4df60898a"
+readonly EXPECTED_MICROSOFT_GO_COMMIT="77f084d573a1c2efbb40e8b1c130500c717f2806"
 
 fail() {
   echo "Go toolchain pin check failed: $*" >&2

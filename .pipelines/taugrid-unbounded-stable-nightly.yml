@@ -33,9 +33,9 @@ jobs:
       - checkout: self
 
       - task: GoTool@0
-        displayName: Use Microsoft Go 1.27.4-1
+        displayName: Use Microsoft Go 1.27.5-1
         inputs:
-          version: 1.27.4-1
+          version: 1.27.5-1
           goDownloadUrl: https://aka.ms/golang/release/latest
 
       - bash: |
@@ -210,9 +210,9 @@ jobs:
             - checkout: self
 
             - task: GoTool@0
-              displayName: Use Microsoft Go 1.27.4-1
+              displayName: Use Microsoft Go 1.27.5-1
               inputs:
-                version: 1.27.4-1
+                version: 1.27.5-1
                 goDownloadUrl: https://aka.ms/golang/release/latest
 
             - task: DownloadPipelineArtifact@2
