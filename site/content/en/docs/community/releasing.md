@@ -8,19 +8,25 @@ description: Human-authorized and reproducible release publication
 
 TauGrid release preparation updates:
 
-- SDK version.
+- Coordinated release version and any independent SDK version changes.
 - Installation documentation.
 - `cli/releases/vX.Y.Z.md`.
 - The reviewed source commit on `main`.
 
-Maintainers then create and push an annotated SemVer tag. The tag push does not
-publish a GitHub Release. After the coordinated Azure DevOps images and charts
-are published and verified, a maintainer manually dispatches the release
-workflow from that tag ref. The workflow builds twice, compares outputs,
-verifies checksums, publishes immutable assets, and proves clean bootstrap.
+Maintainers then create and push an annotated SemVer tag on that exact source
+commit. The tag push does not publish artifacts. A maintainer manually starts
+**Complete TauGrid Release** from protected control code. That coordinator
+publishes the coordinated images and charts, verifies their public provenance,
+and publishes the verified GitHub Release assets last.
+
+The public **Build TauGrid Release Assets** workflow provides independent
+reproducibility checks and native Linux/Windows binary validation. It is
+read only and cannot publish a release.
 
 Never overwrite an existing release or asset. Do not update downstream minimum
-versions until post-publication Ubuntu and macOS verification succeeds.
+versions until full public **Release readiness** verification succeeds.
+Downloads support Linux amd64/arm64 and Windows amd64. macOS downloads are not
+supported; source builds remain available.
 
 Follow the exact
 [`RELEASING.md`](https://github.com/Azure/taugrid/blob/main/cli/RELEASING.md)

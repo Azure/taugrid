@@ -38,7 +38,7 @@ Install these tools on the operator workstation:
 - Git
 - the released `tau` CLI
 
-Install the latest Tau CLI release with standard user permissions:
+On Linux amd64 or arm64, install the latest Tau CLI release with standard user permissions:
 
 ```bash
 curl -fsSL https://github.com/Azure/taugrid/releases/latest/download/install.sh | sh
@@ -50,8 +50,11 @@ helm version --short
 ```
 
 Add `$HOME/.local/bin` to your shell startup file so future terminals can find
-the CLI. The installer supports Linux and macOS on amd64 and arm64, verifies the
+the CLI. The shell installer supports Linux on amd64 and arm64, verifies the
 release checksum, and installs only the CLI.
+
+macOS release downloads are not supported. Use a Linux or Windows workstation,
+or [build from source](https://github.com/Azure/taugrid#install-the-tau-cli) on macOS.
 
 On Windows amd64, download the PowerShell installer and run it with standard
 user permissions:
@@ -73,7 +76,7 @@ terminals.
 
 For a pinned version, upgrades, source builds, or the optional Python SDK, see
 the [Tau CLI release assets](https://github.com/Azure/taugrid/releases) and the
-[repository installation instructions](https://github.com/Azure/taugrid#install-tau).
+[repository installation instructions](https://github.com/Azure/taugrid#install-the-tau-cli).
 
 ## 2. Prepare a Kubernetes cluster
 

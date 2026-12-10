@@ -30,6 +30,26 @@ SPEC.loader.exec_module(ready)
 SHA = "a" * 40
 TAG_OBJECT = "b" * 40
 TREE = "c" * 40
+LINUX_WINDOWS_ASSETS = (
+    "LICENSE",
+    "SHA256SUMS",
+    "install.ps1",
+    "install.sh",
+    "tau-gen-linux-amd64",
+    "tau-gen-linux-arm64",
+    "tau-gen-windows-amd64.exe",
+    "tau-linux-amd64",
+    "tau-linux-arm64",
+    "tau-windows-amd64.exe",
+)
+HISTORICAL_ASSETS = LINUX_WINDOWS_ASSETS + (
+    "tau-darwin-amd64",
+    "tau-darwin-arm64",
+    "tau-gen-darwin-amd64",
+    "tau-gen-darwin-arm64",
+)
+LINUX_WINDOWS_TARGETS = "linux/amd64 linux/arm64 windows/amd64"
+HISTORICAL_TARGETS = f"darwin/amd64 darwin/arm64 {LINUX_WINDOWS_TARGETS}"
 
 
 def release():
@@ -74,9 +94,9 @@ def chart_package(name, metadata=None):
     return output.getvalue()
 
 
-def published_release():
+def published_release(assets=LINUX_WINDOWS_ASSETS):
     wheel = "tau-0.1.3-py3-none-any.whl"
-    names = set(ready.RELEASE_ASSETS) | {wheel}
+    names = set(assets) | {wheel}
     payloads = {name: name.encode() for name in names - {"SHA256SUMS"}}
     checksums = "".join(
         f"{hashlib.sha256(payloads[name]).hexdigest()}  {name}\n"
@@ -114,8 +134,8 @@ class FakeHTTP:
 
 
 class FakeGitHub(ready.GitHub):
-    def __init__(self):
-        self.published, self.payloads = published_release()
+    def __init__(self, assets=LINUX_WINDOWS_ASSETS):
+        self.published, self.payloads = published_release(assets)
         super().__init__(FakeHTTP(self.payloads), "Azure/taugrid", None)
         self.ref = {"type": "tag", "sha": TAG_OBJECT}
         self.object = {"tag": "v1.2.3", "object": {"type": "commit", "sha": SHA}}
@@ -131,6 +151,65 @@ class FakeGitHub(ready.GitHub):
 
 
 class GateTests(unittest.TestCase):
+    def test_release_asset_contract_comes_from_tagged_targets(self):
+        for targets, assets in (
+            (HISTORICAL_TARGETS, HISTORICAL_ASSETS),
+            (LINUX_WINDOWS_TARGETS, LINUX_WINDOWS_ASSETS),
+        ):
+            github = FakeGitHub(assets)
+            source = f"RELEASE_TARGETS := {targets}\n"
+            with self.subTest(targets=targets), patch.object(
+                ready, "git", return_value=source
+            ) as source_git:
+                expected = ready.release_assets(SHA)
+                source_git.assert_called_once_with("show", f"{SHA}:cli/Makefile")
+                self.assertEqual(set(expected), set(assets))
+                github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl", expected)
+
+    def test_release_asset_contract_rejects_missing_ambiguous_or_unsafe_targets(self):
+        for source in (
+            "",
+            f"OTHER_TARGETS := {LINUX_WINDOWS_TARGETS}\n",
+            f"RELEASE_TARGETS = {LINUX_WINDOWS_TARGETS}\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS}\nRELEASE_TARGETS += darwin/amd64\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS}\nRELEASE_TARGETS := {HISTORICAL_TARGETS}\n",
+            f"override RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS}\n",
+            "RELEASE_TARGETS := $(shell touch unsafe)\n",
+            "RELEASE_TARGETS := $(OTHER_TARGETS)\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS} \\\n darwin/amd64\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS}; touch unsafe\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS} linux/amd64\n",
+            f"RELEASE_TARGETS := {LINUX_WINDOWS_TARGETS} linux/ppc64le\n",
+            "RELEASE_TARGETS := linux/amd64 windows/amd64\n",
+            f"RELEASE_TARGETS := darwin/amd64 {LINUX_WINDOWS_TARGETS}\n",
+        ):
+            with self.subTest(source=source), patch.object(
+                ready, "git", return_value=source
+            ), patch.object(
+                ready.subprocess,
+                "run",
+                side_effect=AssertionError("tagged code must not execute"),
+            ), self.assertRaisesRegex(artifacts.ReleaseError, "asset contract"):
+                ready.release_assets(SHA)
+        with patch.object(
+            ready,
+            "git",
+            side_effect=subprocess.CalledProcessError(128, ["git", "show"]),
+        ), self.assertRaisesRegex(artifacts.ReleaseError, "asset contract"):
+            ready.release_assets(SHA)
+
+    def test_release_rejects_assets_from_another_source_contract(self):
+        for actual, expected in (
+            (HISTORICAL_ASSETS, LINUX_WINDOWS_ASSETS),
+            (LINUX_WINDOWS_ASSETS, HISTORICAL_ASSETS),
+        ):
+            with self.subTest(actual=actual), self.assertRaisesRegex(
+                artifacts.ReleaseError, "asset set"
+            ):
+                FakeGitHub(actual).release(
+                    "v1.2.3", "tau-0.1.3-py3-none-any.whl", expected
+                )
+
     def test_exact_tag_resolves_without_workflow_dependency(self):
         self.assertEqual(
             FakeGitHub().resolve("v1.2.3"), ("v1.2.3", (TAG_OBJECT, SHA))
@@ -177,11 +256,13 @@ class GateTests(unittest.TestCase):
             github = FakeGitHub()
             github.published[field] = value
             with self.subTest(field=field), self.assertRaises(artifacts.ReleaseError):
-                github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+                github.release(
+                    "v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS
+                )
 
     def test_release_requires_exact_uploaded_asset_set_and_one_sdk_wheel(self):
         github = FakeGitHub()
-        github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+        github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS)
         for mutation, message in (
             (lambda assets: assets.pop(), "asset set"),
             (
@@ -206,7 +287,24 @@ class GateTests(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(
                 artifacts.ReleaseError, message
             ):
-                github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+                github.release(
+                    "v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS
+                )
+
+    def test_release_rejects_macos_downloads(self):
+        for binary in ("tau", "tau-gen"):
+            for arch in ("amd64", "arm64"):
+                name = f"{binary}-darwin-{arch}"
+                github = FakeGitHub()
+                github.published["assets"].append(
+                    {**github.published["assets"][0], "name": name}
+                )
+                with self.subTest(asset=name), self.assertRaisesRegex(
+                    artifacts.ReleaseError, "asset set"
+                ):
+                    github.release(
+                        "v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS
+                    )
 
     def test_release_checksums_match_asset_digests(self):
         github = FakeGitHub()
@@ -217,7 +315,7 @@ class GateTests(unittest.TestCase):
         )
         asset["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(artifacts.ReleaseError, "checksum mismatch"):
-            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS)
 
         github = FakeGitHub()
         checksum = next(
@@ -227,7 +325,7 @@ class GateTests(unittest.TestCase):
         )
         checksum["digest"] = "sha256:" + "d" * 64
         with self.assertRaisesRegex(artifacts.ReleaseError, "digest mismatch"):
-            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS)
 
         github = FakeGitHub()
         github.payloads["SHA256SUMS"] += b"invalid\n"
@@ -241,7 +339,7 @@ class GateTests(unittest.TestCase):
         )
         checksum["size"] = len(github.payloads["SHA256SUMS"])
         with self.assertRaisesRegex(artifacts.ReleaseError, "invalid SHA256SUMS"):
-            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+            github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl", LINUX_WINDOWS_ASSETS)
 
     def test_moved_tag_and_requested_source_are_rejected(self):
         with patch.object(
@@ -556,8 +654,14 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(len(registry.calls), 9)
 
     def test_entrypoint_writes_summary_only_after_success(self):
-        for succeeds in (True, False):
-            with self.subTest(succeeds=succeeds), tempfile.TemporaryDirectory() as work:
+        for succeeds, targets, assets in (
+            (True, HISTORICAL_TARGETS, HISTORICAL_ASSETS),
+            (True, LINUX_WINDOWS_TARGETS, LINUX_WINDOWS_ASSETS),
+            (False, LINUX_WINDOWS_TARGETS, LINUX_WINDOWS_ASSETS),
+        ):
+            with self.subTest(
+                succeeds=succeeds, targets=targets
+            ), tempfile.TemporaryDirectory() as work:
                 summary = Path(work) / "summary"
                 registry = PollTests.Registry()
                 if not succeeds:
@@ -571,7 +675,7 @@ class WiringTests(unittest.TestCase):
                         sys, "argv", ["verify", "--tag", "v1.2.3", "--commit", SHA]
                     ),
                     patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}),
-                    patch.object(ready, "GitHub", return_value=FakeGitHub()),
+                    patch.object(ready, "GitHub", return_value=FakeGitHub(assets)),
                     patch.object(ready, "Registry", return_value=registry),
                     patch.object(ready, "metadata", return_value=release()),
                     patch.object(
@@ -579,7 +683,15 @@ class WiringTests(unittest.TestCase):
                         "sdk_wheel",
                         return_value="tau-0.1.3-py3-none-any.whl",
                     ),
-                    patch.object(ready, "git", side_effect=[TAG_OBJECT, SHA]),
+                    patch.object(
+                        ready,
+                        "git",
+                        side_effect=[
+                            TAG_OBJECT,
+                            SHA,
+                            f"RELEASE_TARGETS := {targets}",
+                        ],
+                    ),
                 ):
                     if succeeds:
                         ready.main()

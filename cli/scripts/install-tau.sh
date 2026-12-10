@@ -10,6 +10,20 @@ license_dir="${TAU_LICENSE_DIR:-${HOME:?HOME must be set}/.local/share/doc/tau}"
 default_version="@TAU_VERSION@"
 version="${TAU_VERSION:-$default_version}"
 
+case "$(uname -s)" in
+  Darwin)
+    echo "tau installer: macOS release downloads are not supported. Use Linux (amd64 or arm64), Windows (amd64), or build from source: https://github.com/$repository#install-the-tau-cli" >&2
+    exit 1
+    ;;
+  Linux)
+    os="linux"
+    ;;
+  *)
+    echo "tau installer: unsupported operating system '$(uname -s)'" >&2
+    exit 1
+    ;;
+esac
+
 github_cli_authenticated=false
 if command -v gh >/dev/null 2>&1 &&
   gh auth status --hostname github.com >/dev/null 2>&1; then
@@ -39,19 +53,6 @@ if ! printf '%s\n' "$version" | grep -Eq "$semver_re"; then
   echo "tau installer: invalid release version '$version'" >&2
   exit 1
 fi
-
-case "$(uname -s)" in
-  Darwin)
-    os="darwin"
-    ;;
-  Linux)
-    os="linux"
-    ;;
-  *)
-    echo "tau installer: unsupported operating system '$(uname -s)'" >&2
-    exit 1
-    ;;
-esac
 
 case "$(uname -m)" in
   x86_64 | amd64)
