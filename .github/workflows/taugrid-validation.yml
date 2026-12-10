@@ -307,7 +307,7 @@ jobs:
     name: Release / Reproduce assets
     needs: release-detect
     if: needs.release-detect.outputs.enabled == 'true'
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Check out repository
@@ -372,10 +372,6 @@ jobs:
             SHA256SUMS
             install.sh
             install.ps1
-            tau-darwin-amd64
-            tau-darwin-arm64
-            tau-gen-darwin-amd64
-            tau-gen-darwin-arm64
             tau-gen-linux-amd64
             tau-gen-linux-arm64
             tau-linux-amd64
@@ -393,16 +389,16 @@ jobs:
           while read -r _ asset; do
             cmp "$first/$asset" "$second/$asset"
             case "$asset" in
-              tau-darwin-* | tau-linux-* | tau-windows-* | tau-gen-darwin-* | tau-gen-linux-* | tau-gen-windows-*)
+              tau-linux-* | tau-windows-* | tau-gen-linux-* | tau-gen-windows-*)
                 go version -m "$first/$asset"
                 ;;
             esac
           done < "$first/SHA256SUMS"
 
           host_arch="$(go env GOHOSTARCH)"
-          test "$("$first/tau-darwin-$host_arch" version --short)" = "$VERSION"
-          "$first/tau-darwin-$host_arch" --help >/dev/null
-          "$first/tau-gen-darwin-$host_arch" --help >/dev/null
+          test "$("$first/tau-linux-$host_arch" version --short)" = "$VERSION"
+          "$first/tau-linux-$host_arch" --help >/dev/null
+          "$first/tau-gen-linux-$host_arch" --help >/dev/null
 
       - name: Upload preflight assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

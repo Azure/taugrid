@@ -141,5 +141,48 @@ fi
 if grep -Eq '^[[:space:]]+(publish|smoke|smoke-windows):' "$ASSET_BUILD"; then
   fail "standalone release workflow must remain build-only"
 fi
+asset_job_block() {
+  local job="$1"
+  awk -v job="${job}" '
+    $0 == "  " job ":" {
+      in_job = 1
+    }
+    in_job && $0 ~ /^  [[:alnum:]_-]+:$/ && $0 != "  " job ":" {
+      exit
+    }
+    in_job {
+      print
+    }
+  ' "$ASSET_BUILD"
+}
+
+build_block="$(asset_job_block build)"
+grep -Fq 'go-version: "1.27.4-1"' <<<"${build_block}" ||
+  fail "release assets must use Microsoft Go 1.27.4-1"
+grep -Fq 'go-download-base-url: https://aka.ms/golang/release/latest' <<<"${build_block}" ||
+  fail "release assets must use the Microsoft Go download source"
+grep -Fq 'microsoft_toolset_version=go1.27.4-1-microsoft' <<<"${build_block}" ||
+  fail "release assets must verify the Microsoft Go toolset identity"
+grep -Fq 'runs-on: ubuntu-latest' <<<"${build_block}" ||
+  fail "release assets must build on Linux"
+windows_block="$(asset_job_block validate-windows-assets)"
+grep -Fq 'needs: build' <<<"${windows_block}" ||
+  fail "Windows binaries must retain native validation after the build"
+grep -Fq 'runs-on: windows-latest' <<<"${windows_block}" ||
+  fail "Windows binaries must retain a native Windows validation host"
+for workflow in "${ASSET_BUILD}" "${REPO_ROOT}/.github/workflows/taugrid-validation.yml"; do
+  if grep -Eiq 'darwin|macos' "${workflow}"; then
+    fail "release workflows must not require macOS hosts or assets"
+  fi
+  grep -Fq "\"\$first/tau-linux-\$host_arch\" version --short" "${workflow}" ||
+    fail "reproducibility checks must exercise the native Linux CLI"
+  grep -Fq "\"\$first/tau-gen-linux-\$host_arch\" --help" "${workflow}" ||
+    fail "reproducibility checks must exercise the native Linux generator"
+done
+grep -Fxq 'RELEASE_TARGETS := linux/amd64 linux/arm64 windows/amd64' "${REPO_ROOT}/cli/Makefile" ||
+  fail "both binaries must use the supported Linux and Windows release targets"
+if grep -Fq 'GOHOSTOS' "${REPO_ROOT}/cli/Makefile"; then
+  fail "cross-compiled release assets must not require a macOS host"
+fi
 
 echo "Release publisher contract tests passed"

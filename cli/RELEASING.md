@@ -18,9 +18,9 @@ publishes all artifacts and the public verifier confirms their provenance.
 
 The GitHub Release contains:
 
-- `tau-{darwin,linux}-{amd64,arm64}`
+- `tau-linux-{amd64,arm64}`
 - `tau-windows-amd64.exe`
-- `tau-gen-{darwin,linux}-{amd64,arm64}`
+- `tau-gen-linux-{amd64,arm64}`
 - `tau-gen-windows-amd64.exe`
 - `tau-<sdk-version>-py3-none-any.whl`
 - `install.sh`
@@ -28,10 +28,10 @@ The GitHub Release contains:
 - `LICENSE`
 - `SHA256SUMS`
 
-Linux binaries are statically linked. Darwin binaries use CGO for macOS
-Keychain access and target macOS 13.0 or newer. Windows binaries are native PE
-executables. The Python SDK wheel is built twice and compared before
-publication.
+Linux binaries are statically linked. Windows binaries are native PE
+executables. macOS release downloads are not supported. macOS source builds
+remain available with CGO for Keychain access. The Python SDK wheel is built
+twice and compared before publication.
 
 The four coordinated image indexes must contain `linux/amd64` and
 `linux/arm64` manifests and carry
@@ -139,7 +139,9 @@ payload after image and chart publication succeeds.
 
 ## Local release checks
 
-Build the CLI/SDK asset set twice from a clean checkout:
+Build the CLI/SDK asset set twice from a clean Linux checkout using Microsoft Go
+`1.27.4-1` (`go1.27.4-1-microsoft`). Linux amd64/arm64 and Windows amd64 release
+binaries use CGO disabled:
 
 ```bash
 python3 -m venv /tmp/tau-release-venv
@@ -225,3 +227,8 @@ Exit `0` means the exact public distribution is ready. Exit `3` means one or
 more expected public artifacts still return `404`. Verification, provenance,
 authentication, rate-limit, server, and network failures return `1`; invalid
 usage returns `2`.
+
+Distribution-contract changes apply only to newly reviewed source. Existing
+annotated tags and published assets remain immutable. A tag whose source still
+requires Darwin assets cannot publish a Linux/Windows-only release through this
+change; maintainers must approve a new source commit and release tag instead.

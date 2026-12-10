@@ -14,9 +14,10 @@ supported GPU SKU. The GPU ResourceFlavor labels match the node-pool labels.
 - Terraform 1.9 or later
 - Approved Azure credentials usable by both the AzureRM and AzAPI providers
 - `tau`, `helm`, and `kubectl` on PATH. Install the matching released `tau`
-  binary for Linux or macOS with `install.sh`. On Windows amd64, download the
+  binary for Linux amd64/arm64 with `install.sh`. On Windows amd64, download the
   release `install.ps1`, run it, and add `%LOCALAPPDATA%\TauGrid\bin` to PATH;
   alternatively pass the installed executable path to the verification script.
+  macOS release downloads are not supported; build `tau` from source on macOS.
 - PowerShell 7. Terraform uses it for local installation commands and the
   maintainer verification entry point on Windows, Linux, and macOS. Linux,
   WSL, and macOS deployments can instead set

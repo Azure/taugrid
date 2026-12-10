@@ -208,6 +208,19 @@ class GateTests(unittest.TestCase):
             ):
                 github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
 
+    def test_release_rejects_macos_downloads(self):
+        for binary in ("tau", "tau-gen"):
+            for arch in ("amd64", "arm64"):
+                name = f"{binary}-darwin-{arch}"
+                github = FakeGitHub()
+                github.published["assets"].append(
+                    {**github.published["assets"][0], "name": name}
+                )
+                with self.subTest(asset=name), self.assertRaisesRegex(
+                    artifacts.ReleaseError, "asset set"
+                ):
+                    github.release("v1.2.3", "tau-0.1.3-py3-none-any.whl")
+
     def test_release_checksums_match_asset_digests(self):
         github = FakeGitHub()
         asset = next(

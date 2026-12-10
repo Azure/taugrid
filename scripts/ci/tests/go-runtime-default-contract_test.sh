@@ -60,7 +60,6 @@ readonly -a SYSTEM_CRYPTO_BUILD_FILES=(
 
 test "$(cat "${REPO_ROOT}/.go-version")" = "${GO_TOOLCHAIN_VERSION}"
 grep -Fq "MICROSOFT_GO_TOOLSET := ${MICROSOFT_GO_TOOLSET}" "${REPO_ROOT}/cli/Makefile"
-grep -Fq "DARWIN_MIN_VERSION := 13.0" "${REPO_ROOT}/cli/Makefile"
 
 for file in "${MODULE_FILES[@]}"; do
   grep -Fxq "go ${GO_MODULE_VERSION}" "${REPO_ROOT}/${file}"

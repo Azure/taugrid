@@ -18,10 +18,7 @@ BUILD_FLAGS := -trimpath -mod=readonly -buildvcs=false
 
 STATICCHECK_VERSION := v0.8.2
 RELEASE_DIR := bin/release
-RELEASE_TARGETS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64
-DARWIN_MIN_VERSION := 13.0
-DARWIN_CGO_CFLAGS := -O2 -g -mmacosx-version-min=$(DARWIN_MIN_VERSION)
-DARWIN_CGO_LDFLAGS := -mmacosx-version-min=$(DARWIN_MIN_VERSION)
+RELEASE_TARGETS := linux/amd64 linux/arm64 windows/amd64
 PYTHON_WHEEL ?=
 
 build:
@@ -62,8 +59,6 @@ verify-release-inputs:
 	  { echo "COMMIT must be a full 40-character git SHA, got '$(COMMIT)'" >&2; exit 1; }
 	@test "$(COMMIT)" = "$$(git rev-parse HEAD)" || \
 	  { echo "COMMIT $(COMMIT) does not match HEAD $$(git rev-parse HEAD)" >&2; exit 1; }
-	@test "$$(go env GOHOSTOS)" = "darwin" || \
-	  { echo "release builds require macOS because Darwin token-cache support requires CGO" >&2; exit 1; }
 
 verify-release-toolchain:
 	@go version -m "$$(command -v go)" | grep -Fq "microsoft_toolset_version=$(MICROSOFT_GO_TOOLSET)" || \
@@ -75,19 +70,13 @@ release-binaries: verify-release-inputs verify-release-toolchain
 	@mkdir -p "$(RELEASE_DIR)"
 	@for target in $(RELEASE_TARGETS); do \
 	  os=$${target%/*}; arch=$${target#*/}; \
-	  if [ "$$os" = "darwin" ]; then \
-	    cgo=1; cgo_cflags="$(DARWIN_CGO_CFLAGS)"; cgo_ldflags="$(DARWIN_CGO_LDFLAGS)"; \
-	  else \
-	    cgo=0; cgo_cflags=""; cgo_ldflags=""; \
-	  fi; \
 	  for spec in "$(BINARY):$(PKG)" "$(GEN_BINARY):$(GEN_PKG)"; do \
 	    name=$${spec%%:*}; pkg=$${spec#*:}; \
 	    suffix=""; \
 	    if [ "$$os" = "windows" ]; then suffix=".exe"; fi; \
 	    out="$(RELEASE_DIR)/$$name-$$os-$$arch$$suffix"; \
 	    echo "build $$out"; \
-	    MACOSX_DEPLOYMENT_TARGET=$(DARWIN_MIN_VERSION) CGO_CFLAGS="$$cgo_cflags" CGO_LDFLAGS="$$cgo_ldflags" \
-	      GOOS=$$os GOARCH=$$arch CGO_ENABLED=$$cgo \
+	    GOOS=$$os GOARCH=$$arch CGO_ENABLED=0 \
 	      go build $(BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o "$$out" "$$pkg" || exit 1; \
 	  done; \
 	done
