@@ -25,8 +25,8 @@ read only and cannot publish a release.
 
 Never overwrite an existing release or asset. Do not update downstream minimum
 versions until full public **Release readiness** verification succeeds.
-Downloads support Linux amd64/arm64 and Windows amd64. macOS downloads are not
-supported; source builds remain available.
+Downloads support macOS amd64/arm64, Linux amd64/arm64, and Windows amd64,
+cross-compiled with `CGO_ENABLED=0` on Linux.
 
 Follow the exact
 [`RELEASING.md`](https://github.com/Azure/taugrid/blob/main/cli/RELEASING.md)

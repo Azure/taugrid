@@ -18,7 +18,7 @@ BUILD_FLAGS := -trimpath -mod=readonly -buildvcs=false
 
 STATICCHECK_VERSION := v0.8.2
 RELEASE_DIR := bin/release
-RELEASE_TARGETS := linux/amd64 linux/arm64 windows/amd64
+RELEASE_TARGETS := darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64
 PYTHON_WHEEL ?=
 
 build:

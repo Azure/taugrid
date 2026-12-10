@@ -141,32 +141,31 @@ run_stamped_case() {
   test "$("$install_dir/tau" version --short)" = "v1.2.3"
 }
 
+write_binary "tau-darwin-amd64"
+write_binary "tau-darwin-arm64"
 write_binary "tau-linux-amd64"
 write_binary "tau-linux-arm64"
 write_checksums
 
+run_stamped_case "Darwin" "x86_64" "tau-darwin-amd64" "1"
+run_stamped_case "Darwin" "arm64" "tau-darwin-arm64" "0"
 run_stamped_case "Linux" "x86_64" "tau-linux-amd64" "1"
 run_stamped_case "Linux" "aarch64" "tau-linux-arm64" "0"
 
 touch "$release_dir/network-forbidden"
-for machine in x86_64 arm64; do
-  for candidate in "$installer" "$stamped_installer"; do
-    unsupported_install_dir="$tmp_dir/install-Darwin-$machine"
-    if MOCK_RELEASE_DIR="$release_dir" \
-      MOCK_UNAME_M="$machine" \
-      MOCK_UNAME_S="Darwin" \
-      PATH="$mock_bin:$PATH" \
-      TAU_INSTALL_DIR="$unsupported_install_dir" \
-      "$candidate" >"$tmp_dir/unsupported.log" 2>&1; then
-      echo "installer accepted macOS" >&2
-      exit 1
-    fi
-    grep -Fq "macOS release downloads are not supported" "$tmp_dir/unsupported.log"
-    grep -Fq "build from source:" "$tmp_dir/unsupported.log"
-    test ! -e "$unsupported_install_dir"
-    test ! -e "$release_dir/network-attempted"
-  done
-done
+unsupported_install_dir="$tmp_dir/install-FreeBSD-x86_64"
+if MOCK_RELEASE_DIR="$release_dir" \
+  MOCK_UNAME_M="x86_64" \
+  MOCK_UNAME_S="FreeBSD" \
+  PATH="$mock_bin:$PATH" \
+  TAU_INSTALL_DIR="$unsupported_install_dir" \
+  "$stamped_installer" >"$tmp_dir/unsupported.log" 2>&1; then
+  echo "installer accepted unsupported operating system" >&2
+  exit 1
+fi
+grep -Fq "unsupported operating system 'FreeBSD'" "$tmp_dir/unsupported.log"
+test ! -e "$unsupported_install_dir"
+test ! -e "$release_dir/network-attempted"
 rm "$release_dir/network-forbidden"
 
 latest_install_dir="$tmp_dir/install-latest"

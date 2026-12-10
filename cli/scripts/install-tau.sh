@@ -12,8 +12,7 @@ version="${TAU_VERSION:-$default_version}"
 
 case "$(uname -s)" in
   Darwin)
-    echo "tau installer: macOS release downloads are not supported. Use Linux (amd64 or arm64), Windows (amd64), or build from source: https://github.com/$repository#install-the-tau-cli" >&2
-    exit 1
+    os="darwin"
     ;;
   Linux)
     os="linux"

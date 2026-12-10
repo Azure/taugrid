@@ -45,6 +45,10 @@ expected=(
   SHA256SUMS
   install.sh
   install.ps1
+  tau-darwin-amd64
+  tau-darwin-arm64
+  tau-gen-darwin-amd64
+  tau-gen-darwin-arm64
   tau-gen-linux-amd64
   tau-gen-linux-arm64
   tau-linux-amd64
@@ -62,7 +66,7 @@ diff -u "$first/SHA256SUMS" "$second/SHA256SUMS"
 while read -r _ asset; do
   cmp "$first/$asset" "$second/$asset"
   case "$asset" in
-    tau-linux-* | tau-windows-* | tau-gen-linux-* | tau-gen-windows-*)
+    tau-darwin-* | tau-linux-* | tau-windows-* | tau-gen-darwin-* | tau-gen-linux-* | tau-gen-windows-*)
       go version -m "$first/$asset"
       ;;
   esac
