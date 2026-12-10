@@ -56,12 +56,6 @@ ${PAYLOAD_INIT_CONTAINERS_HEAD}          containers:
               env:
                 - { name: HF_HOME, value: "/tmp/hf" }
                 - { name: GIT_PYTHON_REFRESH, value: "quiet" }
-                - { name: TAU_DATA_DIR, value: "/data" }
-                - { name: TAU_HOT_DIR, value: "/mnt" }
-                - { name: TAU_DATASETS_DIR, value: "/mnt/datasets" }
-                - { name: TAU_CHECKPOINTS_DIR, value: "/mnt/checkpoints" }
-                - { name: TAU_DURABLE_DATASETS_DIR, value: "/data/datasets" }
-                - { name: TAU_DURABLE_CHECKPOINTS_DIR, value: "/data/checkpoints" }
                 - { name: TAU_METRICS_HISTORY, value: "/data/checkpoints/finetunes/${NAME}/metrics-history.jsonl" }
 ${RUNTIME_ENV_HEAD}
               resources:
@@ -125,12 +119,6 @@ ${PAYLOAD_INIT_CONTAINERS_WORKER}            containers:
                 env:
                   - { name: HF_HOME, value: "/tmp/hf" }
                   - { name: GIT_PYTHON_REFRESH, value: "quiet" }
-                  - { name: TAU_DATA_DIR, value: "/data" }
-                  - { name: TAU_HOT_DIR, value: "/mnt" }
-                  - { name: TAU_DATASETS_DIR, value: "/mnt/datasets" }
-                  - { name: TAU_CHECKPOINTS_DIR, value: "/mnt/checkpoints" }
-                  - { name: TAU_DURABLE_DATASETS_DIR, value: "/data/datasets" }
-                  - { name: TAU_DURABLE_CHECKPOINTS_DIR, value: "/data/checkpoints" }
                   - { name: TAU_METRICS_HISTORY, value: "/data/checkpoints/finetunes/${NAME}/metrics-history.jsonl" }
 ${RUNTIME_ENV_WORKER}
 {{if .RDMAEnabled}}                securityContext:

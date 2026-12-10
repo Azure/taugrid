@@ -243,6 +243,12 @@ func Render(opts RenderOptions) ([]byte, error) {
 	}
 	pip := opts.Manifest.RuntimePip()
 	runtimeEnv := opts.Manifest.RuntimeEnv()
+	if kind == WorkloadKindRayJob && opts.Manifest.IsCPUOnly() {
+		runtimeEnv, err = envspec.Merge(envspec.FromMap(storage.RuntimeEnv()), runtimeEnv)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if experiment != "" {
 		runtimeEnv, err = envspec.Merge(runtimeEnv, envspec.FromMap(map[string]string{
 			"TAU_EXPERIMENT": experiment,

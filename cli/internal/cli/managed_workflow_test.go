@@ -15,6 +15,7 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/manifest"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -1722,27 +1723,63 @@ runtime:
 		"worker": workerSpec,
 	} {
 		podMap, _ := podSpec.(map[string]any)
-		rawPod, marshalErr := yaml.Marshal(podMap)
-		if marshalErr != nil {
-			t.Fatalf("marshal %s podSpec: %v", label, marshalErr)
+		volumes, _ := podMap["volumes"].([]any)
+		hasHotVolume := false
+		for _, raw := range volumes {
+			vol, ok := raw.(map[string]any)
+			if ok && vol["name"] == "tau-hot" {
+				emptyDir, ok := vol["emptyDir"].(map[string]any)
+				if !ok || len(emptyDir) != 0 {
+					t.Fatalf("%s pod tau-hot volume = %+v, want emptyDir: {}", label, vol)
+				}
+				hasHotVolume = true
+				break
+			}
 		}
-		podYAML := string(rawPod)
-		for _, want := range []string{
-			"name: tau-hot",
-			"mountPath: /mnt",
-			"name: TAU_HOT_DIR",
-			"value: /mnt",
-			"name: TAU_DATASETS_DIR",
-			"value: /mnt/datasets",
-			"name: TAU_CHECKPOINTS_DIR",
-			"value: /mnt/checkpoints",
-			"name: TAU_DURABLE_DATASETS_DIR",
-			"value: /data/datasets",
-			"name: TAU_DURABLE_CHECKPOINTS_DIR",
-			"value: /data/checkpoints",
-		} {
-			if !strings.Contains(podYAML, want) {
-				t.Fatalf("%s pod missing %q:\n%s", label, want, podYAML)
+		if !hasHotVolume {
+			t.Fatalf("%s pod missing tau-hot volume: %+v", label, volumes)
+		}
+
+		containers, _ := podMap["containers"].([]any)
+		if len(containers) == 0 {
+			t.Fatalf("%s pod missing containers", label)
+		}
+		container, _ := containers[0].(map[string]any)
+		mounts, _ := container["volumeMounts"].([]any)
+		hasHotMount := false
+		for _, raw := range mounts {
+			mount, ok := raw.(map[string]any)
+			if ok && mount["name"] == "tau-hot" {
+				if mount["mountPath"] != storage.HotRoot {
+					t.Fatalf("%s tau-hot mountPath = %v, want %s", label, mount["mountPath"], storage.HotRoot)
+				}
+				hasHotMount = true
+				break
+			}
+		}
+		if !hasHotMount {
+			t.Fatalf("%s container missing tau-hot mount: %+v", label, mounts)
+		}
+
+		envList, _ := container["env"].([]any)
+		envValues := map[string]string{}
+		envCounts := map[string]int{}
+		for _, raw := range envList {
+			entry, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := entry["name"].(string)
+			val, _ := entry["value"].(string)
+			envCounts[name]++
+			envValues[name] = val
+		}
+		for name, want := range storage.RuntimeEnv() {
+			if envCounts[name] != 1 {
+				t.Fatalf("%s env %s appeared %d times, want 1", label, name, envCounts[name])
+			}
+			if envValues[name] != want {
+				t.Fatalf("%s env %s = %q, want %q", label, name, envValues[name], want)
 			}
 		}
 	}
