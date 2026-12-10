@@ -11,6 +11,7 @@ import (
 	"maps"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"text/template"
@@ -334,6 +335,9 @@ func Render(opts RenderOptions) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if kind == WorkloadKindRayJob && opts.Manifest.IsCPUOnly() {
+		runtimeEnv = orderEnvVars(runtimeEnv, storage.RuntimeEnv())
 	}
 	if err := runconfig.ValidateLiteralEnvPayloads(envspec.DirectMap(runtimeEnv)); err != nil {
 		return nil, err
@@ -1606,4 +1610,115 @@ func shellQuote(s string) string {
 		return "''"
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func envVarReferences(value string, known map[string]bool) []string {
+	var refs []string
+	seen := map[string]bool{}
+	for i := 0; i < len(value); i++ {
+		if value[i] != '$' || i+1 >= len(value) {
+			continue
+		}
+		if value[i+1] == '$' {
+			i++
+			continue
+		}
+		if value[i+1] != '(' {
+			continue
+		}
+		end := strings.IndexByte(value[i+2:], ')')
+		if end <= 0 {
+			continue
+		}
+		name := value[i+2 : i+2+end]
+		if known[name] && !seen[name] {
+			seen[name] = true
+			refs = append(refs, name)
+		}
+		i += 2 + end
+	}
+	return refs
+}
+
+func orderEnvVars(vars []envspec.Var, priorityKeys map[string]string) []envspec.Var {
+	if len(vars) <= 1 {
+		return vars
+	}
+	byName := make(map[string]envspec.Var, len(vars))
+	known := make(map[string]bool, len(vars))
+	for _, v := range vars {
+		byName[v.Name] = v
+		known[v.Name] = true
+	}
+	inDegree := make(map[string]int, len(byName))
+	dependents := make(map[string][]string, len(byName))
+	for name, v := range byName {
+		if v.ValueFrom != nil {
+			continue
+		}
+		for _, dep := range envVarReferences(v.Value, known) {
+			if dep == name {
+				continue
+			}
+			inDegree[name]++
+			dependents[dep] = append(dependents[dep], name)
+		}
+	}
+
+	lessNames := func(a, b string) bool {
+		_, aPriority := priorityKeys[a]
+		_, bPriority := priorityKeys[b]
+		if aPriority != bPriority {
+			return aPriority
+		}
+		return a < b
+	}
+
+	var ready []string
+	for name := range byName {
+		if inDegree[name] == 0 {
+			ready = append(ready, name)
+		}
+	}
+	sort.Slice(ready, func(i, j int) bool {
+		return lessNames(ready[i], ready[j])
+	})
+
+	emitted := make(map[string]bool, len(byName))
+	out := make([]envspec.Var, 0, len(byName))
+	for len(out) < len(byName) {
+		var next string
+		if len(ready) > 0 {
+			next = ready[0]
+			ready = ready[1:]
+		} else {
+			for name := range byName {
+				if !emitted[name] && (next == "" || lessNames(name, next)) {
+					next = name
+				}
+			}
+		}
+		if emitted[next] {
+			continue
+		}
+		emitted[next] = true
+		out = append(out, byName[next])
+		addedReady := false
+		for _, dependent := range dependents[next] {
+			if emitted[dependent] {
+				continue
+			}
+			inDegree[dependent]--
+			if inDegree[dependent] == 0 {
+				ready = append(ready, dependent)
+				addedReady = true
+			}
+		}
+		if addedReady {
+			sort.Slice(ready, func(i, j int) bool {
+				return lessNames(ready[i], ready[j])
+			})
+		}
+	}
+	return out
 }
