@@ -144,7 +144,7 @@ exact asset inventory, checksum verification, and native Linux smoke checks.
 ## Local release checks
 
 Build the CLI/SDK asset set twice from a clean Linux checkout using Microsoft Go
-`1.27.4-1` (`go1.27.4-1-microsoft`). Linux amd64/arm64 and Windows amd64 release
+`1.27.5-1` (`go1.27.5-1-microsoft`). Linux amd64/arm64 and Windows amd64 release
 binaries use CGO disabled:
 
 ```bash
