@@ -258,6 +258,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.workerCPULimit = c.Compute.WorkerCPULimit
 	o.workerMemoryLimit = c.Compute.WorkerMemLimit
 	o.runtimePip = append([]string{}, c.Runtime.Pip...)
+	o.shmSize = c.Runtime.ShmSize
 	o.env = mapToKeyValueList(c.Runtime.Env)
 	o.envSecrets = mapToKeyValueList(c.Runtime.EnvSecret)
 	o.envKV = mapToKeyValueList(c.Runtime.EnvKV)

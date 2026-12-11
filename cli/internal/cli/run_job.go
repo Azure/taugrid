@@ -270,6 +270,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		EnvSecrets:              envSecrets,
 		RedactSecrets:           o.dryRun == "client",
 		SecurityMode:            o.securityMode,
+		ShmSize:                 o.shmSize,
 		RDMA:                    runconfig.NormalizeRDMA(o.rdma),
 		Profile:                 profileOptions,
 		NodeSelector:            nodeSelector,

@@ -62,6 +62,7 @@ type managedConfigProjection struct {
 	Runtime       struct {
 		Image      string            `yaml:"image"`
 		WorkingDir string            `yaml:"working_dir"`
+		ShmSize    string            `yaml:"shm_size"`
 		Pip        []string          `yaml:"pip"`
 		EnvKV      map[string]string `yaml:"env_kv"`
 	} `yaml:"runtime"`
@@ -116,6 +117,7 @@ type Workflow struct {
 type Runtime struct {
 	Image      string            `yaml:"image"`
 	WorkingDir string            `yaml:"working_dir"`
+	ShmSize    string            `yaml:"shm_size"`
 	Pip        []string          `yaml:"pip"`
 	Env        map[string]string `yaml:"env"`
 	EnvSecret  map[string]string `yaml:"env_secret"`
@@ -128,7 +130,10 @@ type RDMA struct {
 	Enabled bool `yaml:"enabled"`
 }
 
-const DefaultRDMAShmSize = "32Gi"
+const (
+	DefaultShmSize     = "16Gi"
+	DefaultRDMAShmSize = "32Gi"
+)
 
 var qualifiedNameSegmentRE = regexp.MustCompile(`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`)
 
@@ -493,6 +498,7 @@ func (p managedConfigProjection) config() Config {
 		Runtime: Runtime{
 			Image:      p.Runtime.Image,
 			WorkingDir: p.Runtime.WorkingDir,
+			ShmSize:    p.Runtime.ShmSize,
 			Pip:        p.Runtime.Pip,
 			EnvKV:      p.Runtime.EnvKV,
 		},
@@ -530,6 +536,9 @@ func (c Config) ValidateDirect() error {
 	if err := ValidateContainerWorkingDir(c.Runtime.WorkingDir); err != nil {
 		return err
 	}
+	if err := ValidateShmSize(c.Runtime.ShmSize); err != nil {
+		return err
+	}
 	if err := c.Run.Source.Validate(); err != nil {
 		return err
 	}
@@ -564,6 +573,20 @@ func ValidateContainerWorkingDir(value string) error {
 	}
 	if strings.TrimSpace(value) != value || !path.IsAbs(value) || path.Clean(value) != value || strings.Contains(value, `\`) {
 		return fmt.Errorf("runtime.working_dir %q must be a clean absolute container path", value)
+	}
+	return nil
+}
+
+func ValidateShmSize(value string) error {
+	if value == "" {
+		return nil
+	}
+	quantity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return fmt.Errorf("runtime.shm_size %q is not a valid Kubernetes resource quantity", value)
+	}
+	if quantity.Sign() <= 0 {
+		return fmt.Errorf("runtime.shm_size must be > 0, got %q", value)
 	}
 	return nil
 }
@@ -1029,6 +1052,12 @@ func (c Config) ValidateExecution(engine string) error {
 	}
 	if err := ValidateContainerWorkingDir(c.Runtime.WorkingDir); err != nil {
 		return err
+	}
+	if err := ValidateShmSize(c.Runtime.ShmSize); err != nil {
+		return err
+	}
+	if c.Runtime.ShmSize != "" && (c.Workflow.File != "" || c.LooksLikeManagedWorkflow()) {
+		return fmt.Errorf("runtime.shm_size requires direct Job or RayJob dispatch and cannot be used with workflow.file")
 	}
 	if c.Run.TTLSecondsAfterFinished != nil {
 		if *c.Run.TTLSecondsAfterFinished <= 0 {

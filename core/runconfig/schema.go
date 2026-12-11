@@ -69,6 +69,7 @@ var fieldCatalog = map[string]FieldInfo{
 	"runtime":               {Status: statusSupported, Description: "Container runtime settings for direct run configs."},
 	"runtime.image":         {Status: statusSupported, Description: "Container image override."},
 	"runtime.working_dir":   {Status: statusDirectOnly, Description: "Clean absolute initial working directory inside the main container. Direct Jobs only; maps to Kubernetes container.workingDir and does not ship local files.", Notes: "This is distinct from RayJob-only run.working_dir, which is a host-relative project directory packaged into Ray runtime_env."},
+	"runtime.shm_size":      {Status: statusDirectOnly, Description: "Size limit for the memory-backed /dev/shm emptyDir volume (dshm) as a positive Kubernetes resource quantity such as 16Gi or 64Gi. Direct Jobs and RayJobs only. When omitted, multi-GPU direct Jobs, multi-process/multi-node torchrun Jobs, and RayJobs default to 16Gi (or 32Gi with runtime.rdma.enabled: true). Managed workflow configs reject this field."},
 	"runtime.pip":           {Status: statusSupported, Description: "Python packages installed through Ray runtime_env for RayJob dispatch."},
 	"runtime.env":           {Status: statusSupported, Description: "Literal non-secret environment variables."},
 	"runtime.env_secret":    {Status: statusSupported, Description: "Secret-backed environment variables as a map from env var name to SECRET_NAME:KEY. Client dry-run redacts the referenced Secret name and key while showing that a secret dependency exists."},
