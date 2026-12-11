@@ -409,3 +409,21 @@ func TestBuild_NoTopologyIntentNoops(t *testing.T) {
 		t.Fatalf("plain profile should produce empty plan: %#v", plan)
 	}
 }
+
+func TestValidateGPUClassNodeSelector(t *testing.T) {
+	if err := ValidateGPUClassNodeSelector(GPUClassH200141GB, map[string]string{"tau.azure.com/site": "east"}); err != nil {
+		t.Fatalf("absent gpu-class selector rejected: %v", err)
+	}
+	if err := ValidateGPUClassNodeSelector(GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: GPUClassH200141GB}); err != nil {
+		t.Fatalf("matching gpu-class selector rejected: %v", err)
+	}
+	if err := ValidateGPUClassNodeSelector(GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: ""}); err == nil {
+		t.Fatal("empty gpu-class selector accepted concrete gpu_class")
+	}
+	if err := ValidateGPUClassNodeSelector(GPUClassAny, map[string]string{workloadmeta.NodeLabelGPUClass: ""}); err == nil {
+		t.Fatal("empty gpu-class selector accepted gpu_class=any")
+	}
+	if err := ValidateGPUClassNodeSelector(GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: "H200-141GB"}); err == nil {
+		t.Fatal("different-case gpu-class selector accepted concrete gpu_class")
+	}
+}

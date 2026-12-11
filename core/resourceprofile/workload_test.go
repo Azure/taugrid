@@ -5,6 +5,7 @@ package profile
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -420,5 +421,55 @@ func TestProfileSetHashOmitsUnsetHotVolume(t *testing.T) {
 	}
 	if before == after {
 		t.Fatal("hash did not change when hotVolume was set")
+	}
+}
+
+func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
+	p := testResolvedProfile("research-1gpu")
+	if classes, published := p.GPUClassesFor("gpu-cq", "nvidia.com/gpu"); published || classes != nil {
+		t.Fatalf("unset capabilities = (%v, %v), want (nil, false)", classes, published)
+	}
+	baseHash, err := ProfileSetHash([]ResolvedWorkloadProfile{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.GPUClassCapabilities = []ResolvedGPUClassCapability{
+		{ClusterQueue: "gpu-cq", Resource: "nvidia.com/mig-1g.18gb", GPUClasses: []string{"h200-141gb"}},
+		{ClusterQueue: "gpu-cq", Resource: "nvidia.com/gpu", GPUClasses: []string{"h200-141gb", "H200-141GB", "a100-80gb", "h200-141gb"}},
+	}
+	normalized, err := NormalizeResolvedWorkloadProfile(p)
+	if err != nil {
+		t.Fatalf("NormalizeResolvedWorkloadProfile: %v", err)
+	}
+	if len(normalized.GPUClassCapabilities) != 2 || normalized.GPUClassCapabilities[0].Resource != "nvidia.com/gpu" {
+		t.Fatalf("normalized capabilities = %#v", normalized.GPUClassCapabilities)
+	}
+	wantExact := []string{"H200-141GB", "a100-80gb", "h200-141gb"}
+	if !slices.Equal(normalized.GPUClassCapabilities[0].GPUClasses, wantExact) {
+		t.Fatalf("exact gpuClasses = %#v, want %#v", normalized.GPUClassCapabilities[0].GPUClasses, wantExact)
+	}
+	classes, published := normalized.GPUClassesFor("gpu-cq", "nvidia.com/gpu")
+	if !published || !slices.Equal(classes, wantExact) {
+		t.Fatalf("GPUClassesFor(nvidia.com/gpu) = (%v, %v)", classes, published)
+	}
+	missing, published := normalized.GPUClassesFor("gpu-cq", "gpu.nvidia.com")
+	if !published || len(missing) != 0 {
+		t.Fatalf("GPUClassesFor(gpu.nvidia.com) = (%v, %v), want (nil, true)", missing, published)
+	}
+
+	withCapHash, err := ProfileSetHash([]ResolvedWorkloadProfile{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withCapHash == baseHash {
+		t.Fatal("ProfileSetHash did not change when gpuClassCapabilities was set")
+	}
+
+	var copied ResolvedWorkloadProfile
+	normalized.DeepCopyInto(&copied)
+	copied.GPUClassCapabilities[0].GPUClasses[0] = "mutated"
+	if normalized.GPUClassCapabilities[0].GPUClasses[0] != "H200-141GB" {
+		t.Fatal("DeepCopyInto shallow-copied gpuClassCapabilities")
 	}
 }

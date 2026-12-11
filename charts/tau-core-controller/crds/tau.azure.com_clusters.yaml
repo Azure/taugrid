@@ -545,6 +545,27 @@ spec:
                           - singleCluster
                           - multiKueue
                           type: string
+                        gpuClassCapabilities:
+                          items:
+                            properties:
+                              clusterQueue:
+                                type: string
+                              gpuClasses:
+                                items:
+                                  type: string
+                                type: array
+                                x-kubernetes-list-type: set
+                              resource:
+                                type: string
+                            required:
+                            - clusterQueue
+                            - resource
+                            type: object
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - clusterQueue
+                          - resource
+                          x-kubernetes-list-type: map
                         gpusPerWorker:
                           format: int32
                           minimum: 0

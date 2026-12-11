@@ -139,8 +139,11 @@ func IsSupportedGPUClass(v string) bool {
 
 func ValidateGPUClassNodeSelector(gpuClass string, selector map[string]string) error {
 	canonical := NormalizeGPUClass(gpuClass)
-	selected := strings.TrimSpace(selector[workloadmeta.NodeLabelGPUClass])
-	if selected == "" || canonical == "" {
+	if canonical == "" {
+		return nil
+	}
+	selected, exists := selector[workloadmeta.NodeLabelGPUClass]
+	if !exists {
 		return nil
 	}
 	if canonical == GPUClassAny {

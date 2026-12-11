@@ -109,6 +109,13 @@ type ResolvedLocalQueue struct {
 	ClusterQueue string `json:"clusterQueue" yaml:"clusterQueue"`
 }
 
+type ResolvedGPUClassCapability struct {
+	ClusterQueue string `json:"clusterQueue" yaml:"clusterQueue"`
+	Resource     string `json:"resource" yaml:"resource"`
+	// +listType=set
+	GPUClasses []string `json:"gpuClasses,omitempty" yaml:"gpuClasses,omitempty"`
+}
+
 type ResolvedWorkloadProfile struct {
 	WorkloadProfile `json:",inline" yaml:",inline"`
 	// +listType=map
@@ -119,6 +126,10 @@ type ResolvedWorkloadProfile struct {
 	ClusterQueues []string `json:"clusterQueues,omitempty" yaml:"clusterQueues,omitempty"`
 	// +listType=set
 	ResourceFlavors []string `json:"resourceFlavors,omitempty" yaml:"resourceFlavors,omitempty"`
+	// +listType=map
+	// +listMapKey=clusterQueue
+	// +listMapKey=resource
+	GPUClassCapabilities []ResolvedGPUClassCapability `json:"gpuClassCapabilities,omitempty" yaml:"gpuClassCapabilities,omitempty"`
 	// +listType=set
 	Topologies []string `json:"topologies,omitempty" yaml:"topologies,omitempty"`
 	// +listType=set
@@ -361,6 +372,10 @@ func NormalizeResolvedWorkloadProfile(in ResolvedWorkloadProfile) (ResolvedWorkl
 	}
 	out.ClusterQueues = normalizeSet(in.ClusterQueues, normalizeName)
 	out.ResourceFlavors = normalizeSet(in.ResourceFlavors, normalizeName)
+	out.GPUClassCapabilities, err = normalizeGPUClassCapabilities(in.GPUClassCapabilities)
+	if err != nil {
+		return ResolvedWorkloadProfile{}, err
+	}
 	out.Topologies = normalizeSet(in.Topologies, normalizeName)
 	out.WorkloadPriorityClasses = normalizeSet(in.WorkloadPriorityClasses, normalizeName)
 	out.PodPriorityClasses = normalizeSet(in.PodPriorityClasses, normalizeName)
@@ -409,6 +424,7 @@ func ProfileSetHash(profiles []ResolvedWorkloadProfile) (string, error) {
 			LocalQueues:             p.LocalQueues,
 			ClusterQueues:           p.ClusterQueues,
 			ResourceFlavors:         p.ResourceFlavors,
+			GPUClassCapabilities:    p.GPUClassCapabilities,
 			Topologies:              p.Topologies,
 			WorkloadPriorityClasses: p.WorkloadPriorityClasses,
 			PodPriorityClasses:      p.PodPriorityClasses,
@@ -425,12 +441,13 @@ func ProfileSetHash(profiles []ResolvedWorkloadProfile) (string, error) {
 
 type resolvedProfileHashInput struct {
 	WorkloadProfile
-	LocalQueues             []ResolvedLocalQueue `json:"localQueues,omitempty"`
-	ClusterQueues           []string             `json:"clusterQueues,omitempty"`
-	ResourceFlavors         []string             `json:"resourceFlavors,omitempty"`
-	Topologies              []string             `json:"topologies,omitempty"`
-	WorkloadPriorityClasses []string             `json:"workloadPriorityClasses,omitempty"`
-	PodPriorityClasses      []string             `json:"podPriorityClasses,omitempty"`
+	LocalQueues             []ResolvedLocalQueue         `json:"localQueues,omitempty"`
+	ClusterQueues           []string                     `json:"clusterQueues,omitempty"`
+	ResourceFlavors         []string                     `json:"resourceFlavors,omitempty"`
+	GPUClassCapabilities    []ResolvedGPUClassCapability `json:"gpuClassCapabilities,omitempty"`
+	Topologies              []string                     `json:"topologies,omitempty"`
+	WorkloadPriorityClasses []string                     `json:"workloadPriorityClasses,omitempty"`
+	PodPriorityClasses      []string                     `json:"podPriorityClasses,omitempty"`
 }
 
 func NewProfileSetSnapshot(generation int64, profiles []ResolvedWorkloadProfile) (ProfileSetSnapshot, error) {
@@ -560,6 +577,20 @@ func (p ResolvedWorkloadProfile) ClusterQueueFor(namespace, localQueue string) (
 	)
 }
 
+func (p ResolvedWorkloadProfile) GPUClassesFor(clusterQueue, resource string) ([]string, bool) {
+	if len(p.GPUClassCapabilities) == 0 {
+		return nil, false
+	}
+	cq := normalizeName(clusterQueue)
+	res := strings.TrimSpace(resource)
+	for _, entry := range p.GPUClassCapabilities {
+		if normalizeName(entry.ClusterQueue) == cq && strings.TrimSpace(entry.Resource) == res {
+			return append([]string(nil), entry.GPUClasses...), true
+		}
+	}
+	return nil, true
+}
+
 func normalizeResolvedProfiles(profiles []ResolvedWorkloadProfile) ([]ResolvedWorkloadProfile, error) {
 	out := make([]ResolvedWorkloadProfile, 0, len(profiles))
 	seen := make(map[string]struct{}, len(profiles))
@@ -605,6 +636,45 @@ func normalizeLocalQueues(in []ResolvedLocalQueue) ([]ResolvedLocalQueue, error)
 			return out[i].Name < out[j].Name
 		}
 		return out[i].Namespace < out[j].Namespace
+	})
+	return out, nil
+}
+
+func normalizeGPUClassCapabilities(in []ResolvedGPUClassCapability) ([]ResolvedGPUClassCapability, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]ResolvedGPUClassCapability, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		item := ResolvedGPUClassCapability{
+			ClusterQueue: normalizeName(raw.ClusterQueue),
+			Resource:     strings.TrimSpace(raw.Resource),
+			GPUClasses:   normalizeSet(raw.GPUClasses, func(v string) string { return strings.TrimSpace(v) }),
+		}
+		if err := validateDNSName("gpuClassCapabilities.clusterQueue", item.ClusterQueue); err != nil {
+			return nil, err
+		}
+		if item.Resource == "" {
+			return nil, errors.New("gpuClassCapabilities.resource is required")
+		}
+		for _, gpuClass := range item.GPUClasses {
+			if errs := validation.IsValidLabelValue(gpuClass); len(errs) > 0 {
+				return nil, fmt.Errorf("gpuClassCapabilities.gpuClasses %q is invalid: %s", gpuClass, strings.Join(errs, "; "))
+			}
+		}
+		key := item.ClusterQueue + "\x00" + item.Resource
+		if _, ok := seen[key]; ok {
+			return nil, fmt.Errorf("duplicate resolved GPU class capability for %s/%s", item.ClusterQueue, item.Resource)
+		}
+		seen[key] = struct{}{}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ClusterQueue == out[j].ClusterQueue {
+			return out[i].Resource < out[j].Resource
+		}
+		return out[i].ClusterQueue < out[j].ClusterQueue
 	})
 	return out, nil
 }
@@ -715,6 +785,16 @@ func (in *ResolvedWorkloadProfile) DeepCopyInto(out *ResolvedWorkloadProfile) {
 	out.LocalQueues = append([]ResolvedLocalQueue(nil), in.LocalQueues...)
 	out.ClusterQueues = append([]string(nil), in.ClusterQueues...)
 	out.ResourceFlavors = append([]string(nil), in.ResourceFlavors...)
+	if in.GPUClassCapabilities != nil {
+		out.GPUClassCapabilities = make([]ResolvedGPUClassCapability, len(in.GPUClassCapabilities))
+		for i := range in.GPUClassCapabilities {
+			out.GPUClassCapabilities[i] = ResolvedGPUClassCapability{
+				ClusterQueue: in.GPUClassCapabilities[i].ClusterQueue,
+				Resource:     in.GPUClassCapabilities[i].Resource,
+				GPUClasses:   append([]string(nil), in.GPUClassCapabilities[i].GPUClasses...),
+			}
+		}
+	}
 	out.Topologies = append([]string(nil), in.Topologies...)
 	out.WorkloadPriorityClasses = append([]string(nil), in.WorkloadPriorityClasses...)
 	out.PodPriorityClasses = append([]string(nil), in.PodPriorityClasses...)

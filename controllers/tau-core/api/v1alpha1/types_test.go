@@ -357,7 +357,7 @@ func TestTauClusterCRDContract(t *testing.T) {
 		t.Fatalf("status.workloadProfiles.profiles list semantics = type %v keys %v", resolved.XListType, resolved.XListMapKeys)
 	}
 	resolvedProps := resolved.Items.Schema.Properties
-	for _, field := range []string{"name", "localQueues", "clusterQueues", "resourceFlavors", "topologies", "workloadPriorityClasses", "podPriorityClasses", "conditions"} {
+	for _, field := range []string{"name", "localQueues", "clusterQueues", "resourceFlavors", "gpuClassCapabilities", "topologies", "workloadPriorityClasses", "podPriorityClasses", "conditions"} {
 		if _, ok := resolvedProps[field]; !ok {
 			t.Fatalf("resolved workload profile schema missing %q", field)
 		}
@@ -374,7 +374,12 @@ func TestTauClusterDeepCopyCopiesSharedProfileSlices(t *testing.T) {
 			Profiles: []profile.ResolvedWorkloadProfile{{
 				WorkloadProfile: profile.WorkloadProfile{Name: "research-1gpu"},
 				ResourceFlavors: []string{"h100"},
-				Conditions:      []metav1.Condition{{Type: profile.ConditionReady, Message: "ready"}},
+				GPUClassCapabilities: []profile.ResolvedGPUClassCapability{{
+					ClusterQueue: "gpu-cq",
+					Resource:     "nvidia.com/gpu",
+					GPUClasses:   []string{"h200-141gb"},
+				}},
+				Conditions: []metav1.Condition{{Type: profile.ConditionReady, Message: "ready"}},
 			}},
 		}},
 	}
@@ -382,9 +387,11 @@ func TestTauClusterDeepCopyCopiesSharedProfileSlices(t *testing.T) {
 	copy := cluster.DeepCopy()
 	copy.Spec.WorkloadProfiles[0].Applicability.Teams[0] = "other"
 	copy.Status.WorkloadProfiles.Profiles[0].ResourceFlavors[0] = "h200"
+	copy.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].GPUClasses[0] = "a100-80gb"
 	copy.Status.WorkloadProfiles.Profiles[0].Conditions[0].Message = "changed"
 	if cluster.Spec.WorkloadProfiles[0].Applicability.Teams[0] != "research" ||
 		cluster.Status.WorkloadProfiles.Profiles[0].ResourceFlavors[0] != "h100" ||
+		cluster.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].GPUClasses[0] != "h200-141gb" ||
 		cluster.Status.WorkloadProfiles.Profiles[0].Conditions[0].Message != "ready" {
 		t.Fatal("TauCluster.DeepCopy() shallow-copied imported workload profile data")
 	}

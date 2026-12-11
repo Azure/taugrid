@@ -94,3 +94,13 @@ tests:
             resources: ["nodes/status"]
             verbs: ["get", "patch"]
         documentIndex: 2
+
+  - it: grants the controller read-only ResourceSlice access for DRA GPU class observation
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["resource.k8s.io"]
+            resources: ["resourceslices"]
+            verbs: ["get", "list", "watch"]
+        documentIndex: 2

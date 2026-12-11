@@ -6,7 +6,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1636,47 +1635,72 @@ func TestSelectedProfileRejectsGPUClassOnCPUOnlyAndConflictingProfiles(t *testin
 	if err == nil || !strings.Contains(err.Error(), "unsupported policy.gpu_class") {
 		t.Fatalf("unsupported gpu_class error = %v", err)
 	}
+
+	emptySelectorProfile := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
+	emptySelectorProfile.Name = "pinned-empty"
+	emptySelectorProfile.Applicability.Lanes = []string{"large-memory"}
+	emptySelectorProfile.NodeSelector = map[string]string{workloadmeta.NodeLabelGPUClass: ""}
+	emptySelectorProvider := testRunProviderForResolved(t, 11, emptySelectorProfile)
+
+	emptyConflict := conflict
+	emptyConflict.profileName = emptySelectorProfile.Name
+	emptyConflict.gpuClass = runtopology.GPUClassH200141GB
+	_, err = selectRunWorkloadProfile(context.Background(), emptyConflict, emptySelectorProvider)
+	if err == nil || !strings.Contains(err.Error(), "conflicts with authoritative workload profile") {
+		t.Fatalf("empty profile gpu-class nodeSelector accepted concrete gpu_class: %v", err)
+	}
+
+	emptyAnyConflict := emptyConflict
+	emptyAnyConflict.gpuClass = runtopology.GPUClassAny
+	_, err = selectRunWorkloadProfile(context.Background(), emptyAnyConflict, emptySelectorProvider)
+	if err == nil || !strings.Contains(err.Error(), "conflicts with authoritative workload profile") {
+		t.Fatalf("empty profile gpu-class nodeSelector accepted gpu_class=any: %v", err)
+	}
 }
 
-func TestLiveProfileGPUClassValidation(t *testing.T) {
+func TestScopedProfileGPUClassCapabilityValidation(t *testing.T) {
 	resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
 	resolved.Name = "azure.research.large-memory.xl"
 	resolved.Applicability.Lanes = []string{"large-memory"}
-	resolved.Placement = profile.PlacementSameHost
-	resolved.ResourceFlavors = []string{"nd-h200-v5-tas", "ndm-a100-v4-tas"}
+	resolved.Applicability.Namespaces = []string{"ns-east", "ns-west"}
+	resolved.Placement = profile.PlacementUnconstrained
+	resolved.LocalQueues = []profile.ResolvedLocalQueue{
+		{Namespace: "ns-east", Name: "research", ClusterQueue: "east-cq"},
+		{Namespace: "ns-west", Name: "research", ClusterQueue: "west-cq"},
+	}
+	resolved.ClusterQueues = []string{"east-cq", "west-cq"}
+	resolved.ResourceFlavors = []string{"nd-h200-v5", "ndm-a100-v4"}
+	resolved.GPUClassCapabilities = []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "east-cq",
+			Resource:     "nvidia.com/gpu",
+			GPUClasses:   []string{"H200-141GB", runtopology.GPUClassA10080GB},
+		},
+		{
+			ClusterQueue: "east-cq",
+			Resource:     "gpu.nvidia.com",
+			GPUClasses:   []string{runtopology.GPUClassH10095GB},
+		},
+		{
+			ClusterQueue: "east-cq",
+			Resource:     "nvidia.com/mig-1g.18gb",
+			GPUClasses:   []string{runtopology.GPUClassH200141GB},
+		},
+		{
+			ClusterQueue: "east-cq",
+			Resource:     "nvidia.com/mig-3g.71gb",
+		},
+		{
+			ClusterQueue: "west-cq",
+			Resource:     "nvidia.com/gpu",
+			GPUClasses:   []string{runtopology.GPUClassH200141GB},
+		},
+	}
 
-	makeFlavorJSON := func(name, gpuClass string) string {
-		b, err := json.Marshal(map[string]any{
-			"metadata": map[string]any{"name": name},
-			"spec": map[string]any{
-				"nodeLabels": map[string]string{
-					workloadmeta.NodeLabelGPUClass: gpuClass,
-				},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	makeNodeListJSON := func(nodes ...topologyNodeDoc) string {
-		b, err := json.Marshal(topologyNodeListDoc{Items: nodes})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	makeGPUNode := func(name, gpuClass, gpus string, ready, unschedulable bool) topologyNodeDoc {
-		n := makeNode(name, gpus, ready, "westus2-1")
-		n.Metadata.Labels[workloadmeta.NodeLabelGPUClass] = gpuClass
-		n.Spec.Unschedulable = unschedulable
-		return n
-	}
-
-	baseOptions := func(gpuClass string) unresolvedRunOptions {
+	baseOptions := func(namespace, gpuClass string) unresolvedRunOptions {
 		o := defaultRunDispatchOptions()
 		o.engine = runconfig.EngineJob
-		o.namespace = "alpha"
+		o.namespace = namespace
 		o.team = "research"
 		o.lane = "large-memory"
 		o.profileName = resolved.Name
@@ -1687,58 +1711,43 @@ func TestLiveProfileGPUClassValidation(t *testing.T) {
 	}
 
 	originalClient := newClusterProfileClient
-	originalRunner := newWorkloadProfileClusterRunner
 	t.Cleanup(func() {
 		newClusterProfileClient = originalClient
-		newWorkloadProfileClusterRunner = originalRunner
 	})
 	newClusterProfileClient = func(string) (dynamic.Interface, error) {
 		return readyClusterProfileClientForProfiles(t, 11, false, resolved), nil
 	}
 
-	t.Run("accepts gpu_class present on Ready GPU node in profile flavors", func(t *testing.T) {
-		runner := &fakeRawRunner{outputs: map[string]string{
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"):  makeFlavorJSON("nd-h200-v5-tas", runtopology.GPUClassH200141GB),
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"): makeFlavorJSON("ndm-a100-v4-tas", runtopology.GPUClassA10080GB),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassH200141GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("h200-node-0", runtopology.GPUClassH200141GB, "8", true, false),
-			),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassA10080GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("a100-node-0", runtopology.GPUClassA10080GB, "8", true, false),
-			),
-		}}
-		newWorkloadProfileClusterRunner = func(string) validateNodesRunner { return runner }
-
-		got, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions(runtopology.GPUClassH200141GB))
+	t.Run("researcher client validates using TauCluster capabilities without cluster-wide reads", func(t *testing.T) {
+		opts := baseOptions("ns-east", runtopology.GPUClassA10080GB)
+		opts.dryRun = "client"
+		got, err := resolveClusterRunWorkloadProfile(context.Background(), opts)
 		if err != nil {
 			t.Fatalf("resolveClusterRunWorkloadProfile: %v", err)
+		}
+		if got.gpuClass != runtopology.GPUClassA10080GB {
+			t.Fatalf("gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassA10080GB)
+		}
+	})
+
+	t.Run("scopes capability check to the selected ClusterQueue and exact label value", func(t *testing.T) {
+		got, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions("ns-west", runtopology.GPUClassH200141GB))
+		if err != nil {
+			t.Fatalf("ns-west h200-141gb: %v", err)
 		}
 		if got.gpuClass != runtopology.GPUClassH200141GB {
 			t.Fatalf("gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassH200141GB)
 		}
-	})
 
-	t.Run("rejects gpu_class absent from profile flavors and lists available classes", func(t *testing.T) {
-		runner := &fakeRawRunner{outputs: map[string]string{
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"):  makeFlavorJSON("nd-h200-v5-tas", runtopology.GPUClassH200141GB),
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"): makeFlavorJSON("ndm-a100-v4-tas", runtopology.GPUClassA10080GB),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassH200141GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("h200-node-0", runtopology.GPUClassH200141GB, "8", true, false),
-			),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassA10080GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("a100-node-0", runtopology.GPUClassA10080GB, "8", true, false),
-			),
-		}}
-		newWorkloadProfileClusterRunner = func(string) validateNodesRunner { return runner }
-
-		_, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions(runtopology.GPUClassH10095GB))
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), baseOptions("ns-east", runtopology.GPUClassH200141GB))
 		if err == nil {
-			t.Fatal("expected error for missing gpu_class, got nil")
+			t.Fatal("expected ns-east to reject h200-141gb when only H200-141GB and a100-80gb exist on east-cq")
 		}
 		for _, want := range []string{
-			`policy.gpu_class "h100-95gb"`,
-			`azure.research.large-memory.xl`,
-			`a100-80gb, h200-141gb`,
+			`policy.gpu_class "h200-141gb"`,
+			`resource "nvidia.com/gpu"`,
+			`ClusterQueue "east-cq"`,
+			`H200-141GB, a100-80gb`,
 		} {
 			if !strings.Contains(err.Error(), want) {
 				t.Fatalf("error = %q, want containing %q", err.Error(), want)
@@ -1746,58 +1755,108 @@ func TestLiveProfileGPUClassValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores NotReady, cordoned, and zero-GPU nodes", func(t *testing.T) {
-		runner := &fakeRawRunner{outputs: map[string]string{
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"):  makeFlavorJSON("nd-h200-v5-tas", runtopology.GPUClassH200141GB),
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"): makeFlavorJSON("ndm-a100-v4-tas", runtopology.GPUClassA10080GB),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassH200141GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("h200-notready", runtopology.GPUClassH200141GB, "8", false, false),
-				makeGPUNode("h200-cordoned", runtopology.GPUClassH200141GB, "8", true, true),
-				makeGPUNode("h200-no-gpu", runtopology.GPUClassH200141GB, "0", true, false),
-			),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassA10080GB, "-o", "json"): makeNodeListJSON(
-				makeGPUNode("a100-ready", runtopology.GPUClassA10080GB, "8", true, false),
-			),
-		}}
-		newWorkloadProfileClusterRunner = func(string) validateNodesRunner { return runner }
-
-		_, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions(runtopology.GPUClassH200141GB))
-		if err == nil {
-			t.Fatal("expected error when no Ready GPU H200 node exists")
+	t.Run("checks requested resource for DRA and MIG separately from nvidia.com/gpu", func(t *testing.T) {
+		_, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions("ns-east", runtopology.GPUClassH10095GB))
+		if err == nil || !strings.Contains(err.Error(), `resource "nvidia.com/gpu"`) {
+			t.Fatalf("direct Job error = %v, want rejection for nvidia.com/gpu", err)
 		}
-		if !strings.Contains(err.Error(), "available "+workloadmeta.NodeLabelGPUClass+" values: a100-80gb") {
-			t.Fatalf("error = %q, want only a100-80gb listed as available", err.Error())
+
+		draRay := baseOptions("ns-east", runtopology.GPUClassH10095GB)
+		draRay.engine = runconfig.EngineRayJob
+		draRay.gpuResourceMode = "dra"
+		if _, err := resolveClusterRunWorkloadProfile(context.Background(), draRay); err != nil {
+			t.Fatalf("DRA RayJob with h100-95gb: %v", err)
+		}
+
+		migOK := baseOptions("ns-east", runtopology.GPUClassH200141GB)
+		migOK.engine = runconfig.EngineRayJob
+		migOK.gpuResourceMode = "mig"
+		migOK.migProfile = "1g.18gb"
+		if _, err := resolveClusterRunWorkloadProfile(context.Background(), migOK); err != nil {
+			t.Fatalf("MIG 1g.18gb RayJob with h200-141gb: %v", err)
+		}
+
+		migMiss := baseOptions("ns-east", runtopology.GPUClassH200141GB)
+		migMiss.engine = runconfig.EngineRayJob
+		migMiss.gpuResourceMode = "mig"
+		migMiss.migProfile = "3g.71gb"
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), migMiss)
+		if err == nil || !strings.Contains(err.Error(), `resource "nvidia.com/mig-3g.71gb"`) ||
+			!strings.Contains(err.Error(), "available "+workloadmeta.NodeLabelGPUClass+" values: none") {
+			t.Fatalf("MIG 3g.71gb error = %v, want none available for nvidia.com/mig-3g.71gb", err)
 		}
 	})
 
-	t.Run("reports none when no Ready GPU nodes match any flavor", func(t *testing.T) {
-		runner := &fakeRawRunner{outputs: map[string]string{
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"):                               makeFlavorJSON("nd-h200-v5-tas", runtopology.GPUClassH200141GB),
-			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"):                              makeFlavorJSON("ndm-a100-v4-tas", runtopology.GPUClassA10080GB),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassH200141GB, "-o", "json"): makeNodeListJSON(),
-			fakeRawKey("get", "nodes", "-l", workloadmeta.NodeLabelGPUClass+"="+runtopology.GPUClassA10080GB, "-o", "json"):  makeNodeListJSON(),
+	t.Run("preserves single-cluster submission when controller retains scale-to-zero flavor capability", func(t *testing.T) {
+		scaleToZero := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
+		scaleToZero.Name = "unconstrained-scale-zero"
+		scaleToZero.Placement = profile.PlacementUnconstrained
+		scaleToZero.GPUClassCapabilities = []profile.ResolvedGPUClassCapability{{
+			ClusterQueue: "gpu-cq",
+			Resource:     "nvidia.com/gpu",
+			GPUClasses:   []string{runtopology.GPUClassH200141GB},
 		}}
-		newWorkloadProfileClusterRunner = func(string) validateNodesRunner { return runner }
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, scaleToZero), nil
+		}
+		t.Cleanup(func() {
+			newClusterProfileClient = func(string) (dynamic.Interface, error) {
+				return readyClusterProfileClientForProfiles(t, 11, false, resolved), nil
+			}
+		})
 
-		_, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions(runtopology.GPUClassH200141GB))
-		if err == nil || !strings.Contains(err.Error(), "available "+workloadmeta.NodeLabelGPUClass+" values: none") {
-			t.Fatalf("error = %v, want available none", err)
+		opts := defaultRunDispatchOptions()
+		opts.engine = runconfig.EngineJob
+		opts.namespace = "alpha"
+		opts.team = "research"
+		opts.lane = "training"
+		opts.profileName = scaleToZero.Name
+		opts.profileNameExplicit = true
+		opts.gpuClass = runtopology.GPUClassH200141GB
+		opts.explicitPolicyFields = map[string]bool{"gpu_class": true}
+
+		got, err := resolveClusterRunWorkloadProfile(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("scale-to-zero resolveClusterRunWorkloadProfile: %v", err)
+		}
+		if got.gpuClass != runtopology.GPUClassH200141GB {
+			t.Fatalf("gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassH200141GB)
 		}
 	})
 
-	t.Run("skips live validation for gpu_class=any and offline snapshot dry-run", func(t *testing.T) {
-		runnerCalls := 0
-		newWorkloadProfileClusterRunner = func(string) validateNodesRunner {
-			runnerCalls++
-			return nil
+	t.Run("retains gpu_class selector for MultiKueue profiles without manager GPU nodes", func(t *testing.T) {
+		mk := testRunResolvedProfile(profile.ExecutionTargetMultiKueue, 8, 1, 11)
+		mk.Name = "mk-large-memory"
+		mk.Applicability.Lanes = []string{"large-memory"}
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, mk), nil
 		}
-		if _, err := resolveClusterRunWorkloadProfile(context.Background(), baseOptions("any")); err != nil {
-			t.Fatalf("gpu_class=any: %v", err)
-		}
-		if runnerCalls != 0 {
-			t.Fatalf("gpu_class=any invoked cluster runner %d times, want 0", runnerCalls)
-		}
+		t.Cleanup(func() {
+			newClusterProfileClient = func(string) (dynamic.Interface, error) {
+				return readyClusterProfileClientForProfiles(t, 11, false, resolved), nil
+			}
+		})
 
+		opts := defaultRunDispatchOptions()
+		opts.engine = runconfig.EngineJob
+		opts.namespace = "alpha"
+		opts.team = "research"
+		opts.lane = "large-memory"
+		opts.profileName = mk.Name
+		opts.profileNameExplicit = true
+		opts.gpuClass = runtopology.GPUClassH200141GB
+		opts.explicitPolicyFields = map[string]bool{"gpu_class": true}
+
+		got, err := resolveClusterRunWorkloadProfile(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("MultiKueue resolveClusterRunWorkloadProfile: %v", err)
+		}
+		if got.gpuClass != runtopology.GPUClassH200141GB {
+			t.Fatalf("MultiKueue gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassH200141GB)
+		}
+	})
+
+	t.Run("enforces capabilities in offline snapshot dry-run when published", func(t *testing.T) {
 		dir := t.TempDir()
 		snapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{resolved})
 		if err != nil {
@@ -1811,18 +1870,23 @@ func TestLiveProfileGPUClassValidation(t *testing.T) {
 		if err := os.WriteFile(snapshotPath, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		snapOpts := baseOptions(runtopology.GPUClassH200141GB)
-		snapOpts.dryRun = "client"
-		snapOpts.workloadProfileSnapshot = snapshotPath
-		got, err := resolveSnapshotRunWorkloadProfile(context.Background(), snapOpts)
+
+		snapOK := baseOptions("ns-west", runtopology.GPUClassH200141GB)
+		snapOK.dryRun = "client"
+		snapOK.workloadProfileSnapshot = snapshotPath
+		got, err := resolveSnapshotRunWorkloadProfile(context.Background(), snapOK)
 		if err != nil {
-			t.Fatalf("resolveSnapshotRunWorkloadProfile: %v", err)
+			t.Fatalf("resolveSnapshotRunWorkloadProfile valid: %v", err)
 		}
 		if got.gpuClass != runtopology.GPUClassH200141GB {
 			t.Fatalf("snapshot gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassH200141GB)
 		}
-		if runnerCalls != 0 {
-			t.Fatalf("offline snapshot invoked cluster runner %d times, want 0", runnerCalls)
+
+		snapBad := baseOptions("ns-east", runtopology.GPUClassH200141GB)
+		snapBad.dryRun = "client"
+		snapBad.workloadProfileSnapshot = snapshotPath
+		if _, err := resolveSnapshotRunWorkloadProfile(context.Background(), snapBad); err == nil {
+			t.Fatal("expected offline snapshot dry-run to reject unavailable gpu_class")
 		}
 	})
 }
