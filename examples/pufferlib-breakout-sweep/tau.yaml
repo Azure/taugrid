@@ -1,0 +1,25 @@
+name: pufferlib-breakout-sweep
+engine: job
+entrypoint: run_sweep.py
+
+experiment:
+  project: tau-examples
+  name: pufferlib-breakout-sweep
+  group: protein-8gpu
+
+runtime:
+  image: docker.io/pufferai/puffertank:5.0@sha256:ad41cd16363ee040b3b03dccb84810ef6bc81500cbe202b1edeb6a0d8f4f75e5
+  env:
+    SWEEP_GPUS: "8"
+    MAX_RUNS: "64"
+
+compute:
+  gpus: 8
+
+storage:
+  data_pvc: workspace-data
+  output: /data/puffer5-breakout-sweep
+
+metrics:
+  history:
+    - /data/puffer5-breakout-sweep/metrics.jsonl
