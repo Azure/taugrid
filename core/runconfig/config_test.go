@@ -1268,6 +1268,7 @@ func TestReferenceMarkdownCallsOutScopeAndUnsupportedFields(t *testing.T) {
 var pathScopedStatuses = map[string]FieldStatus{
 	"runtime.env_kv":             statusWorkflowOnly,
 	"runtime.working_dir":        statusDirectOnly,
+	"runtime.shm_size":           statusDirectOnly,
 	"storage.publish":            statusDirectOnly,
 	"storage.hot_size":           statusDirectOnly,
 	"policy.clear_node_selector": statusDirectOnly,
@@ -1423,10 +1424,11 @@ func TestConfigHashCoversBehaviorFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variants := []Config{base, base, base}
+	variants := []Config{base, base, base, base}
 	variants[0].Compute.CPURequest = "2"
 	variants[1].Runtime.Env = map[string]string{"EPOCHS": "2"}
 	variants[2].Storage.Output = "/data/other"
+	variants[3].Runtime.ShmSize = "64Gi"
 	for i, variant := range variants {
 		hash, err := variant.Hash()
 		if err != nil {
@@ -1553,5 +1555,113 @@ func TestParseAllowsManagedWorkflowEvalBlock(t *testing.T) {
 	raw := "schema_version: 1\nname: e\nworkflow:\n  file: manifest.yaml\n  main_script: train.py\neval:\n  cpu_workers: 2\n  upstream: train-model\n"
 	if _, err := parse([]byte(raw), "tau.yaml"); err != nil {
 		t.Fatalf("managed workflow eval block rejected: %v", err)
+	}
+}
+
+func TestRuntimeValidateRejectsInvalidShmSize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		shmSize string
+		wantErr string
+	}{
+		{"zero", "0", "must be > 0"},
+		{"zero with unit", "0Gi", "must be > 0"},
+		{"negative", "-1Gi", "must be > 0"},
+		{"negative bare", "-1", "must be > 0"},
+		{"malformed", "lots", "not a valid Kubernetes resource quantity"},
+		{"bad unit", "2TB", "not a valid Kubernetes resource quantity"},
+		{"inner space", "16 Gi", "not a valid Kubernetes resource quantity"},
+		{"surrounding whitespace", " 16Gi", "not a valid Kubernetes resource quantity"},
+		{"blank", " ", "not a valid Kubernetes resource quantity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (Config{Runtime: Runtime{ShmSize: tc.shmSize}}).ValidateDirect()
+			if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("runtime.shm_size %q error = %v, want %q", tc.shmSize, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestRuntimeValidateAcceptsShmSize(t *testing.T) {
+	for _, shmSize := range []string{"", "512Mi", "16Gi", "64Gi", "1G", "1073741824"} {
+		if err := (Config{Runtime: Runtime{ShmSize: shmSize}}).ValidateDirect(); err != nil {
+			t.Fatalf("runtime.shm_size %q should be accepted, got %v", shmSize, err)
+		}
+	}
+}
+
+func TestParseDirectConfigCarriesShmSize(t *testing.T) {
+	for _, engine := range []string{EngineJob, EngineRayJob} {
+		t.Run(engine, func(t *testing.T) {
+			cfg, err := parse([]byte("name: shm\nengine: "+engine+"\nentrypoint: train.py\nruntime:\n  shm_size: 64Gi\n"), "tau.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Runtime.ShmSize != "64Gi" {
+				t.Fatalf("runtime.shm_size = %q, want 64Gi", cfg.Runtime.ShmSize)
+			}
+			if err := cfg.ValidateExecution(engine); err != nil {
+				t.Fatalf("ValidateExecution(%q): %v", engine, err)
+			}
+		})
+	}
+}
+
+func TestParseDirectConfigRejectsInvalidShmSize(t *testing.T) {
+	for _, value := range []string{`"0"`, `"-1Gi"`, `"banana"`} {
+		t.Run(value, func(t *testing.T) {
+			_, err := parse([]byte("name: shm\nengine: job\nentrypoint: train.py\nruntime:\n  shm_size: "+value+"\n"), "tau.yaml")
+			if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+				t.Fatalf("parse(%s) error = %v, want runtime.shm_size validation error", value, err)
+			}
+		})
+	}
+}
+
+func TestValidateExecutionRejectsShmSizeForManagedWorkflow(t *testing.T) {
+	managed, err := parse([]byte("schema_version: 1\nname: managed-shm\nrun:\n  workload_kind: job\nruntime:\n  shm_size: 32Gi\n"), "managed.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if managed.Runtime.ShmSize != "32Gi" {
+		t.Fatalf("managed projection dropped runtime.shm_size: %+v", managed.Runtime)
+	}
+	if err := managed.ValidateExecution(EngineJob); err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+		t.Fatalf("managed workflow error = %v, want runtime.shm_size rejection", err)
+	}
+
+	wrapper := Config{
+		Runtime:  Runtime{ShmSize: "32Gi"},
+		Workflow: Workflow{File: "workflow.yaml"},
+	}
+	if err := wrapper.ValidateExecution(EngineJob); err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+		t.Fatalf("workflow.file error = %v, want runtime.shm_size rejection", err)
+	}
+}
+
+func TestJSONSchemaAndReferenceExposeRuntimeShmSize(t *testing.T) {
+	raw, err := JSONSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	runtimeProps := schema["properties"].(map[string]any)["runtime"].(map[string]any)["properties"].(map[string]any)
+	shmSize, ok := runtimeProps["shm_size"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema missing runtime.shm_size: %+v", runtimeProps)
+	}
+	if shmSize["type"] != "string" {
+		t.Fatalf("runtime.shm_size type = %v, want string", shmSize["type"])
+	}
+	if shmSize["x-tau-status"] != string(statusDirectOnly) {
+		t.Fatalf("runtime.shm_size status = %v, want direct-only", shmSize["x-tau-status"])
+	}
+	ref := ReferenceMarkdown()
+	if !strings.Contains(ref, "`runtime.shm_size` | direct-only") {
+		t.Fatalf("reference missing runtime.shm_size row:\n%s", ref)
 	}
 }

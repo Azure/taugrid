@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -3233,5 +3234,213 @@ func TestRender_ExtraFlags_EmptyValueRendersBareFlag(t *testing.T) {
 	s := string(out)
 	if !strings.Contains(s, "--debug --output=/tmp/out --verbose") {
 		t.Errorf("bare flags not rendered correctly:\n%s", s)
+	}
+}
+
+func renderedPodSpecForProfile(t *testing.T, p profile.Profile, o Options) map[string]any {
+	t.Helper()
+	out, err := Render(p, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := parseYAML(t, out)
+	return m["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+}
+
+func assertDshm(t *testing.T, pod map[string]any, wantSize string) {
+	t.Helper()
+	vol := podVolume(pod, "dshm")
+	if vol == nil {
+		t.Fatalf("dshm volume missing: %+v", pod["volumes"])
+	}
+	emptyDir, ok := vol["emptyDir"].(map[string]any)
+	if !ok {
+		t.Fatalf("dshm emptyDir missing: %+v", vol)
+	}
+	if emptyDir["medium"] != "Memory" {
+		t.Fatalf("dshm medium = %v, want Memory", emptyDir["medium"])
+	}
+	if emptyDir["sizeLimit"] != wantSize {
+		t.Fatalf("dshm sizeLimit = %v, want %s", emptyDir["sizeLimit"], wantSize)
+	}
+	if got := containerMountPath(pod, "dshm"); got != "/dev/shm" {
+		t.Fatalf("dshm mountPath = %q, want /dev/shm", got)
+	}
+}
+
+func TestRender_MultiGPUDirectJobMountsDefaultDevShm(t *testing.T) {
+	for _, gpuCount := range []int{2, 8} {
+		pod := renderedPodSpecForProfile(t, multiGPUProfile(gpuCount), Options{
+			Name:      "multi-gpu-direct",
+			Namespace: "tau",
+			Command:   []string{"puffer", "sweep", "--train.gpus=2"},
+		})
+		assertDshm(t, pod, runconfig.DefaultShmSize)
+	}
+}
+
+func TestRender_MultiGPUDirectJobWithRDMAMountsRDMADefaultDevShm(t *testing.T) {
+	pod := renderedPodSpecForProfile(t, rdmaProfile(), Options{
+		Name:      "multi-gpu-rdma-direct",
+		Namespace: "tau",
+		Command:   []string{"python3", "train.py"},
+		RDMA:      RDMAOptions{Enabled: true},
+	})
+	assertDshm(t, pod, runconfig.DefaultRDMAShmSize)
+}
+
+func TestRender_SingleGPUAndCPUJobsOmitDevShmByDefault(t *testing.T) {
+	singleGPU := renderedPodSpecForProfile(t, trainProfile(), Options{
+		Name:      "single-gpu",
+		Namespace: "tau",
+		Command:   []string{"python3", "train.py"},
+	})
+	if podVolume(singleGPU, "dshm") != nil {
+		t.Fatalf("single-GPU job unexpectedly mounted dshm: %+v", singleGPU["volumes"])
+	}
+
+	cpuProfile := trainProfile()
+	cpuProfile.Resources.GPU = profile.GPUContract{}
+	cpuPod := renderedPodSpecForProfile(t, cpuProfile, Options{
+		Name:      "cpu-only",
+		Namespace: "tau",
+		Command:   []string{"python3", "eval.py"},
+	})
+	if podVolume(cpuPod, "dshm") != nil {
+		t.Fatalf("CPU job unexpectedly mounted dshm: %+v", cpuPod["volumes"])
+	}
+}
+
+func TestRender_ExplicitShmSizeMountsDevShmOnSingleGPUAndCPUJobs(t *testing.T) {
+	singleGPU := renderedPodSpecForProfile(t, trainProfile(), Options{
+		Name:      "single-gpu-shm",
+		Namespace: "tau",
+		Command:   []string{"python3", "train.py"},
+		ShmSize:   "8Gi",
+	})
+	assertDshm(t, singleGPU, "8Gi")
+
+	cpuProfile := trainProfile()
+	cpuProfile.Resources.GPU = profile.GPUContract{}
+	cpuPod := renderedPodSpecForProfile(t, cpuProfile, Options{
+		Name:      "cpu-shm",
+		Namespace: "tau",
+		Command:   []string{"python3", "eval.py"},
+		ShmSize:   "2Gi",
+	})
+	assertDshm(t, cpuPod, "2Gi")
+}
+
+func TestRender_ExplicitShmSizeOverridesMultiGPUAndRDMADefaults(t *testing.T) {
+	script := torchrunScript(t)
+	multiGPU := renderedPodSpecForProfile(t, multiGPUProfile(8), Options{
+		Name:      "multi-gpu-override",
+		Namespace: "tau",
+		Command:   []string{"puffer", "sweep"},
+		ShmSize:   "64Gi",
+	})
+	assertDshm(t, multiGPU, "64Gi")
+
+	rdmaTorchrun := renderedPodSpecForProfile(t, rdmaProfile(), Options{
+		Name:             "rdma-override",
+		Namespace:        "tau",
+		ScriptPath:       script,
+		Launcher:         "torchrun",
+		ProcessesPerNode: 8,
+		RDMA:             RDMAOptions{Enabled: true},
+		ShmSize:          "128Gi",
+	})
+	assertDshm(t, rdmaTorchrun, "128Gi")
+}
+
+func TestRender_CustomDshmVolumeNotOverwritten(t *testing.T) {
+	pod := renderedPodSpecForProfile(t, multiGPUProfile(8), Options{
+		Name:         "custom-dshm",
+		Namespace:    "tau",
+		Command:      []string{"python3", "train.py"},
+		ShmSize:      "64Gi",
+		Volumes:      []Volume{{Name: "dshm", PVC: "custom-shm-pvc"}},
+		VolumeMounts: []VolumeMount{{Name: "dshm", MountPath: "/dev/shm"}},
+	})
+	volumes := pod["volumes"].([]any)
+	dshmCount := 0
+	for _, item := range volumes {
+		v := item.(map[string]any)
+		if v["name"] == "dshm" {
+			dshmCount++
+			if _, isPVC := v["persistentVolumeClaim"]; !isPVC {
+				t.Fatalf("custom dshm volume replaced: %+v", v)
+			}
+		}
+	}
+	if dshmCount != 1 {
+		t.Fatalf("dshm volume count = %d, want 1", dshmCount)
+	}
+}
+
+func TestRender_CustomDevShmMountWithOtherVolumeNamePreserved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mountPath string
+		shmSize   string
+	}{
+		{name: "default multi-gpu", mountPath: "/dev/shm"},
+		{name: "trailing slash", mountPath: "/dev/shm/"},
+		{name: "dot segment", mountPath: "/dev/shm/."},
+		{name: "double slash", mountPath: "//dev/shm"},
+		{name: "explicit shm_size", mountPath: "/dev/shm", shmSize: "64Gi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := renderedPodSpecForProfile(t, multiGPUProfile(8), Options{
+				Name:         "custom-shm-mount",
+				Namespace:    "tau",
+				Command:      []string{"python3", "train.py"},
+				ShmSize:      tc.shmSize,
+				Volumes:      []Volume{{Name: "shm", PVC: "shared-memory"}},
+				VolumeMounts: []VolumeMount{{Name: "shm", MountPath: tc.mountPath}},
+			})
+			if podVolume(pod, "dshm") != nil {
+				t.Fatalf("unexpected dshm volume added alongside custom /dev/shm mount: %+v", pod["volumes"])
+			}
+			shmVol := podVolume(pod, "shm")
+			if shmVol == nil {
+				t.Fatalf("custom shm volume missing: %+v", pod["volumes"])
+			}
+			pvc, ok := shmVol["persistentVolumeClaim"].(map[string]any)
+			if !ok || pvc["claimName"] != "shared-memory" {
+				t.Fatalf("custom shm volume = %+v, want PVC shared-memory", shmVol)
+			}
+			container := pod["containers"].([]any)[0].(map[string]any)
+			mounts := container["volumeMounts"].([]any)
+			shmMountCount := 0
+			for _, item := range mounts {
+				m := item.(map[string]any)
+				if mp, _ := m["mountPath"].(string); path.Clean(mp) == "/dev/shm" {
+					shmMountCount++
+					if m["name"] != "shm" || mp != tc.mountPath {
+						t.Fatalf("unexpected /dev/shm mount: %+v", m)
+					}
+				}
+			}
+			if shmMountCount != 1 {
+				t.Fatalf("/dev/shm mount count = %d, want 1 (mounts: %+v)", shmMountCount, mounts)
+			}
+		})
+	}
+}
+
+func TestRender_RejectsInvalidShmSize(t *testing.T) {
+	for _, value := range []string{"0", "0Gi", "-1Gi", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := Render(trainProfile(), Options{
+				Name:      "bad-shm",
+				Namespace: "tau",
+				Command:   []string{"python3", "train.py"},
+				ShmSize:   value,
+			})
+			if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+				t.Fatalf("Render(ShmSize=%q) error = %v, want runtime.shm_size error", value, err)
+			}
+		})
 	}
 }
