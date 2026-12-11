@@ -43,6 +43,17 @@ const (
 	sourceImageBase                     = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 )
 
+var newRunJobKubeRunner = func(kubeContext string) kubeRawRunner {
+	return kube.New(kubeContext)
+}
+
+var runSourceImageDocker = func(ctx context.Context, stdout, stderr io.Writer, args []string) error {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
 var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, image, sourcePath string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "tau-source-*")
 	if err != nil {
@@ -54,10 +65,8 @@ var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, i
 		return "", fmt.Errorf("write run.source Dockerfile: %w", err)
 	}
 	metadataPath := filepath.Join(tmpDir, "metadata.json")
-	cmd := exec.CommandContext(ctx, "docker", "buildx", "build", "--push", "--metadata-file", metadataPath, "-f", dockerfilePath, "-t", image, dir)
-	cmd.Stdout = stderr
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
+	args := []string{"buildx", "build", "--push", "--metadata-file", metadataPath, "-f", dockerfilePath, "-t", image, dir}
+	if err := runSourceImageDocker(ctx, stderr, stderr, args); err != nil {
 		return "", fmt.Errorf("build and push run.source image %q from %q: %w", image, dir, err)
 	}
 	raw, err := os.ReadFile(metadataPath)
@@ -285,9 +294,9 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	opts.GPUClass = runtopology.ResolveGPUClass(p, opts.GPUClass)
 	warnings = append(warnings, topoWarnings...)
 
-	var runner *kube.Runner
+	var runner kubeRawRunner
 	if o.dryRun != "client" {
-		runner = kube.New(kubeContext)
+		runner = newRunJobKubeRunner(kubeContext)
 	}
 	allowImplicitAuto := false
 	resolveWarnings, err := resolveAccessibleQueueNamespace(ctx, runner, namespaceExplicit, &ns, &opts, o.dryRun, "jobs.batch", allowImplicitAuto)
@@ -425,12 +434,12 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	warnings = append(warnings, autoWarnings...)
 	if o.dryRun != "client" {
-		if err := validateRenderedPodPreemptionPolicy(ctx, kube.New(kubeContext), manifest, o.podPreemptionPolicy); err != nil {
+		if err := validateRenderedPodPreemptionPolicy(ctx, runner, manifest, o.podPreemptionPolicy); err != nil {
 			return err
 		}
 		manifest, err = prepareGeneratedQueueTopology(
 			ctx,
-			kube.New(kubeContext),
+			runner,
 			ns,
 			manifest,
 			&opts,
@@ -450,10 +459,18 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		return err
 	}
 	if runner == nil {
-		runner = kube.New(kubeContext)
+		runner = newRunJobKubeRunner(kubeContext)
 	}
 	if o.nodes > 1 && o.dryRun == "" {
-		if err := createMultiNodeRunJobManifest(ctx, newKubernetesRunSubmissionRunner(runner), manifest, ns, request.Name, o.submissionID, stdout); err != nil {
+		submissionRunner, ok := runner.(runSubmissionCleanupRunner)
+		if !ok {
+			kubeRunner, isKube := runner.(*kube.Runner)
+			if !isKube {
+				kubeRunner = kube.New(kubeContext)
+			}
+			submissionRunner = newKubernetesRunSubmissionRunner(kubeRunner)
+		}
+		if err := createMultiNodeRunJobManifest(ctx, submissionRunner, manifest, ns, request.Name, o.submissionID, stdout); err != nil {
 			return err
 		}
 	} else {

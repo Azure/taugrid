@@ -1055,35 +1055,27 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	binDir := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
+	var submitted []byte
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) kubeRawRunner {
+		return rawRunnerFunc(func(_ context.Context, args []string, stdin []byte) (string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "get localqueue"):
+				return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+			case strings.Contains(joined, "get clusterqueue"):
+				return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+			case strings.Contains(joined, "get resourceflavor"):
+				return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+			case strings.Contains(joined, "create") || strings.Contains(joined, "apply"):
+				submitted = append([]byte(nil), stdin...)
+				return "job.batch/rl-live created\n", nil
+			default:
+				return "{}\n", nil
+			}
+		})
 	}
-	capturedManifest := filepath.Join(dir, "submitted.yaml")
-	fakeKubectl := filepath.Join(binDir, "kubectl")
-	if err := os.WriteFile(fakeKubectl, []byte(`#!/bin/sh
-case "$*" in
-  *"get localqueue"*)
-    printf '{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}\n'
-    ;;
-  *"get clusterqueue"*)
-    printf '{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}\n'
-    ;;
-  *"get resourceflavor"*)
-    printf '{"metadata":{"name":"default-flavor"},"spec":{}}\n'
-    ;;
-  *"create"*|*"apply"*)
-    cat > "`+capturedManifest+`"
-    printf 'job.batch/rl-live created\n'
-    ;;
-  *)
-    printf '{}\n'
-    ;;
-esac
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	wantDigest := "sha256:" + strings.Repeat("a", 64)
 	var gotDir, gotImage, gotPath string
@@ -1123,9 +1115,8 @@ esac
 	if gotDir != srcDir || gotImage != "example.azurecr.io/rl-src:dev" || gotPath != "/opt/rl" {
 		t.Fatalf("builder args = (%q, %q, %q), want (%q, %q, %q)", gotDir, gotImage, gotPath, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
 	}
-	submitted, err := os.ReadFile(capturedManifest)
-	if err != nil {
-		t.Fatalf("read submitted manifest: %v", err)
+	if len(submitted) == 0 {
+		t.Fatal("expected submitted manifest to be captured")
 	}
 	rendered := string(submitted)
 	for _, want := range []string{
@@ -1185,31 +1176,30 @@ func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	binDir := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	argsLog := filepath.Join(dir, "docker-args.txt")
-	dockerfileCopy := filepath.Join(dir, "captured-dockerfile")
 	wantDigest := "sha256:" + strings.Repeat("b", 64)
-	fakeDocker := filepath.Join(binDir, "docker")
-	if err := os.WriteFile(fakeDocker, []byte(`#!/bin/sh
-printf '%s\n' "$@" > "`+argsLog+`"
-meta=""
-df=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --metadata-file) meta="$2"; shift 2 ;;
-    -f) df="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-cp "$df" "`+dockerfileCopy+`"
-printf '{"containerimage.digest":"%s"}\n' "${FAKE_DIGEST:-`+wantDigest+`}" > "$meta"
-`), 0o755); err != nil {
-		t.Fatal(err)
+	fakeDigest := wantDigest
+	var gotArgs []string
+	var gotDockerfile string
+	origDocker := runSourceImageDocker
+	t.Cleanup(func() { runSourceImageDocker = origDocker })
+	runSourceImageDocker = func(_ context.Context, _, _ io.Writer, args []string) error {
+		gotArgs = append([]string(nil), args...)
+		var metaPath, dockerfilePath string
+		for i := 0; i < len(args)-1; i++ {
+			switch args[i] {
+			case "--metadata-file":
+				metaPath = args[i+1]
+			case "-f":
+				dockerfilePath = args[i+1]
+			}
+		}
+		dfBytes, err := os.ReadFile(dockerfilePath)
+		if err != nil {
+			return err
+		}
+		gotDockerfile = string(dfBytes)
+		return os.WriteFile(metaPath, []byte(fmt.Sprintf(`{"containerimage.digest":%q}`+"\n", fakeDigest)), 0o600)
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	var stderr bytes.Buffer
 	gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace")
@@ -1219,24 +1209,15 @@ printf '{"containerimage.digest":"%s"}\n' "${FAKE_DIGEST:-`+wantDigest+`}" > "$m
 	if gotDigest != wantDigest {
 		t.Fatalf("digest = %q, want %q", gotDigest, wantDigest)
 	}
-	dfBytes, err := os.ReadFile(dockerfileCopy)
-	if err != nil {
-		t.Fatalf("read captured Dockerfile: %v", err)
-	}
 	wantDockerfile := "FROM " + sourceImageBase + "\nCOPY . /workspace\n"
-	if string(dfBytes) != wantDockerfile {
-		t.Fatalf("Dockerfile = %q, want %q", string(dfBytes), wantDockerfile)
+	if gotDockerfile != wantDockerfile {
+		t.Fatalf("Dockerfile = %q, want %q", gotDockerfile, wantDockerfile)
 	}
-	argsBytes, err := os.ReadFile(argsLog)
-	if err != nil {
-		t.Fatalf("read docker args: %v", err)
-	}
-	args := strings.Split(strings.TrimSpace(string(argsBytes)), "\n")
-	if len(args) != 10 || args[0] != "buildx" || args[1] != "build" || args[2] != "--push" || args[3] != "--metadata-file" || args[5] != "-f" || args[7] != "-t" || args[8] != "example.azurecr.io/rl-src:dev" || args[9] != srcDir {
-		t.Fatalf("docker args = %q", args)
+	if len(gotArgs) != 10 || gotArgs[0] != "buildx" || gotArgs[1] != "build" || gotArgs[2] != "--push" || gotArgs[3] != "--metadata-file" || gotArgs[5] != "-f" || gotArgs[7] != "-t" || gotArgs[8] != "example.azurecr.io/rl-src:dev" || gotArgs[9] != srcDir {
+		t.Fatalf("docker args = %q", gotArgs)
 	}
 
-	t.Setenv("FAKE_DIGEST", " ")
+	fakeDigest = " "
 	if _, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace"); err == nil || !strings.Contains(err.Error(), "missing containerimage.digest") {
 		t.Fatalf("expected missing digest error, got %v", err)
 	}
