@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/cli/internal/manifest"
+	"github.com/Azure/taugrid/core/kueueapi"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
+	runtopology "github.com/Azure/taugrid/core/topology"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -303,7 +307,6 @@ func applySelectedWorkloadProfile(
 		set   bool
 	}{
 		{field: "policy.shape", key: "shape", set: strings.TrimSpace(o.shape) != ""},
-		{field: "policy.gpu_class", key: "gpu_class", set: strings.TrimSpace(o.gpuClass) != ""},
 		{field: "policy.node_selector", key: "node_selector", set: len(o.nodeSelectors) > 0},
 		{field: "policy.clear_node_selector", key: "clear_node_selector", set: o.clearNodeSelector},
 	} {
@@ -315,6 +318,26 @@ func applySelectedWorkloadProfile(
 			)
 		}
 	}
+
+	rawGPUClass := runtopology.NormalizeGPUClass(o.gpuClass)
+	if rawGPUClass != "" && rawGPUClass != runtopology.GPUClassAny {
+		if selection.Profile.GPUsPerWorker == 0 {
+			return o, fmt.Errorf("policy.gpu_class %q cannot be used with CPU-only workload profile %q", rawGPUClass, selection.Profile.Name)
+		}
+		if !runtopology.IsSupportedGPUClass(rawGPUClass) {
+			return o, fmt.Errorf("unsupported policy.gpu_class %q; use one of %s", o.gpuClass, strings.Join(runtopology.SupportedGPUClasses(), ", "))
+		}
+	}
+	if rawGPUClass != "" {
+		if err := runtopology.ValidateGPUClassNodeSelector(rawGPUClass, renderProfile.NodeSelector); err != nil {
+			return o, fmt.Errorf("policy.gpu_class conflicts with authoritative workload profile %q: %w", selection.Profile.Name, err)
+		}
+	}
+	gpuClass := rawGPUClass
+	if gpuClass == runtopology.GPUClassAny {
+		gpuClass = ""
+	}
+	o.gpuClass = gpuClass
 
 	profileWorkers := int(selection.Profile.WorkerCount)
 	profileGPUs := int(selection.Profile.GPUsPerWorker)
@@ -387,6 +410,18 @@ func applySelectedWorkloadProfile(
 	if managedClusterQueue := managedWorkspaceClusterQueueName(o.workspace); managedClusterQueue != "" &&
 		strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue {
 		clusterQueue = managedClusterQueue
+	}
+	if o.file != "" {
+		effectiveMode, err := resolveManagedWorkflowGPUResourceMode(o.gpuResourceMode, o.migProfile)
+		if err != nil {
+			return o, err
+		}
+		o.gpuResourceMode = effectiveMode
+	}
+	if gpuClass != "" && selection.Profile.ExecutionTarget != profile.ExecutionTargetMultiKueue {
+		if err := validateSelectedWorkloadProfileGPUClass(o, selection.Profile, clusterQueue, gpuClass); err != nil {
+			return o, err
+		}
 	}
 	o.selectedWorkloadProfile = &selectedWorkloadProfile{
 		Selection:    selection,
@@ -482,4 +517,90 @@ func validateSelectedWorkloadProfileMode(selected *selectedWorkloadProfile, dryR
 		)
 	}
 	return nil
+}
+
+func validateSelectedWorkloadProfileGPUClass(
+	o unresolvedRunOptions,
+	resolved profile.ResolvedWorkloadProfile,
+	clusterQueue string,
+	gpuClass string,
+) error {
+	requestedResource, err := requestedWorkloadGPUResource(o)
+	if err != nil {
+		return err
+	}
+	available, published := resolved.GPUClassesFor(clusterQueue, requestedResource)
+	if !published {
+		return nil
+	}
+	if slices.Contains(available, gpuClass) {
+		return nil
+	}
+	availableDesc := firstNonEmpty(strings.Join(available, ", "), "none")
+	return fmt.Errorf(
+		"policy.gpu_class %q is not available for resource %q on ClusterQueue %q of workload profile %q; available %s values: %s",
+		gpuClass,
+		requestedResource,
+		clusterQueue,
+		resolved.Name,
+		workloadmeta.NodeLabelGPUClass,
+		availableDesc,
+	)
+}
+
+func resolveManagedWorkflowGPUResourceMode(mode, migProfile string) (string, error) {
+	gpuResourceMode, err := manifest.NormalizeGPUResourceMode(firstNonEmpty(mode, defaultGPUResourceMode()))
+	if err != nil {
+		return "", fmt.Errorf("compute.gpu_resource_mode: %w", err)
+	}
+	if strings.TrimSpace(migProfile) != "" && gpuResourceMode != manifest.GPUResourceModeMIG {
+		gpuResourceMode = manifest.GPUResourceModeMIG
+	}
+	return gpuResourceMode, nil
+}
+
+func requestedWorkloadGPUResource(o unresolvedRunOptions) (string, error) {
+	mode := strings.TrimSpace(o.gpuResourceMode)
+	migProfile := strings.TrimSpace(o.migProfile)
+	var normalized string
+	var err error
+	if o.file != "" {
+		normalized, err = resolveManagedWorkflowGPUResourceMode(mode, migProfile)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		engine, err := resolveDirectRunEngine(o)
+		if err != nil {
+			return "", err
+		}
+		if engine == directRunEngineJob {
+			normalized, err = manifest.NormalizeGPUResourceMode(mode)
+			if err != nil {
+				return "", fmt.Errorf("invalid compute.gpu_resource_mode %q: %w", o.gpuResourceMode, err)
+			}
+			if normalized != manifest.GPUResourceModeDevicePlugin {
+				return "", fmt.Errorf("compute.gpu_resource_mode=%q is not supported for direct Jobs; direct Jobs support device-plugin GPUs", o.gpuResourceMode)
+			}
+			return "nvidia.com/gpu", nil
+		}
+		if migProfile != "" && mode != manifest.GPUResourceModeMIG {
+			mode = manifest.GPUResourceModeMIG
+		}
+		normalized, err = manifest.NormalizeGPUResourceMode(mode)
+		if err != nil {
+			return "", fmt.Errorf("invalid compute.gpu_resource_mode %q: %w", o.gpuResourceMode, err)
+		}
+	}
+	switch normalized {
+	case manifest.GPUResourceModeDRA:
+		return kueueapi.GPUResource, nil
+	case manifest.GPUResourceModeMIG:
+		if migProfile == "" {
+			return "", fmt.Errorf("compute.gpu_resource_mode=mig requires compute.mig_profile to be set")
+		}
+		return manifest.MIGResourceName(migProfile), nil
+	default:
+		return "nvidia.com/gpu", nil
+	}
 }
