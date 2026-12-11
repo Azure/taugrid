@@ -123,6 +123,9 @@ func applyWorkspaceDefaultsWithConnection(
 	if w.Spec.TeamRef != nil {
 		o.workspaceTeam = strings.TrimSpace(w.Spec.TeamRef.Name)
 	}
+	if err := applyWorkspaceTeam(&o); err != nil {
+		return o, err
+	}
 	workspaceNamespace := placement.Namespace
 	if o.namespace != "" && o.namespace != workspaceNamespace {
 		return o, fmt.Errorf("namespace %q conflicts with TauWorkspace %q target namespace %q", o.namespace, w.Metadata.Name, workspaceNamespace)
@@ -195,4 +198,16 @@ func managedWorkspaceClusterQueueName(workspace string) string {
 		return ""
 	}
 	return "tau-ws-" + workspace
+}
+
+func applyWorkspaceTeam(o *unresolvedRunOptions) error {
+	workspaceTeam := strings.TrimSpace(o.workspaceTeam)
+	if workspaceTeam == "" {
+		return nil
+	}
+	if team := strings.TrimSpace(o.team); team != "" && team != workspaceTeam {
+		return fmt.Errorf("policy.team %q conflicts with TauWorkspace team %q", team, workspaceTeam)
+	}
+	o.team = workspaceTeam
+	return nil
 }

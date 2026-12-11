@@ -509,6 +509,57 @@ func TestApplyWorkspaceDefaultsRejectsRoutingOutsideWorkspace(t *testing.T) {
 	}
 }
 
+func TestApplyWorkspaceDefaultsInheritsAndValidatesTeamRef(t *testing.T) {
+	t.Run("inherits workspace team when policy.team is empty", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		got, err := applyWorkspaceDefaults(defaultRunDispatchOptions(), w, "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.workspaceTeam != "research" || got.team != "research" {
+			t.Fatalf("team inheritance = workspaceTeam=%q team=%q, want research", got.workspaceTeam, got.team)
+		}
+	})
+
+	t.Run("accepts matching explicit policy.team", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		o := defaultRunDispatchOptions()
+		o.team = "research"
+		got, err := applyWorkspaceDefaults(o, w, "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.team != "research" {
+			t.Fatalf("team = %q, want research", got.team)
+		}
+	})
+
+	t.Run("rejects conflicting explicit policy.team", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		o := defaultRunDispatchOptions()
+		o.team = "other"
+		_, err := applyWorkspaceDefaults(o, w, "smoke")
+		if err == nil || !strings.Contains(err.Error(), `policy.team "other" conflicts with TauWorkspace team "research"`) {
+			t.Fatalf("applyWorkspaceDefaults() error = %v, want team conflict", err)
+		}
+	})
+
+	t.Run("preserves explicit policy.team when workspace has no teamRef", func(t *testing.T) {
+		o := defaultRunDispatchOptions()
+		o.team = "manual"
+		got, err := applyWorkspaceDefaults(o, readyWorkspace(), "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.team != "manual" || got.workspaceTeam != "" {
+			t.Fatalf("team=%q workspaceTeam=%q, want manual and empty", got.team, got.workspaceTeam)
+		}
+	})
+}
+
 func TestWorkspaceRunDispatchStampsJobAndRayJobAdmissionMetadata(t *testing.T) {
 	script := filepath.Join(t.TempDir(), "train.py")
 	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o600); err != nil {
