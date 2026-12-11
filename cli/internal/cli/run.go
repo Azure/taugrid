@@ -112,6 +112,12 @@ See: tau run explain-config`,
 				name = configName
 				targetOptions.nameFromConfig = name != ""
 			}
+			if targetOptions.file == "" {
+				name, err = runconfig.ExpandGenerateName(name)
+				if err != nil {
+					return err
+				}
+			}
 			if cmd.Flags().Changed("namespace") {
 				targetOptions.namespace = namespace
 			}

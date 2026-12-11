@@ -6,6 +6,7 @@ package runconfig
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -102,12 +103,23 @@ func TestValidateRunName(t *testing.T) {
 		{name: "job double dot", value: "train..v1", engine: EngineJob, wantErr: true},
 		{name: "job uppercase", value: "Train-v1", engine: EngineJob, wantErr: true},
 		{name: "job leading hyphen", value: "-train-v1", engine: EngineJob, wantErr: true},
-		{name: "job trailing hyphen", value: "train-v1-", engine: EngineJob, wantErr: true},
+		{name: "job generateName prefix", value: "train-v1-", engine: EngineJob},
+		{name: "job generateName dotted prefix", value: "train.v1-", engine: EngineJob},
+		{name: "job generateName maximum", value: strings.Repeat("a", 56) + "-", engine: EngineJob},
+		{name: "job generateName over maximum", value: strings.Repeat("a", 57) + "-", engine: EngineJob, wantErr: true},
+		{name: "job bare hyphen", value: "-", engine: EngineJob, wantErr: true},
+		{name: "job double hyphen", value: "--", engine: EngineJob, wantErr: true},
+		{name: "job dot hyphen", value: "train.-", engine: EngineJob, wantErr: true},
+		{name: "job uppercase generateName", value: "Train-v1-", engine: EngineJob, wantErr: true},
 		{name: "multi-node maximum", value: strings.Repeat("a", 54), engine: EngineJob, nodes: 2},
 		{name: "multi-node over maximum", value: strings.Repeat("a", 55), engine: EngineJob, nodes: 2, wantErr: true},
+		{name: "multi-node generateName maximum", value: strings.Repeat("a", 47) + "-", engine: EngineJob, nodes: 2},
+		{name: "multi-node generateName over maximum", value: strings.Repeat("a", 48) + "-", engine: EngineJob, nodes: 2, wantErr: true},
 		{name: "multi-node dotted", value: "train.v1", engine: EngineJob, nodes: 2, wantErr: true},
 		{name: "RayJob maximum", value: strings.Repeat("a", 47), engine: EngineRayJob},
 		{name: "RayJob over maximum", value: strings.Repeat("a", 48), engine: EngineRayJob, wantErr: true},
+		{name: "RayJob generateName maximum", value: strings.Repeat("a", 40) + "-", engine: EngineRayJob},
+		{name: "RayJob generateName over maximum", value: strings.Repeat("a", 41) + "-", engine: EngineRayJob, wantErr: true},
 		{name: "RayJob dotted", value: "train.v1", engine: EngineRayJob, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -120,6 +132,39 @@ func TestValidateRunName(t *testing.T) {
 				t.Fatalf("ValidateRunName(%q, %q, %d): %v", tt.value, tt.engine, tt.nodes, err)
 			}
 		})
+	}
+}
+
+func TestExpandGenerateName(t *testing.T) {
+	for _, unchanged := range []string{"", "-", "puffer5-breakout", "train.v1"} {
+		got, err := ExpandGenerateName(unchanged)
+		if err != nil {
+			t.Fatalf("ExpandGenerateName(%q): %v", unchanged, err)
+		}
+		if got != unchanged {
+			t.Fatalf("ExpandGenerateName(%q) = %q, want unchanged", unchanged, got)
+		}
+	}
+
+	pattern := regexp.MustCompile(`^puffer5-breakout-[0-9a-f]{6}$`)
+	first, err := ExpandGenerateName("puffer5-breakout-")
+	if err != nil {
+		t.Fatalf("ExpandGenerateName first: %v", err)
+	}
+	second, err := ExpandGenerateName("puffer5-breakout-")
+	if err != nil {
+		t.Fatalf("ExpandGenerateName second: %v", err)
+	}
+	for _, got := range []string{first, second} {
+		if !pattern.MatchString(got) {
+			t.Fatalf("expanded name %q does not match %s", got, pattern)
+		}
+		if err := ValidateRunName(got, EngineJob, 1); err != nil {
+			t.Fatalf("expanded name %q failed validation: %v", got, err)
+		}
+	}
+	if first == second {
+		t.Fatalf("consecutive ExpandGenerateName calls collided: %q", first)
 	}
 }
 
