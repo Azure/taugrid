@@ -7,13 +7,17 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/core/kube"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
+	runtopology "github.com/Azure/taugrid/core/topology"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -23,6 +27,10 @@ const (
 	hotVolumeCapacityWaitTimeout  = 10 * time.Minute
 	hotVolumeCapacityPollInterval = 5 * time.Second
 )
+
+var newWorkloadProfileClusterRunner = func(kubeContext string) validateNodesRunner {
+	return kube.New(kubeContext)
+}
 
 type selectedWorkloadProfile struct {
 	Selection    profile.Selection
@@ -95,7 +103,14 @@ func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOption
 			return resolveCapacityJob(o, cluster, shared)
 		}
 	}
-	return selectRunWorkloadProfile(ctx, o, profile.NewClusterProvider(client))
+	resolved, err := selectRunWorkloadProfile(ctx, o, profile.NewClusterProvider(client))
+	if err != nil || resolved.gpuClass == "" || resolved.selectedWorkloadProfile == nil || strings.TrimSpace(resolved.workloadProfileSnapshot) != "" {
+		return resolved, err
+	}
+	if runner := newWorkloadProfileClusterRunner(kubeContext); runner != nil {
+		err = validateWorkloadProfileGPUClass(ctx, runner, resolved.selectedWorkloadProfile.Selection.Profile, resolved.gpuClass)
+	}
+	return resolved, err
 }
 
 func resolveCapacityJob(o unresolvedRunOptions, cluster *unstructured.Unstructured, shared bool) (unresolvedRunOptions, error) {
@@ -303,7 +318,6 @@ func applySelectedWorkloadProfile(
 		set   bool
 	}{
 		{field: "policy.shape", key: "shape", set: strings.TrimSpace(o.shape) != ""},
-		{field: "policy.gpu_class", key: "gpu_class", set: strings.TrimSpace(o.gpuClass) != ""},
 		{field: "policy.node_selector", key: "node_selector", set: len(o.nodeSelectors) > 0},
 		{field: "policy.clear_node_selector", key: "clear_node_selector", set: o.clearNodeSelector},
 	} {
@@ -315,6 +329,23 @@ func applySelectedWorkloadProfile(
 			)
 		}
 	}
+
+	gpuClass := runtopology.NormalizeGPUClass(o.gpuClass)
+	if gpuClass == runtopology.GPUClassAny {
+		gpuClass = ""
+	}
+	if gpuClass != "" {
+		if selection.Profile.GPUsPerWorker == 0 {
+			return o, fmt.Errorf("policy.gpu_class %q cannot be used with CPU-only workload profile %q", gpuClass, selection.Profile.Name)
+		}
+		if !runtopology.IsSupportedGPUClass(gpuClass) {
+			return o, fmt.Errorf("unsupported policy.gpu_class %q; use one of %s", o.gpuClass, strings.Join(runtopology.SupportedGPUClasses(), ", "))
+		}
+		if err := runtopology.ValidateGPUClassNodeSelector(gpuClass, renderProfile.NodeSelector); err != nil {
+			return o, fmt.Errorf("policy.gpu_class conflicts with authoritative workload profile %q: %w", selection.Profile.Name, err)
+		}
+	}
+	o.gpuClass = gpuClass
 
 	profileWorkers := int(selection.Profile.WorkerCount)
 	profileGPUs := int(selection.Profile.GPUsPerWorker)
@@ -482,4 +513,54 @@ func validateSelectedWorkloadProfileMode(selected *selectedWorkloadProfile, dryR
 		)
 	}
 	return nil
+}
+
+func validateWorkloadProfileGPUClass(ctx context.Context, r validateNodesRunner, resolved profile.ResolvedWorkloadProfile, gpuClass string) error {
+	if len(resolved.ResourceFlavors) == 0 {
+		return fmt.Errorf("workload profile %q has no resolved ResourceFlavors to validate policy.gpu_class %q", resolved.Name, gpuClass)
+	}
+	flavors := slices.Clone(resolved.ResourceFlavors)
+	slices.Sort(flavors)
+	var draDevices map[string]int
+	draChecked := false
+	available := map[string]struct{}{}
+	for _, flavorName := range flavors {
+		rf, err := fetchResourceFlavor(ctx, r, flavorName)
+		if err != nil {
+			return fmt.Errorf("validate policy.gpu_class %q for workload profile %q: fetch ResourceFlavor %q: %w", gpuClass, resolved.Name, flavorName, err)
+		}
+		nodes, err := fetchNodesByLabels(ctx, r, rf.Spec.NodeLabels)
+		if err != nil {
+			return fmt.Errorf("validate policy.gpu_class %q for workload profile %q: list nodes for ResourceFlavor %q: %w", gpuClass, resolved.Name, flavorName, err)
+		}
+		for _, node := range nodes {
+			class := runtopology.NormalizeGPUClass(node.Metadata.Labels[workloadmeta.NodeLabelGPUClass])
+			if !nodeIsReady(node) || class == "" {
+				continue
+			}
+			hasGPU := false
+			for resourceName := range node.Status.Allocatable {
+				if isRenderedGPUResource(resourceName) && gpuResourceAllocatable(node, resourceName) > 0 {
+					hasGPU = true
+					break
+				}
+			}
+			if !hasGPU {
+				if !draChecked {
+					draChecked = true
+					draDevices = nodesWithResourceSlices(ctx, r)
+				}
+				if draDevices[node.Metadata.Name] <= 0 {
+					continue
+				}
+			}
+			available[class] = struct{}{}
+		}
+	}
+	if _, ok := available[gpuClass]; ok {
+		return nil
+	}
+	availableDesc := firstNonEmpty(strings.Join(slices.Sorted(maps.Keys(available)), ", "), "none")
+	return fmt.Errorf("policy.gpu_class %q is not available on any Ready GPU node matching workload profile %q ResourceFlavors (%s); available %s values: %s",
+		gpuClass, resolved.Name, strings.Join(flavors, ", "), workloadmeta.NodeLabelGPUClass, availableDesc)
 }
