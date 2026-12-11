@@ -22,15 +22,25 @@ import (
 )
 
 const (
-	defaultTauPVCName            = "blob-training"
-	managedWorkflowMetricsRoot   = storage.DurableCheckpointsDir + "/finetunes"
-	pvcHelperImage               = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-	pvcHelperPodTTL              = 60 * time.Second
-	pvcHelperNotFoundMarker      = "TAU_PVC_GET_NOT_FOUND"
-	pvcHelperBase64MissingMarker = "TAU_PVC_GET_BASE64_MISSING"
-	pvcHelperListCompleteMarker  = "TAU_PVC_LIST_COMPLETE"
-	pvcHelperListFailedMarker    = "TAU_PVC_LIST_FAILED"
-	pvcHelperListSettleDelay     = 12 * time.Second
+	defaultTauPVCName              = "blob-training"
+	managedWorkflowMetricsRoot     = storage.DurableCheckpointsDir + "/finetunes"
+	pvcHelperImage                 = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+	pvcHelperPodTTL                = 60 * time.Second
+	pvcHelperArchivePodTTL         = 5 * time.Minute
+	pvcHelperNotFoundMarker        = "TAU_PVC_GET_NOT_FOUND"
+	pvcHelperBase64MissingMarker   = "TAU_PVC_GET_BASE64_MISSING"
+	pvcHelperTarMissingMarker      = "TAU_PVC_ARCHIVE_TAR_MISSING"
+	pvcHelperListCompleteMarker    = "TAU_PVC_LIST_COMPLETE"
+	pvcHelperListFailedMarker      = "TAU_PVC_LIST_FAILED"
+	pvcHelperArchiveCompleteMarker = "TAU_PVC_ARCHIVE_COMPLETE"
+	pvcHelperArchiveFailedMarker   = "TAU_PVC_ARCHIVE_FAILED"
+	pvcHelperListSettleDelay       = 12 * time.Second
+)
+
+var (
+	fetchPVCFile             = defaultFetchPVCFile
+	fetchPVCListRecursive    = defaultFetchPVCListRecursive
+	fetchPVCDirectoryArchive = defaultFetchPVCDirectoryArchive
 )
 
 type managedWorkflowArtifactIndex struct {
@@ -144,7 +154,7 @@ func pvcHelperPodName(prefix, runName string) (string, error) {
 	return prefix + "-" + base + suffix, nil
 }
 
-func fetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, path string) ([]byte, error) {
+func defaultFetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, path string) ([]byte, error) {
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
@@ -226,8 +236,173 @@ func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName,
 	return fetchPVCListWithMode(ctx, kubeContext, namespace, runName, pvcName, dirPath, false)
 }
 
-func fetchPVCListRecursive(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
+func defaultFetchPVCListRecursive(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
 	return fetchPVCListWithMode(ctx, kubeContext, namespace, runName, pvcName, dirPath, true)
+}
+
+func defaultFetchPVCDirectoryArchive(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]byte, error) {
+	if pvcName == "" {
+		pvcName = defaultTauPVCName
+	}
+	podName, err := pvcHelperPodName("tau-tar", runName)
+	if err != nil {
+		return nil, err
+	}
+	completionMarker := pvcHelperArchiveCompleteMarker + ":" + podName
+	r := kube.New(kubeContext)
+	podYAML, err := helperPodYAMLForPVC(ctx, r, helperPodSpec{
+		Name:      podName,
+		Namespace: namespace,
+		LabelApp:  "tau-pvc-archive",
+		Image:     pvcHelperImage,
+		PVCName:   pvcName,
+		TTLSec:    int(pvcHelperArchivePodTTL.Seconds()),
+		Script:    pvcArchiveHelperScript(),
+		ScriptArgs: []string{
+			dirPath,
+			completionMarker,
+			strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("render helper pod: %w", err)
+	}
+
+	if _, err := r.Raw(ctx, []string{"apply", "-n", namespace, "-f", "-"}, podYAML); err != nil {
+		return nil, fmt.Errorf("create helper pod: %w", err)
+	}
+	defer func() {
+		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = r.Raw(delCtx, []string{"delete", "pod", "-n", namespace, podName, "--wait=false", "--ignore-not-found"}, nil)
+	}()
+
+	phase, err := waitForHelperPodTerminal(ctx, r, namespace, podName, pvcHelperArchivePodTTL+30*time.Second)
+	if err != nil {
+		logs, lerr := r.Raw(ctx, []string{"logs", "-n", namespace, podName}, nil)
+		if lerr == nil {
+			if archiveErr := pvcArchiveHelperError(dirPath, pvcName, logs); archiveErr != nil {
+				return nil, archiveErr
+			}
+		}
+		return nil, fmt.Errorf("helper pod did not finish: %w (logs: %s)", err, strings.TrimSpace(logs))
+	}
+	if phase != "Succeeded" {
+		logs, lerr := r.Raw(ctx, []string{"logs", "-n", namespace, podName}, nil)
+		if lerr == nil {
+			if archiveErr := pvcArchiveHelperError(dirPath, pvcName, logs); archiveErr != nil {
+				return nil, archiveErr
+			}
+		}
+		return nil, fmt.Errorf("helper pod did not succeed: phase=%s (logs: %s)", phase, strings.TrimSpace(logs))
+	}
+
+	out, err := r.Raw(ctx, []string{"logs", "-n", namespace, podName}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("read helper logs: %w", err)
+	}
+	return decodePVCArchiveLogs(dirPath, pvcName, completionMarker, out)
+}
+
+func pvcArchiveHelperError(dirPath, pvcName, logs string) error {
+	switch {
+	case strings.Contains(logs, pvcHelperNotFoundMarker):
+		return fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", dirPath, pvcName)
+	case strings.Contains(logs, pvcHelperBase64MissingMarker):
+		return fmt.Errorf("helper image cannot archive directory %s from PVC %s: base64 command missing", dirPath, pvcName)
+	case strings.Contains(logs, pvcHelperTarMissingMarker):
+		return fmt.Errorf("helper image cannot archive directory %s from PVC %s: tar command missing", dirPath, pvcName)
+	case strings.Contains(logs, pvcHelperArchiveFailedMarker):
+		return fmt.Errorf("archive result directory %s on PVC %s: storage archival failed (logs: %s)", dirPath, pvcName, strings.TrimSpace(logs))
+	default:
+		return nil
+	}
+}
+
+func pvcArchiveHelperScript() string {
+	return fmt.Sprintf(`dir=$1
+completion_marker=$2
+settle_seconds=$3
+root=$dir
+while [ "$root" != "/" ] && [ "${root%%/}" != "$root" ]; do
+  root=${root%%/}
+done
+if [ ! -d "$root" ]; then
+  echo "%s" >&2
+  exit 2
+fi
+if ! command -v base64 >/dev/null 2>&1; then
+  echo "%s" >&2
+  exit 3
+fi
+if ! command -v tar >/dev/null 2>&1; then
+  echo "%s" >&2
+  exit 3
+fi
+probe=/tmp/tau-pvc-archive-probe
+if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+  echo "%s: initial directory probe" >&2
+  exit 3
+fi
+if [ ! -s "$probe" ] && [ "$settle_seconds" -gt 0 ]; then
+  sleep "$settle_seconds"
+fi
+status_file=/tmp/tau-pvc-archive-status
+stderr_file=/tmp/tau-pvc-archive-stderr
+rm -f "$status_file" "$stderr_file"
+(
+  tar -czf - -C "$root" . 2>"$stderr_file"
+  printf '%%s\n' "$?" >"$status_file"
+) | base64
+base64_status=$?
+tar_status=$(cat "$status_file" 2>/dev/null || echo 1)
+if [ "$tar_status" -ne 0 ] || [ "$base64_status" -ne 0 ]; then
+  if [ -s "$stderr_file" ]; then
+    cat "$stderr_file" >&2
+  fi
+  echo "%s: tar=$tar_status base64=$base64_status" >&2
+  exit 3
+fi
+printf '\n%%s\n' "$completion_marker"
+`, pvcHelperNotFoundMarker, pvcHelperBase64MissingMarker, pvcHelperTarMissingMarker, pvcHelperArchiveFailedMarker, pvcHelperArchiveFailedMarker)
+}
+
+func decodePVCArchiveLogs(dirPath, pvcName, completionMarker, logs string) ([]byte, error) {
+	trimmed := strings.TrimRight(logs, "\r\n")
+	lastNewline := strings.LastIndexByte(trimmed, '\n')
+	if lastNewline < 0 {
+		return nil, fmt.Errorf(
+			"verify directory archive for %s on PVC %s: helper output is missing its completion marker",
+			dirPath,
+			pvcName,
+		)
+	}
+	lastLine := strings.TrimSuffix(trimmed[lastNewline+1:], "\r")
+	if lastLine != completionMarker {
+		return nil, fmt.Errorf(
+			"verify directory archive for %s on PVC %s: helper output is missing its completion marker",
+			dirPath,
+			pvcName,
+		)
+	}
+	payload := trimmed[:lastNewline]
+	raw, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"decode directory archive for %s on PVC %s: helper output was not valid base64: %w",
+			dirPath,
+			pvcName,
+			err,
+		)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf(
+			"verify directory archive for %s on PVC %s: helper produced an empty archive",
+			dirPath,
+			pvcName,
+		)
+	}
+	return raw, nil
 }
 
 func fetchPVCListWithMode(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string, recursive bool) ([]string, error) {

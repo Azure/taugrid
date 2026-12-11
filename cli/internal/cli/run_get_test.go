@@ -4,10 +4,16 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -254,5 +260,403 @@ func TestRunGetStaysQuietWhenArtifactsPresent(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "storage.checkpoint") {
 		t.Errorf("missing-checkpoint diagnostic shown for a run with artifacts:\n%s", got)
+	}
+}
+
+type tarTestEntry struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+	mode     int64
+}
+
+func buildTestTarGz(t *testing.T, entries []tarTestEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, entry := range entries {
+		mode := entry.mode
+		if mode == 0 {
+			if entry.typeflag == tar.TypeDir {
+				mode = 0o755
+			} else {
+				mode = 0o644
+			}
+		}
+		hdr := &tar.Header{
+			Name:     entry.name,
+			Typeflag: entry.typeflag,
+			Mode:     mode,
+			Linkname: entry.linkname,
+			Size:     int64(len(entry.body)),
+		}
+		if entry.typeflag == tar.TypeDir || entry.typeflag == tar.TypeSymlink || entry.typeflag == tar.TypeLink || entry.typeflag == tar.TypeFifo || entry.typeflag == tar.TypeChar {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %q: %v", entry.name, err)
+		}
+		if entry.typeflag == tar.TypeReg && len(entry.body) > 0 {
+			if _, err := tw.Write([]byte(entry.body)); err != nil {
+				t.Fatalf("write tar body %q: %v", entry.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestRunGetRejectsDestWithRawOutput(t *testing.T) {
+	cmd := newRunGetCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{
+		"puffer-sweep-001",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--path", "/data/puffer/results",
+		"--pvc", "blob-training",
+		"--dest", filepath.Join(t.TempDir(), "out"),
+		"--output", "raw",
+	})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--dest cannot be combined with --output raw") {
+		t.Fatalf("expected --dest + --output raw rejection, got %v", err)
+	}
+}
+
+func TestRunGetRejectsEmptyDest(t *testing.T) {
+	cmd := newRunGetCmd()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{
+		"puffer-sweep-001",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--dest", "   ",
+	})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--dest must not be empty") {
+		t.Fatalf("expected empty --dest rejection, got %v", err)
+	}
+}
+
+func TestRunGetDownloadsDirectoryArchiveInTableAndJSONModes(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	experimentsINI := "[sweep]\nenv = breakout\ntrials = 64\n"
+	trialINI := "[trial]\nscore = 412.5\n"
+	scriptBody := "#!/bin/sh\necho ok\n"
+	archive := buildTestTarGz(t, []tarTestEntry{
+		{name: "./", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "./experiments.ini", typeflag: tar.TypeReg, body: experimentsINI, mode: 0o666},
+		{name: "./logs/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "./logs/breakout/", typeflag: tar.TypeDir, mode: 0o755},
+		{name: "./logs/breakout/trial1.ini", typeflag: tar.TypeReg, body: trialINI, mode: 0o644},
+		{name: "./eval.sh", typeflag: tar.TypeReg, body: scriptBody, mode: 0o4777},
+	})
+
+	origArchive := fetchPVCDirectoryArchive
+	origRef := runResultRefFor
+	t.Cleanup(func() {
+		fetchPVCDirectoryArchive = origArchive
+		runResultRefFor = origRef
+	})
+	runResultRefFor = func(_ context.Context, kubeContext, namespace, name string) (runResultRef, error) {
+		if kubeContext != "test-ctx" || namespace != "ray" || name != "puffer-breakout" {
+			t.Fatalf("unexpected ref lookup: ctx=%q ns=%q name=%q", kubeContext, namespace, name)
+		}
+		return runResultRef{
+			Path: "/data/puffer/breakout-sweep",
+			PVC:  "blob-training",
+		}, nil
+	}
+	fetchPVCDirectoryArchive = func(_ context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]byte, error) {
+		if kubeContext != "test-ctx" || namespace != "ray" || runName != "puffer-breakout" || pvcName != "blob-training" || dirPath != "/data/puffer/breakout-sweep" {
+			t.Fatalf("unexpected archive call: ctx=%q ns=%q run=%q pvc=%q dir=%q", kubeContext, namespace, runName, pvcName, dirPath)
+		}
+		return archive, nil
+	}
+
+	wantTotalBytes := int64(len(experimentsINI) + len(trialINI) + len(scriptBody))
+
+	tableDest := filepath.Join(t.TempDir(), "sweep-table")
+	tableCmd := newRunGetCmd()
+	var tableOut, tableErr bytes.Buffer
+	tableCmd.SetOut(&tableOut)
+	tableCmd.SetErr(&tableErr)
+	tableCmd.SetArgs([]string{
+		"puffer-breakout",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--dest", tableDest,
+	})
+	if err := tableCmd.Execute(); err != nil {
+		t.Fatalf("table dir download failed: %v", err)
+	}
+
+	gotExp, err := os.ReadFile(filepath.Join(tableDest, "experiments.ini"))
+	if err != nil || string(gotExp) != experimentsINI {
+		t.Fatalf("experiments.ini = %q (err=%v), want %q", gotExp, err, experimentsINI)
+	}
+	gotTrial, err := os.ReadFile(filepath.Join(tableDest, "logs", "breakout", "trial1.ini"))
+	if err != nil || string(gotTrial) != trialINI {
+		t.Fatalf("logs/breakout/trial1.ini = %q (err=%v), want %q", gotTrial, err, trialINI)
+	}
+	if runtime.GOOS != "windows" {
+		expInfo, err := os.Stat(filepath.Join(tableDest, "experiments.ini"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expInfo.Mode().Perm()&0o111 != 0 || expInfo.Mode().Perm()&0o022 != 0 {
+			t.Fatalf("experiments.ini mode = %o, want safe non-executable mode", expInfo.Mode().Perm())
+		}
+		scriptInfo, err := os.Stat(filepath.Join(tableDest, "eval.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if scriptInfo.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+			t.Fatalf("eval.sh retained special mode bits: %v", scriptInfo.Mode())
+		}
+		if scriptInfo.Mode().Perm()&0o100 == 0 || scriptInfo.Mode().Perm()&0o022 != 0 {
+			t.Fatalf("eval.sh mode = %o, want executable without group/world write", scriptInfo.Mode().Perm())
+		}
+	}
+	for _, want := range []string{"SAVED: " + tableDest, "3 files", "bytes"} {
+		if !strings.Contains(tableOut.String(), want) {
+			t.Fatalf("table summary %q missing %q", tableOut.String(), want)
+		}
+	}
+
+	jsonDest := filepath.Join(t.TempDir(), "sweep-json")
+	jsonCmd := newRunGetCmd()
+	var jsonOut, jsonErr bytes.Buffer
+	jsonCmd.SetOut(&jsonOut)
+	jsonCmd.SetErr(&jsonErr)
+	jsonCmd.SetArgs([]string{
+		"puffer-breakout",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--dest", jsonDest,
+		"--output", "json",
+	})
+	if err := jsonCmd.Execute(); err != nil {
+		t.Fatalf("json dir download failed: %v", err)
+	}
+
+	var summary struct {
+		Path  string `json:"path"`
+		PVC   string `json:"pvc"`
+		Dest  string `json:"dest"`
+		Files int    `json:"files"`
+		Bytes int64  `json:"bytes"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &summary); err != nil {
+		t.Fatalf("parse json summary %q: %v", jsonOut.String(), err)
+	}
+	if summary.Path != "/data/puffer/breakout-sweep" || summary.PVC != "blob-training" || summary.Dest != jsonDest || summary.Files != 3 || summary.Bytes != wantTotalBytes {
+		t.Fatalf("json summary = %+v, want files=3 bytes=%d dest=%q", summary, wantTotalBytes, jsonDest)
+	}
+	gotTrialJSON, err := os.ReadFile(filepath.Join(jsonDest, "logs", "breakout", "trial1.ini"))
+	if err != nil || string(gotTrialJSON) != trialINI {
+		t.Fatalf("json mode logs/breakout/trial1.ini = %q (err=%v), want %q", gotTrialJSON, err, trialINI)
+	}
+}
+
+func TestRunGetDownloadsSingleArtifactWithDestFileAndDir(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	payload := []byte("[trial]\nreward = 99.1\n")
+	origFile := fetchPVCFile
+	t.Cleanup(func() {
+		fetchPVCFile = origFile
+	})
+	fetchPVCFile = func(_ context.Context, kubeContext, namespace, runName, pvcName, filePath string) ([]byte, error) {
+		if filePath != "/data/puffer/breakout-sweep/logs/breakout/trial1.ini" {
+			t.Fatalf("unexpected remote file path: %q", filePath)
+		}
+		return payload, nil
+	}
+
+	fileDest := filepath.Join(t.TempDir(), "nested", "saved-trial.ini")
+	fileCmd := newRunGetCmd()
+	var fileOut bytes.Buffer
+	fileCmd.SetOut(&fileOut)
+	fileCmd.SetArgs([]string{
+		"puffer-breakout",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--path", "/data/puffer/breakout-sweep",
+		"--pvc", "blob-training",
+		"--artifact", "logs/breakout/trial1.ini",
+		"--dest", fileDest,
+	})
+	if err := fileCmd.Execute(); err != nil {
+		t.Fatalf("single artifact file dest failed: %v", err)
+	}
+	gotFile, err := os.ReadFile(fileDest)
+	if err != nil || !bytes.Equal(gotFile, payload) {
+		t.Fatalf("saved file = %q (err=%v), want %q", gotFile, err, payload)
+	}
+	wantSavedLine := "SAVED: " + fileDest + " (22 bytes)"
+	if !strings.Contains(fileOut.String(), wantSavedLine) {
+		t.Fatalf("table summary = %q, want %q", fileOut.String(), wantSavedLine)
+	}
+
+	dirDest := t.TempDir()
+	dirCmd := newRunGetCmd()
+	var dirOut bytes.Buffer
+	dirCmd.SetOut(&dirOut)
+	dirCmd.SetArgs([]string{
+		"puffer-breakout",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--path", "/data/puffer/breakout-sweep",
+		"--pvc", "blob-training",
+		"--artifact", "logs/breakout/trial1.ini",
+		"--dest", dirDest,
+		"--output", "json",
+	})
+	if err := dirCmd.Execute(); err != nil {
+		t.Fatalf("single artifact dir dest failed: %v", err)
+	}
+	expectedPath := filepath.Join(dirDest, "trial1.ini")
+	gotDirFile, err := os.ReadFile(expectedPath)
+	if err != nil || !bytes.Equal(gotDirFile, payload) {
+		t.Fatalf("saved file in dir = %q (err=%v), want %q", gotDirFile, err, payload)
+	}
+	var summary struct {
+		Path  string `json:"path"`
+		PVC   string `json:"pvc"`
+		Dest  string `json:"dest"`
+		Bytes int64  `json:"bytes"`
+	}
+	if err := json.Unmarshal(dirOut.Bytes(), &summary); err != nil {
+		t.Fatalf("parse json summary %q: %v", dirOut.String(), err)
+	}
+	if summary.Dest != expectedPath || summary.Bytes != int64(len(payload)) || summary.PVC != "blob-training" {
+		t.Fatalf("json summary = %+v, want dest=%q bytes=%d", summary, expectedPath, len(payload))
+	}
+}
+
+func TestRunGetDownloadsDirectFileResultWithDest(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	payload := []byte(`{"reward": 412.5}`)
+	origFile := fetchPVCFile
+	t.Cleanup(func() {
+		fetchPVCFile = origFile
+	})
+	fetchPVCFile = func(_ context.Context, _, _, _, _, filePath string) ([]byte, error) {
+		if filePath != "/data/puffer/metrics.json" {
+			t.Fatalf("unexpected remote file path: %q", filePath)
+		}
+		return payload, nil
+	}
+
+	destDir := t.TempDir()
+	cmd := newRunGetCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{
+		"puffer-metrics",
+		"--context", "test-ctx",
+		"-n", "ray",
+		"--path", "/data/puffer/metrics.json",
+		"--pvc", "blob-training",
+		"--dest", destDir,
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("direct file download failed: %v", err)
+	}
+	saved := filepath.Join(destDir, "metrics.json")
+	got, err := os.ReadFile(saved)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("saved file = %q (err=%v), want %q", got, err, payload)
+	}
+	if !strings.Contains(out.String(), "SAVED: "+saved+" (17 bytes)") {
+		t.Fatalf("table summary = %q", out.String())
+	}
+}
+
+func TestExtractRunGetArchiveRejectsUnsafeEntries(t *testing.T) {
+	cases := []struct {
+		name      string
+		entries   []tarTestEntry
+		wantError string
+	}{
+		{
+			name: "relative path traversal",
+			entries: []tarTestEntry{
+				{name: "../escape.txt", typeflag: tar.TypeReg, body: "pwned"},
+			},
+			wantError: "path traversal",
+		},
+		{
+			name: "nested path traversal",
+			entries: []tarTestEntry{
+				{name: "logs/../../escape.txt", typeflag: tar.TypeReg, body: "pwned"},
+			},
+			wantError: "path traversal",
+		},
+		{
+			name: "absolute path",
+			entries: []tarTestEntry{
+				{name: "/etc/passwd", typeflag: tar.TypeReg, body: "root:x:0:0"},
+			},
+			wantError: "absolute paths are not allowed",
+		},
+		{
+			name: "symlink entry",
+			entries: []tarTestEntry{
+				{name: "badlink", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"},
+			},
+			wantError: "symlinks and hardlinks are not allowed",
+		},
+		{
+			name: "hardlink entry",
+			entries: []tarTestEntry{
+				{name: "hardlink", typeflag: tar.TypeLink, linkname: "experiments.ini"},
+			},
+			wantError: "symlinks and hardlinks are not allowed",
+		},
+		{
+			name: "fifo entry",
+			entries: []tarTestEntry{
+				{name: "pipe", typeflag: tar.TypeFifo},
+			},
+			wantError: "unsupported entry type",
+		},
+		{
+			name: "char device entry",
+			entries: []tarTestEntry{
+				{name: "null", typeflag: tar.TypeChar},
+			},
+			wantError: "unsupported entry type",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dest := filepath.Join(parent, "dest")
+			archive := buildTestTarGz(t, tc.entries)
+			_, err := extractRunGetArchive(archive, dest)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("extractRunGetArchive error = %v, want substring %q", err, tc.wantError)
+			}
+			if _, statErr := os.Stat(filepath.Join(parent, "escape.txt")); statErr == nil {
+				t.Fatalf("escape.txt was created outside destination directory")
+			}
+		})
 	}
 }

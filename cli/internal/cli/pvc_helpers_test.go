@@ -881,3 +881,156 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
 }
+
+func runPVCArchiveHelper(t *testing.T, dir string, settleSeconds int, env []string) (string, string, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	cmd := exec.Command(
+		"sh",
+		"-c",
+		pvcArchiveHelperScript(),
+		"helper",
+		dir,
+		"test-archive-complete",
+		strconv.Itoa(settleSeconds),
+	)
+	baseEnv := env
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	cmd.Env = append(append([]string(nil), baseEnv...), "COPYFILE_DISABLE=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestPVCArchiveHelperArchivesNestedDirectory(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"experiments.ini":          "[sweep]\nenv=breakout\n",
+		"logs/breakout/trial1.ini": "[trial]\nscore=100\n",
+		"logs/breakout/trial2.ini": "[trial]\nscore=200\n",
+	}
+	for name, contents := range files {
+		file := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	logs, stderr, err := runPVCArchiveHelper(t, root+string(os.PathSeparator), 0, nil)
+	if err != nil {
+		t.Fatalf("archive helper failed: %v\nstderr:\n%s", err, stderr)
+	}
+	archive, err := decodePVCArchiveLogs(root, "test-pvc", "test-archive-complete", logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "extracted")
+	summary, err := extractRunGetArchive(archive, dest)
+	if err != nil {
+		t.Fatalf("extractRunGetArchive: %v", err)
+	}
+	if summary.Files != len(files) {
+		t.Fatalf("extracted files = %d, want %d", summary.Files, len(files))
+	}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatalf("read extracted %s: %v", name, err)
+		}
+		if string(got) != want {
+			t.Fatalf("extracted %s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestPVCArchiveHelperRetriesAfterSuppressedInitialListing(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "experiments.ini"), []byte("[sweep]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	realFind, err := exec.LookPath("find")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	findState := filepath.Join(t.TempDir(), "find-state")
+	sleepState := filepath.Join(t.TempDir(), "sleep-state")
+	fakeFind := filepath.Join(binDir, "find")
+	findScript := `#!/bin/sh
+if [ ! -e "$TAU_TEST_FIND_STATE" ]; then
+  : >"$TAU_TEST_FIND_STATE"
+  exit 0
+fi
+exec "$TAU_TEST_REAL_FIND" "$@"
+`
+	if err := os.WriteFile(fakeFind, []byte(findScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeSleep := filepath.Join(binDir, "sleep")
+	if err := os.WriteFile(fakeSleep, []byte("#!/bin/sh\n: >\"$TAU_TEST_SLEEP_STATE\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(
+		os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"TAU_TEST_FIND_STATE="+findState,
+		"TAU_TEST_SLEEP_STATE="+sleepState,
+		"TAU_TEST_REAL_FIND="+realFind,
+	)
+
+	logs, stderr, err := runPVCArchiveHelper(t, root, 12, env)
+	if err != nil {
+		t.Fatalf("archive helper failed: %v\nstderr:\n%s", err, stderr)
+	}
+	if _, err := os.Stat(sleepState); err != nil {
+		t.Fatalf("expected settle sleep to be invoked after empty probe: %v", err)
+	}
+	archive, err := decodePVCArchiveLogs(root, "test-pvc", "test-archive-complete", logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "settled")
+	summary, err := extractRunGetArchive(archive, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Files != 1 {
+		t.Fatalf("extracted files = %d, want 1", summary.Files)
+	}
+}
+
+func TestPVCArchiveHelperRejectsMissingAndFilePaths(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, stderr, err := runPVCArchiveHelper(t, missing, 0, nil)
+	if err == nil || !strings.Contains(stderr, pvcHelperNotFoundMarker) {
+		t.Fatalf("missing path: err=%v stderr=%q", err, stderr)
+	}
+
+	file := filepath.Join(t.TempDir(), "metrics.json")
+	if err := os.WriteFile(file, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, err = runPVCArchiveHelper(t, file, 0, nil)
+	if err == nil || !strings.Contains(stderr, pvcHelperNotFoundMarker) {
+		t.Fatalf("file path: err=%v stderr=%q", err, stderr)
+	}
+}
+
+func TestDecodePVCArchiveLogsRejectsMissingMarkerAndBadBase64(t *testing.T) {
+	marker := pvcHelperArchiveCompleteMarker + ":tau-tar-run"
+	if _, err := decodePVCArchiveLogs("/data/run", "blob-training", marker, "YWJj\n"); err == nil || !strings.Contains(err.Error(), "missing its completion marker") {
+		t.Fatalf("missing marker error = %v", err)
+	}
+	if _, err := decodePVCArchiveLogs("/data/run", "blob-training", marker, "!!!not-base64!!!\n"+marker+"\n"); err == nil || !strings.Contains(err.Error(), "not valid base64") {
+		t.Fatalf("bad base64 error = %v", err)
+	}
+}
