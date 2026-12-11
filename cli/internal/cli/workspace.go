@@ -219,6 +219,9 @@ func resolveRepoScaffoldAuthorization(
 			err,
 		)
 	}
+	if resolvedNamespace := strings.TrimSpace(workspace.Metadata.Namespace); resolvedNamespace != "" {
+		opts.SystemNamespace = resolvedNamespace
+	}
 	opts.AuthorizationMode = tauworkspace.AuthorizationModeWorkspaceRBAC
 	if workspace.Spec.Authorization != nil && strings.TrimSpace(workspace.Spec.Authorization.Mode) != "" {
 		opts.AuthorizationMode = strings.TrimSpace(workspace.Spec.Authorization.Mode)
