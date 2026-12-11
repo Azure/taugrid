@@ -32,6 +32,8 @@ type validateNodesSpec struct {
 	KubeContext string
 	GPUClass    string
 	Selector    string
+	Namespace   string
+	Image       string
 	MinHealthy  int
 	Timeout     time.Duration
 }
@@ -71,6 +73,8 @@ Requires cluster-admin or equivalent RBAC to create privileged pods.`,
 	cmd.Flags().StringVar(&spec.KubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&spec.GPUClass, "gpu-class", "", fmt.Sprintf("filter nodes by %s label value (e.g. h200-141gb)", workloadmeta.NodeLabelGPUClass))
 	cmd.Flags().StringVar(&spec.Selector, "selector", "", "custom node label selector (alternative to --gpu-class)")
+	cmd.Flags().StringVar(&spec.Namespace, "namespace", validateNamespace, "namespace in which to run short-lived validation pods")
+	cmd.Flags().StringVar(&spec.Image, "image", validateImage, "container image for validation pods")
 	cmd.Flags().IntVar(&spec.MinHealthy, "min-healthy", 0, "fail if fewer than N nodes are healthy")
 	cmd.Flags().StringVar(&timeoutStr, "timeout", "2m", "per-pod validation timeout")
 	return cmd
@@ -123,7 +127,7 @@ func runClusterValidateNodes(ctx context.Context, r validateNodesRunner, spec va
 	}
 	fmt.Fprintf(out, "found %d GPU node(s), running health checks (timeout %s)...\n\n", len(nodes), spec.Timeout)
 
-	results := runValidationPods(ctx, r, nodes, spec.Timeout)
+	results := runValidationPods(ctx, r, nodes, spec)
 
 	printNodeHealthTable(out, results)
 
@@ -429,16 +433,24 @@ func (s healthStatus) String() string {
 	}
 }
 
-func runValidationPods(ctx context.Context, r validateNodesRunner, nodes []gpuNodeInfo, timeout time.Duration) []nodeHealthResult {
+func runValidationPods(ctx context.Context, r validateNodesRunner, nodes []gpuNodeInfo, spec validateNodesSpec) []nodeHealthResult {
 	results := make([]nodeHealthResult, len(nodes))
 	for i, node := range nodes {
-		results[i] = runSingleValidation(ctx, r, node, timeout)
+		results[i] = runSingleValidation(ctx, r, node, spec)
 	}
 	return results
 }
 
-func runSingleValidation(ctx context.Context, r validateNodesRunner, node gpuNodeInfo, timeout time.Duration) nodeHealthResult {
+func runSingleValidation(ctx context.Context, r validateNodesRunner, node gpuNodeInfo, spec validateNodesSpec) nodeHealthResult {
 	podName := validationPodName(node.Name, time.Now().UnixNano())
+	namespace := strings.TrimSpace(spec.Namespace)
+	if namespace == "" {
+		namespace = validateNamespace
+	}
+	image := strings.TrimSpace(spec.Image)
+	if image == "" {
+		image = validateImage
+	}
 
 	result := nodeHealthResult{
 		Node:      node.Name,
@@ -452,30 +464,30 @@ func runSingleValidation(ctx context.Context, r validateNodesRunner, node gpuNod
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_, _ = r.Raw(cleanupCtx, []string{
-			"delete", "pod", podName, "-n", validateNamespace,
+			"delete", "pod", podName, "-n", namespace,
 			"--ignore-not-found", "--wait=false",
 		}, nil)
 	}()
 
-	podJSON := buildValidationPodSpec(podName, node.Name)
-	if _, err := r.Raw(ctx, []string{"create", "-f", "-", "-n", validateNamespace}, []byte(podJSON)); err != nil {
+	podJSON := buildValidationPodSpecWithOptions(podName, node.Name, namespace, image)
+	if _, err := r.Raw(ctx, []string{"create", "-f", "-", "-n", namespace}, []byte(podJSON)); err != nil {
 		result.PodError = fmt.Sprintf("create pod: %v", err)
 		return result
 	}
 
-	timeoutSec := max(int(timeout.Seconds()), 10)
+	timeoutSec := max(int(spec.Timeout.Seconds()), 10)
 	waitOut, err := r.Raw(ctx, []string{
-		"wait", "pod", podName, "-n", validateNamespace,
+		"wait", "pod", podName, "-n", namespace,
 		"--for=jsonpath={.status.phase}=Succeeded",
 		fmt.Sprintf("--timeout=%ds", timeoutSec),
 	}, nil)
 	if err != nil {
 		failOut, _ := r.Raw(ctx, []string{
-			"get", "pod", podName, "-n", validateNamespace,
+			"get", "pod", podName, "-n", namespace,
 			"-o", "jsonpath={.status.phase}",
 		}, nil)
 		if strings.TrimSpace(failOut) == "Failed" {
-			logs, _ := r.Raw(ctx, []string{"logs", podName, "-n", validateNamespace}, nil)
+			logs, _ := r.Raw(ctx, []string{"logs", podName, "-n", namespace}, nil)
 			return assessHealth(parseValidationOutput(logs), node)
 		}
 		result.PodError = fmt.Sprintf("wait: %s %v", strings.TrimSpace(waitOut), err)
@@ -483,13 +495,13 @@ func runSingleValidation(ctx context.Context, r validateNodesRunner, node gpuNod
 	}
 
 	termMsg, _ := r.Raw(ctx, []string{
-		"get", "pod", podName, "-n", validateNamespace,
+		"get", "pod", podName, "-n", namespace,
 		"-o", "jsonpath={.status.containerStatuses[0].state.terminated.message}",
 	}, nil)
 
 	output := strings.TrimSpace(termMsg)
 	if output == "" {
-		output, _ = r.Raw(ctx, []string{"logs", podName, "-n", validateNamespace}, nil)
+		output, _ = r.Raw(ctx, []string{"logs", podName, "-n", namespace}, nil)
 	}
 
 	return assessHealth(parseValidationOutput(output), node)
@@ -513,35 +525,97 @@ func validationPodName(nodeName string, suffix int64) string {
 }
 
 func buildValidationPodSpec(podName, nodeName string) string {
+	return buildValidationPodSpecWithOptions(podName, nodeName, validateNamespace, validateImage)
+}
+
+func buildValidationPodSpecWithOptions(podName, nodeName, namespace, image string) string {
 	script := `#!/bin/sh
 exec 2>&1
-tdnf install -y --quiet util-linux >/dev/null 2>&1 || tdnf install -y util-linux >/dev/null 2>&1
-ns() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
+if ! command -v nsenter >/dev/null 2>&1; then
+  if [ ! -x /proc/1/root/usr/bin/nsenter ] && [ ! -x /proc/1/root/bin/nsenter ]; then
+    tdnf install -y --quiet util-linux >/dev/null 2>&1 || tdnf install -y util-linux >/dev/null 2>&1 || true
+  fi
+fi
 
-# GPU count
-gpu_list=$(ns nvidia-smi --list-gpus 2>&1)
+HOST_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin"
+
+ns() {
+  if command -v nsenter >/dev/null 2>&1; then
+    nsenter -t 1 -m -u -i -n -p -- env "PATH=$HOST_PATH" "$@"
+  elif [ -x /proc/1/root/usr/bin/nsenter ]; then
+    chroot /proc/1/root /usr/bin/nsenter -t 1 -m -u -i -n -p -- env "PATH=$HOST_PATH" "$@"
+  elif [ -x /proc/1/root/bin/nsenter ]; then
+    chroot /proc/1/root /bin/nsenter -t 1 -m -u -i -n -p -- env "PATH=$HOST_PATH" "$@"
+  else
+    chroot /proc/1/root env "PATH=$HOST_PATH" "$@"
+  fi
+}
+
+NVIDIA_SMI_MODE=""
+NVIDIA_SMI_PID=""
+detect_nvidia_smi() {
+  if ns sh -c 'command -v nvidia-smi >/dev/null 2>&1'; then
+    NVIDIA_SMI_MODE="host"
+    return 0
+  fi
+  if [ -x /proc/1/root/run/nvidia/driver/usr/bin/nvidia-smi ]; then
+    NVIDIA_SMI_MODE="driver-root"
+    return 0
+  fi
+  for p in /proc/[0-9]*/root/usr/bin/nvidia-smi /proc/[0-9]*/root/usr/local/nvidia/bin/nvidia-smi; do
+    [ -x "$p" ] || continue
+    pid=$(echo "$p" | cut -d/ -f3)
+    [ "$pid" = "1" ] && continue
+    if nsenter -t "$pid" -m -- nvidia-smi --list-gpus >/dev/null 2>&1 || \
+       chroot /proc/1/root /usr/bin/nsenter -t "$pid" -m -- nvidia-smi --list-gpus >/dev/null 2>&1; then
+      NVIDIA_SMI_MODE="pid"
+      NVIDIA_SMI_PID="$pid"
+      return 0
+    fi
+  done
+  NVIDIA_SMI_MODE="host"
+  return 1
+}
+
+run_nvidia_smi() {
+  case "$NVIDIA_SMI_MODE" in
+    driver-root)
+      ns chroot /run/nvidia/driver /usr/bin/nvidia-smi "$@"
+      ;;
+    pid)
+      if command -v nsenter >/dev/null 2>&1; then
+        nsenter -t "$NVIDIA_SMI_PID" -m -- nvidia-smi "$@"
+      else
+        chroot /proc/1/root /usr/bin/nsenter -t "$NVIDIA_SMI_PID" -m -- nvidia-smi "$@"
+      fi
+      ;;
+    *)
+      ns nvidia-smi "$@"
+      ;;
+  esac
+}
+
+detect_nvidia_smi || true
+
+gpu_list=$(run_nvidia_smi --list-gpus 2>&1)
 gpu_rc=$?
 echo "nvidia_smi_rc=$gpu_rc"
+if [ $gpu_rc -ne 0 ]; then
+  err_line=$(echo "$gpu_list" | tr '\r' '\n' | grep -v '^[[:space:]]*$' | head -1 | cut -c1-200)
+  echo "nvidia_smi_error=$err_line"
+fi
 gpu_count=$(echo "$gpu_list" | grep -c "^GPU ")
 echo "gpu_count=$gpu_count"
 
-# Driver version
-driver=$(ns nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+driver=$(run_nvidia_smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
 echo "driver_version=$driver"
 
-# MIG mode. A GPU with MIG enabled and no MIG instances configured still shows
-# up in nvidia-smi, but CUDA cannot create a context on it: cuInit() returns
-# 100 CUDA_ERROR_NO_DEVICE and torch reports device_count>0 with
-# is_available False. Standard_NC24ads_A100_v4 ships this way.
-mig=$(ns nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null | head -1 | tr -d '[:space:]')
+mig=$(run_nvidia_smi --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null | head -1 | tr -d '[:space:]')
 echo "mig_mode=$mig"
-# Count configured MIG instances. MIG with instances is a supported way to run
-# GPUs; MIG with none is the broken state, because there is no device to open.
-mig_instances=$(ns nvidia-smi -L 2>/dev/null | grep -c "MIG " || true)
+mig_instances=$(run_nvidia_smi -L 2>/dev/null | grep -c "MIG " || true)
 echo "mig_instances=$mig_instances"
 
-# NVLink
-nvlink_out=$(ns nvidia-smi nvlink --status 2>&1)
+nvlink_out=$(run_nvidia_smi nvlink --status 2>&1)
 nvlink_rc=$?
 echo "nvlink_rc=$nvlink_rc"
 if [ $nvlink_rc -eq 0 ] && [ -n "$nvlink_out" ]; then
@@ -551,9 +625,8 @@ else
   echo "nvlink_inactive=-1"
 fi
 
-# ECC uncorrectable errors
 ecc_dbe=0
-ecc_out=$(ns nvidia-smi --query-gpu=ecc.errors.uncorrected.aggregate.dram --format=csv,noheader 2>/dev/null)
+ecc_out=$(run_nvidia_smi --query-gpu=ecc.errors.uncorrected.aggregate.dram --format=csv,noheader 2>/dev/null)
 if [ $? -eq 0 ] && [ -n "$ecc_out" ]; then
   for val in $ecc_out; do
     v=$(echo "$val" | tr -d '[:space:]')
@@ -563,7 +636,6 @@ if [ $? -eq 0 ] && [ -n "$ecc_out" ]; then
 fi
 echo "ecc_dbe=$ecc_dbe"
 
-# InfiniBand
 ib_total=0
 ib_active=0
 for state_file in /sys/class/infiniband/*/ports/*/state; do
@@ -581,7 +653,7 @@ echo "ib_active=$ib_active"
 		"kind":       "Pod",
 		"metadata": map[string]any{
 			"name":      podName,
-			"namespace": validateNamespace,
+			"namespace": namespace,
 			"labels": map[string]string{
 				"app.kubernetes.io/managed-by": "tau-validate",
 			},
@@ -593,7 +665,7 @@ echo "ib_active=$ib_active"
 			"restartPolicy": "Never",
 			"containers": []map[string]any{{
 				"name":    "validate",
-				"image":   validateImage,
+				"image":   image,
 				"command": []string{"/bin/sh", "-c", script},
 				"securityContext": map[string]any{
 					"privileged": true,
@@ -612,6 +684,7 @@ echo "ib_active=$ib_active"
 
 type validationData struct {
 	NvidiaSMIRC    int
+	NvidiaSMIError string
 	GPUCount       int
 	DriverVersion  string
 	NVLinkRC       int
@@ -638,6 +711,8 @@ func parseValidationOutput(raw string) validationData {
 		case "nvidia_smi_rc":
 			d.NvidiaSMIRC, _ = strconv.Atoi(v)
 			d.HasOutput = true
+		case "nvidia_smi_error":
+			d.NvidiaSMIError = strings.TrimSpace(v)
 		case "gpu_count":
 			d.GPUCount, _ = strconv.Atoi(v)
 		case "driver_version":
@@ -684,7 +759,11 @@ func assessHealth(d validationData, node gpuNodeInfo) nodeHealthResult {
 
 	if d.NvidiaSMIRC != 0 {
 		res.Status = statusUnhealthy
-		res.Reasons = append(res.Reasons, "nvidia-smi failed")
+		reason := "nvidia-smi failed"
+		if d.NvidiaSMIError != "" {
+			reason += ": " + d.NvidiaSMIError
+		}
+		res.Reasons = append(res.Reasons, reason)
 		return res
 	}
 

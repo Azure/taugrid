@@ -190,7 +190,8 @@ func nodeLabelChangePredicate() predicate.Predicate {
 			if !oldOK || !newOK {
 				return false
 			}
-			if oldNode.Spec.ProviderID != newNode.Spec.ProviderID {
+			if oldNode.Spec.ProviderID != newNode.Spec.ProviderID ||
+				!apiequality.Semantic.DeepEqual(oldNode.Spec.Taints, newNode.Spec.Taints) {
 				return true
 			}
 			if capacityNodeEligible(oldNode) != capacityNodeEligible(newNode) ||
@@ -314,7 +315,12 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 		state.driftCondition = condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelDrift", message, generation)
 		state.reconciliationFailed = true
 	case state.status.Observed == 0:
-		state.nodesCondition = condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoMatchingNodes", "no nodes currently match the configured VM-size rules; no node labels need reconciliation", generation)
+		unclassifiedGPUs := countUnclassifiedGPUNodes(nodes.Items)
+		message := "no nodes currently match the configured node label rules; no node labels need reconciliation"
+		if unclassifiedGPUs > 0 {
+			message = fmt.Sprintf("no nodes match the configured node label rules, but %d GPU node(s) lack %s; configure tauCluster.extraNodeLabelRules to classify external GPU nodes", unclassifiedGPUs, labelkeys.LabelGPUClass)
+		}
+		state.nodesCondition = condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoMatchingNodes", message, generation)
 		state.driftCondition = condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionFalse, "NoNodeLabelDrift", "no matching nodes were discovered", generation)
 	case state.status.Drifted > 0:
 		message := fmt.Sprintf("%d of %d matching nodes need topology label reconciliation", state.status.Drifted, state.status.Observed)
@@ -455,6 +461,20 @@ func nodeHasLabels(node *corev1.Node, desired map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func countUnclassifiedGPUNodes(nodes []corev1.Node) int {
+	count := 0
+	for i := range nodes {
+		node := &nodes[i]
+		if strings.TrimSpace(node.Labels[labelkeys.LabelGPUClass]) != "" {
+			continue
+		}
+		if nodeHasGPUCapacity(node) {
+			count++
+		}
+	}
+	return count
 }
 
 func tauClusterStatus(

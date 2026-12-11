@@ -17,10 +17,10 @@ tests:
           path: spec.queues.shareTeamQuotas
           value: true
       - equal:
-          path: spec.nodes.labelRules[14].match.labels["nvidia.com/gpu.product"]
+          path: spec.nodes.labelRules[22].match.labels["nvidia.com/gpu.product"]
           value: distinct-product
       - equal:
-          path: spec.nodes.labelRules[14].labels["tau.azure.com/gpu-class"]
+          path: spec.nodes.labelRules[22].labels["tau.azure.com/gpu-class"]
           value: distinct
       - notExists:
           path: spec.queues.capacityTeamRef
@@ -44,7 +44,7 @@ tests:
           value: Retain
       - lengthEqual:
           path: spec.nodes.labelRules
-          count: 14
+          count: 22
       - equal:
           path: spec.nodes.labelRules[0].match.vmSizes[0]
           value: Standard_NV6ads_A10_v5

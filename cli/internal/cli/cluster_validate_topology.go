@@ -24,8 +24,9 @@ import (
 
 func newClusterValidateTopologyCmd() *cobra.Command {
 	var (
-		kubeContext string
-		profileName string
+		kubeContext      string
+		profileName      string
+		clusterQueueName string
 	)
 	cmd := &cobra.Command{
 		Use:   "topology",
@@ -41,13 +42,28 @@ For each GPU ResourceFlavor referenced by the ClusterQueue, this command checks:
 ResourceFlavors without GPU capacity in the resolved ClusterQueue contract are
 reported and skipped.
 
-Use --profile to validate one ready TauCluster workload profile. Without it,
-Tau validates every ready profile in the current TauCluster profile-set revision.`,
+Use --profile to validate one ready TauCluster workload profile, or
+--cluster-queue to validate a specific ClusterQueue directly. Without either
+flag, Tau validates every ready profile in the current TauCluster profile-set
+revision, falling back to Active ClusterQueues when no profiles are ready yet.`,
 		Example: `  tau cluster validate topology
-  tau cluster validate topology --profile research-training`,
+  tau cluster validate topology --profile research-training
+  tau cluster validate topology --cluster-queue dapple-b200`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if strings.TrimSpace(profileName) != "" && strings.TrimSpace(clusterQueueName) != "" {
+				return fmt.Errorf("--profile and --cluster-queue cannot be used together")
+			}
 			r := kube.New(kubeContext)
+			if strings.TrimSpace(clusterQueueName) != "" {
+				return validateClusterTopology(
+					cmd.Context(),
+					cmd.OutOrStdout(),
+					r,
+					r.Context,
+					strings.TrimSpace(clusterQueueName),
+				)
+			}
 			client, err := newClusterProfileClient(kubeContext)
 			if err != nil {
 				return err
@@ -64,6 +80,7 @@ Tau validates every ready profile in the current TauCluster profile-set revision
 	}
 	cmd.Flags().StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&profileName, "profile", "", "validate one ready TauCluster workload profile (default: all ready profiles)")
+	cmd.Flags().StringVar(&clusterQueueName, "cluster-queue", "", "validate a specific ClusterQueue directly (useful with BYO Kueue or before creating a TauWorkspace)")
 	return cmd
 }
 
@@ -183,14 +200,29 @@ func validateReadyWorkloadProfilesTopology(
 		return err
 	}
 	var candidates []profile.ResolvedWorkloadProfile
+	unreadyCount := 0
 	for _, candidate := range set.Profiles {
-		if profileName == "" || candidate.Name == strings.TrimSpace(profileName) {
-			candidates = append(candidates, candidate)
+		if profileName != "" {
+			if candidate.Name == strings.TrimSpace(profileName) {
+				candidates = append(candidates, candidate)
+			}
+			continue
 		}
+		if err := profile.ValidateReady(candidate, set.Generation); err != nil {
+			unreadyCount++
+			continue
+		}
+		candidates = append(candidates, candidate)
 	}
 	if len(candidates) == 0 {
-		_, err := provider.Select(ctx, profile.SelectionRequest{Name: profileName})
-		return err
+		if profileName != "" {
+			_, err := provider.Select(ctx, profile.SelectionRequest{Name: profileName})
+			return err
+		}
+		return validateActiveClusterQueuesTopology(ctx, w, r, ctxName)
+	}
+	if unreadyCount > 0 {
+		fmt.Fprintf(w, "note: skipped %d unready workload profile(s); create a TauWorkspace or map profiles to your queues to validate them\n\n", unreadyCount)
 	}
 	for _, candidate := range candidates {
 		request := representativeProfileSelectionRequest(candidate)
@@ -212,6 +244,71 @@ func validateReadyWorkloadProfilesTopology(
 		}
 	}
 	return nil
+}
+
+func validateActiveClusterQueuesTopology(
+	ctx context.Context,
+	w io.Writer,
+	r validateNodesRunner,
+	ctxName string,
+) error {
+	queues, err := fetchActiveClusterQueueNames(ctx, r)
+	if err != nil {
+		return fmt.Errorf("no ready TauCluster workload profiles found, and failed to list ClusterQueues: %w", err)
+	}
+	if len(queues) == 0 {
+		return fmt.Errorf("no ready TauCluster workload profiles and no Active ClusterQueues found; create a TauWorkspace or configure ClusterQueues first")
+	}
+	fmt.Fprintf(
+		w,
+		"note: no ready TauCluster workload profiles found yet (create a TauWorkspace or map profiles to your queues); validating %d Active ClusterQueue(s) directly\n\n",
+		len(queues),
+	)
+	var failed []string
+	for i, name := range queues {
+		if i > 0 {
+			fmt.Fprintln(w)
+		}
+		if err := validateClusterTopology(ctx, w, r, ctxName, name); err != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", name, err))
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("topology validation failed: %s", strings.Join(failed, "; "))
+	}
+	return nil
+}
+
+type topologyClusterQueueListDoc struct {
+	Items []struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+		Status struct {
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+			} `json:"conditions"`
+		} `json:"status"`
+	} `json:"items"`
+}
+
+func fetchActiveClusterQueueNames(ctx context.Context, r validateNodesRunner) ([]string, error) {
+	doc, err := fetchJSON[topologyClusterQueueListDoc](ctx, r, []string{"get", "clusterqueue.kueue.x-k8s.io", "-o", "json"})
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, item := range doc.Items {
+		for _, cond := range item.Status.Conditions {
+			if cond.Type == "Active" && strings.EqualFold(cond.Status, "True") {
+				names = append(names, item.Metadata.Name)
+				break
+			}
+		}
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 func representativeProfileSelectionRequest(candidate profile.ResolvedWorkloadProfile) profile.SelectionRequest {
