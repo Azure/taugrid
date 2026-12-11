@@ -55,6 +55,11 @@ For MultiKueue jobs, tau deletes the manager-cluster Job/RayJob and waits for
 the manager-side Workload finalizer proof before resubmitting. It never calls
 worker clusters directly during resume.
 
+Resume restores the TauWorkspace recorded on the failed workload when the
+config names none or when an explicit launch override replaced policy.workspace
+outside a project catalog, then applies that workspace's current routing and
+team through the namespace check.
+
 Requirements:
   - The workload must exist and be in a failed state.
   - --config is required (the original config cannot be recovered from
@@ -120,6 +125,8 @@ type resumeRouting struct {
 	ConfigName    string
 	KubeContext   string
 	Namespace     string
+	Connection    workspaceconnection.ActiveConnection
+	Catalog       bool
 	TargetOptions unresolvedRunOptions
 }
 
@@ -193,6 +200,13 @@ func resolveResumeRouting(
 		}
 	}
 	resolvedContext := firstNonEmpty(resolvedOptions.kubeContext, kubeContext)
+	if strings.TrimSpace(connection.SystemNamespace) == "" {
+		if discovery := descriptorFor(resolution.Connection); discovery != nil {
+			if descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName); descriptorContext == "" || descriptorContext == resolvedContext {
+				connection.SystemNamespace = strings.TrimSpace(discovery.Descriptor.Cluster.SystemNamespace)
+			}
+		}
+	}
 	resolvedNamespace := namespace
 	restore, err := useKubeconfig(connection.KubeconfigPath)
 	if err != nil {
@@ -235,6 +249,8 @@ func resolveResumeRouting(
 		ConfigName:    configName,
 		KubeContext:   resolvedContext,
 		Namespace:     resolvedNamespace,
+		Connection:    connection,
+		Catalog:       resolution.Connection.Catalog,
 		TargetOptions: resolvedOptions,
 	}, restore, nil
 }
@@ -332,12 +348,12 @@ func (h resumeCommandHooks) fetch(
 
 func (h resumeCommandHooks) workspace(
 	cmd *cobra.Command,
-	kubeContext, name string,
+	kubeContext, systemNamespace, name string,
 ) (tauworkspace.Workspace, error) {
 	if h.fetchWorkspace != nil {
-		return h.fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+		return h.fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 	}
-	return fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+	return fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 }
 
 func (h resumeCommandHooks) delete(
@@ -492,12 +508,23 @@ func runResumeCommand(
 	targetOptions.env = append(filtered, "TAU_RESUME_FROM="+plan.CheckpointDir)
 	targetOptions.nameFromConfig = true
 
+	targetOptions.workspace = effectiveResumeWorkspace(routing, targetOptions.workspace, snap)
 	if targetOptions.workspace != "" {
-		currentWorkspace, err := hooks.workspace(cmd, routing.KubeContext, targetOptions.workspace)
+		currentWorkspace, err := hooks.workspace(
+			cmd,
+			routing.KubeContext,
+			systemNamespaceForConnection(cmd, routing.Connection),
+			targetOptions.workspace,
+		)
 		if err != nil {
 			return fmt.Errorf("refreshing TauWorkspace %q before resume: %w", targetOptions.workspace, err)
 		}
-		targetOptions, err = applyWorkspaceDefaults(targetOptions, currentWorkspace, name)
+		targetOptions, err = applyWorkspaceDefaultsWithConnection(
+			targetOptions,
+			currentWorkspace,
+			name,
+			resumeWorkspaceConnection(routing.Connection, targetOptions.workspace),
+		)
 		if err != nil {
 			return fmt.Errorf("applying current TauWorkspace routing before resume: %w", err)
 		}
@@ -604,6 +631,32 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 		)
 	}
 	return nil
+}
+
+func effectiveResumeWorkspace(
+	routing resumeRouting,
+	configured string,
+	snapshot status.Snapshot,
+) string {
+	configured = strings.TrimSpace(configured)
+	recorded := strings.TrimSpace(snapshot.Labels[workloadmeta.LabelWorkspace])
+	if recorded == "" {
+		return configured
+	}
+	if configured == "" || !routing.Catalog {
+		return recorded
+	}
+	return configured
+}
+
+func resumeWorkspaceConnection(
+	connection workspaceconnection.ActiveConnection,
+	workspace string,
+) workspaceconnection.ActiveConnection {
+	if strings.TrimSpace(connection.Workspace) == "" {
+		return connection
+	}
+	return connectionForWorkspaceSelection(connection, workspace)
 }
 
 func applyResumeOverrides(o *unresolvedRunOptions, ns, kubeContext, dryRun string) {

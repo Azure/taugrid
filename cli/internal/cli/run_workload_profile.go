@@ -66,6 +66,9 @@ func resolveSnapshotRunWorkloadProfile(ctx context.Context, o unresolvedRunOptio
 }
 
 func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+	if err := applyWorkspaceTeam(&o); err != nil {
+		return o, err
+	}
 	kubeContext := firstNonEmpty(o.kubeContext, defaultKubeContext())
 	client, err := newClusterProfileClient(kubeContext)
 	if err != nil {
@@ -148,7 +151,24 @@ func selectRunWorkloadProfile(
 	if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
 		profileName = ""
 	}
-	selection, err := provider.Select(ctx, profile.SelectionRequest{
+	set, err := provider.ProfileSet(ctx)
+	if err != nil {
+		return o, err
+	}
+	if name := profile.NormalizeWorkloadProfile(profile.WorkloadProfile{Name: profileName}).Name; set.Source == profile.ProfileSourceCluster && name != "" {
+		for _, candidate := range set.Profiles {
+			if candidate.Name == name {
+				if strings.TrimSpace(o.team) == "" && len(candidate.Applicability.Teams) == 1 {
+					o.team = candidate.Applicability.Teams[0]
+				}
+				if strings.TrimSpace(o.lane) == "" && len(candidate.Applicability.Lanes) == 1 {
+					o.lane = candidate.Applicability.Lanes[0]
+				}
+				break
+			}
+		}
+	}
+	selection, err := set.Select(profile.SelectionRequest{
 		Name:          profileName,
 		Namespace:     o.namespace,
 		Team:          o.team,
