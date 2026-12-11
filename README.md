@@ -67,7 +67,7 @@ that goal are welcome.
 ```bash
 helm install taugrid \
   oci://mcr.microsoft.com/aks/ai-runtime/helm/taugrid \
-  --version 0.4.9 \
+  --version 0.4.10 \
   --namespace tau-system \
   --create-namespace
 ```
@@ -124,7 +124,7 @@ Create a minimal `tau.yaml`:
 
 ```yaml
 name: hello-gpu
-image: mcr.microsoft.com/aks/ai-runtime/tau:0.4.9
+image: mcr.microsoft.com/aks/ai-runtime/tau:0.4.10
 command: ["python", "train.py"]
 resources:
   gpu: 4
