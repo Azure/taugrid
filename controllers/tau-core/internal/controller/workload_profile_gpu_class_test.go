@@ -180,6 +180,119 @@ func TestWorkloadProfileGPUClassCapabilitiesPreserveScaleToZeroFlavor(t *testing
 	}
 }
 
+func TestWorkloadProfileGPUClassCapabilitiesIgnoreUnrequestedDisjointResourceGroups(t *testing.T) {
+	p := testWorkloadProfile("mixed-gpu", []string{"alpha"})
+	p.Placement = profile.PlacementUnconstrained
+	p.Priorities.DisableDefaultPriorities = true
+	p.Priorities.WorkloadPriorityClassName = ""
+	p.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p})
+	cq := testGPUClusterQueue("mixed-cq", []map[string]any{
+		{
+			"coveredResources": []any{"cpu", "memory"},
+			"flavors": []any{
+				map[string]any{
+					"name": "common-compute",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "64"},
+						map[string]any{"name": "memory", "nominalQuota": "256Gi"},
+					},
+				},
+			},
+		},
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "dp-a100",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "dp-h200-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+		{
+			"coveredResources": []any{"gpu.nvidia.com"},
+			"flavors": []any{
+				map[string]any{
+					"name": "dra-h100",
+					"resources": []any{
+						map[string]any{"name": "gpu.nvidia.com", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "dra-b200-zero",
+					"resources": []any{
+						map[string]any{"name": "gpu.nvidia.com", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+
+	objects := []client.Object{
+		testLocalQueue("alpha", "mixed-gpu", "mixed-cq"),
+		cq,
+		testLabeledResourceFlavor("common-compute", map[string]string{"pool-tier": "gpu"}),
+		testLabeledResourceFlavor("dp-a100", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "device-plugin",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}),
+		testLabeledResourceFlavor("dp-h200-zero", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "device-plugin",
+			labelkeys.LabelGPUClass: "h200-141gb",
+		}),
+		testLabeledResourceFlavor("dra-h100", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "dra",
+			labelkeys.LabelGPUClass: "h100-95gb",
+		}),
+		testLabeledResourceFlavor("dra-b200-zero", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "dra",
+			labelkeys.LabelGPUClass: "b200-180gb",
+		}),
+		testGPUNode("dp-a100-0", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "device-plugin",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+		testGPUNode("dra-h100-0", map[string]string{
+			"pool-tier":             "gpu",
+			"gpu-mode":              "dra",
+			labelkeys.LabelGPUClass: "h100-95gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")}, true, false),
+		testResourceSlice("slice-dra-h100-0", "dra-h100-0", "gpu.nvidia.com", []string{"gpu-0"}),
+	}
+
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	resolved := state.status.Profiles[0]
+
+	dpClasses, published := resolved.GPUClassesFor("mixed-cq", "nvidia.com/gpu")
+	if !published || !slices.Equal(dpClasses, []string{"a100-80gb", "h200-141gb"}) {
+		t.Fatalf("device-plugin GPUClassesFor = (%v, %v), want ([a100-80gb h200-141gb], true)", dpClasses, published)
+	}
+	draClasses, published := resolved.GPUClassesFor("mixed-cq", "gpu.nvidia.com")
+	if !published || !slices.Equal(draClasses, []string{"b200-180gb", "h100-95gb"}) {
+		t.Fatalf("DRA GPUClassesFor = (%v, %v), want ([b200-180gb h100-95gb], true)", draClasses, published)
+	}
+}
+
 func TestWorkloadProfileSkipsManagerGPUClassCapabilitiesForMultiKueue(t *testing.T) {
 	p := testMultiKueueProfile("mk-gpu", "team-a")
 	p.Priorities.DisableDefaultPriorities = true

@@ -897,15 +897,33 @@ func mergeLabelMaps(a, b map[string]string) map[string]string {
 	return merged
 }
 
+func resourceGroupRequiredForWorkloadResource(group clusterQueueResourceGroup, requestedGPUResource string) bool {
+	for _, resourceName := range group.coveredResources {
+		switch resourceName {
+		case string(corev1.ResourceCPU), string(corev1.ResourceMemory), requestedGPUResource:
+			return true
+		}
+	}
+	for _, fq := range group.flavorQuotas {
+		for resourceName := range fq.resources {
+			switch resourceName {
+			case string(corev1.ResourceCPU), string(corev1.ResourceMemory), requestedGPUResource:
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func nodeMatchesOtherResourceGroups(
 	nodeLabels map[string]string,
 	groups []clusterQueueResourceGroup,
 	skipIndex int,
-	gpusPerWorker int32,
+	requestedGPUResource string,
 	flavorNodeLabels map[string]map[string]string,
 ) bool {
 	for idx, group := range groups {
-		if idx == skipIndex || !resourceGroupRequired(group, gpusPerWorker) || len(group.flavors) == 0 {
+		if idx == skipIndex || !resourceGroupRequiredForWorkloadResource(group, requestedGPUResource) || len(group.flavors) == 0 {
 			continue
 		}
 		matched := false
@@ -926,11 +944,11 @@ func flavorCompatibleWithOtherResourceGroups(
 	combinedLabels map[string]string,
 	groups []clusterQueueResourceGroup,
 	skipIndex int,
-	gpusPerWorker int32,
+	requestedGPUResource string,
 	flavorNodeLabels map[string]map[string]string,
 ) bool {
 	for idx, group := range groups {
-		if idx == skipIndex || !resourceGroupRequired(group, gpusPerWorker) || len(group.flavors) == 0 {
+		if idx == skipIndex || !resourceGroupRequiredForWorkloadResource(group, requestedGPUResource) || len(group.flavors) == 0 {
 			continue
 		}
 		compatible := false
@@ -1089,7 +1107,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 						if !nodeMatchesExactLabels(node.Labels, workloadProfile.NodeSelector) {
 							continue
 						}
-						if !nodeMatchesOtherResourceGroups(node.Labels, groups, groupIdx, workloadProfile.GPUsPerWorker, flavorNodeLabels) {
+						if !nodeMatchesOtherResourceGroups(node.Labels, groups, groupIdx, resourceName, flavorNodeLabels) {
 							continue
 						}
 						if resourceName == draGPUResourceName {
@@ -1108,7 +1126,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 					}
 					if !flavorHasNode {
 						combined := mergeLabelMaps(fLabels, workloadProfile.NodeSelector)
-						if flavorCompatibleWithOtherResourceGroups(combined, groups, groupIdx, workloadProfile.GPUsPerWorker, flavorNodeLabels) {
+						if flavorCompatibleWithOtherResourceGroups(combined, groups, groupIdx, resourceName, flavorNodeLabels) {
 							if gpuClass, ok := fLabels[labelkeys.LabelGPUClass]; ok && gpuClass != "" {
 								available[gpuClass] = struct{}{}
 							}

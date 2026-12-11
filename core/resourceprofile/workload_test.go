@@ -462,8 +462,8 @@ func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if withCapHash == baseHash {
-		t.Fatal("ProfileSetHash did not change when gpuClassCapabilities was set")
+	if withCapHash != baseHash {
+		t.Fatalf("ProfileSetHash changed when observational gpuClassCapabilities was set: got %q, want %q", withCapHash, baseHash)
 	}
 
 	var copied ResolvedWorkloadProfile

@@ -1787,6 +1787,29 @@ func TestScopedProfileGPUClassCapabilityValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("resolves TAU_GPU_RESOURCE_MODE env default once for file workflows", func(t *testing.T) {
+		t.Setenv("TAU_GPU_RESOURCE_MODE", "dra")
+
+		draWorkflow := baseOptions("ns-east", runtopology.GPUClassH10095GB)
+		draWorkflow.file = "workflow.yaml"
+		draWorkflow.gpuResourceMode = ""
+		got, err := resolveClusterRunWorkloadProfile(context.Background(), draWorkflow)
+		if err != nil {
+			t.Fatalf("file workflow with TAU_GPU_RESOURCE_MODE=dra and h100-95gb: %v", err)
+		}
+		if got.gpuResourceMode != "dra" {
+			t.Fatalf("resolved gpuResourceMode = %q, want dra", got.gpuResourceMode)
+		}
+
+		dpOnlyWorkflow := baseOptions("ns-east", runtopology.GPUClassA10080GB)
+		dpOnlyWorkflow.file = "workflow.yaml"
+		dpOnlyWorkflow.gpuResourceMode = ""
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), dpOnlyWorkflow)
+		if err == nil || !strings.Contains(err.Error(), `resource "gpu.nvidia.com"`) {
+			t.Fatalf("file workflow with TAU_GPU_RESOURCE_MODE=dra and device-plugin-only a100-80gb error = %v", err)
+		}
+	})
+
 	t.Run("preserves single-cluster submission when controller retains scale-to-zero flavor capability", func(t *testing.T) {
 		scaleToZero := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
 		scaleToZero.Name = "unconstrained-scale-zero"

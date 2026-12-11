@@ -424,7 +424,6 @@ func ProfileSetHash(profiles []ResolvedWorkloadProfile) (string, error) {
 			LocalQueues:             p.LocalQueues,
 			ClusterQueues:           p.ClusterQueues,
 			ResourceFlavors:         p.ResourceFlavors,
-			GPUClassCapabilities:    p.GPUClassCapabilities,
 			Topologies:              p.Topologies,
 			WorkloadPriorityClasses: p.WorkloadPriorityClasses,
 			PodPriorityClasses:      p.PodPriorityClasses,
@@ -441,13 +440,12 @@ func ProfileSetHash(profiles []ResolvedWorkloadProfile) (string, error) {
 
 type resolvedProfileHashInput struct {
 	WorkloadProfile
-	LocalQueues             []ResolvedLocalQueue         `json:"localQueues,omitempty"`
-	ClusterQueues           []string                     `json:"clusterQueues,omitempty"`
-	ResourceFlavors         []string                     `json:"resourceFlavors,omitempty"`
-	GPUClassCapabilities    []ResolvedGPUClassCapability `json:"gpuClassCapabilities,omitempty"`
-	Topologies              []string                     `json:"topologies,omitempty"`
-	WorkloadPriorityClasses []string                     `json:"workloadPriorityClasses,omitempty"`
-	PodPriorityClasses      []string                     `json:"podPriorityClasses,omitempty"`
+	LocalQueues             []ResolvedLocalQueue `json:"localQueues,omitempty"`
+	ClusterQueues           []string             `json:"clusterQueues,omitempty"`
+	ResourceFlavors         []string             `json:"resourceFlavors,omitempty"`
+	Topologies              []string             `json:"topologies,omitempty"`
+	WorkloadPriorityClasses []string             `json:"workloadPriorityClasses,omitempty"`
+	PodPriorityClasses      []string             `json:"podPriorityClasses,omitempty"`
 }
 
 func NewProfileSetSnapshot(generation int64, profiles []ResolvedWorkloadProfile) (ProfileSetSnapshot, error) {

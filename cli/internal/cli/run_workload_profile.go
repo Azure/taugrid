@@ -411,6 +411,13 @@ func applySelectedWorkloadProfile(
 		strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue {
 		clusterQueue = managedClusterQueue
 	}
+	if o.file != "" {
+		effectiveMode, err := resolveManagedWorkflowGPUResourceMode(o.gpuResourceMode, o.migProfile)
+		if err != nil {
+			return o, err
+		}
+		o.gpuResourceMode = effectiveMode
+	}
 	if gpuClass != "" && selection.Profile.ExecutionTarget != profile.ExecutionTargetMultiKueue {
 		if err := validateSelectedWorkloadProfileGPUClass(o, selection.Profile, clusterQueue, gpuClass); err != nil {
 			return o, err
@@ -541,16 +548,34 @@ func validateSelectedWorkloadProfileGPUClass(
 	)
 }
 
+func resolveManagedWorkflowGPUResourceMode(mode, migProfile string) (string, error) {
+	gpuResourceMode, err := manifest.NormalizeGPUResourceMode(firstNonEmpty(mode, defaultGPUResourceMode()))
+	if err != nil {
+		return "", fmt.Errorf("compute.gpu_resource_mode: %w", err)
+	}
+	if strings.TrimSpace(migProfile) != "" && gpuResourceMode != manifest.GPUResourceModeMIG {
+		gpuResourceMode = manifest.GPUResourceModeMIG
+	}
+	return gpuResourceMode, nil
+}
+
 func requestedWorkloadGPUResource(o unresolvedRunOptions) (string, error) {
 	mode := strings.TrimSpace(o.gpuResourceMode)
 	migProfile := strings.TrimSpace(o.migProfile)
-	if o.file == "" {
+	var normalized string
+	var err error
+	if o.file != "" {
+		normalized, err = resolveManagedWorkflowGPUResourceMode(mode, migProfile)
+		if err != nil {
+			return "", err
+		}
+	} else {
 		engine, err := resolveDirectRunEngine(o)
 		if err != nil {
 			return "", err
 		}
 		if engine == directRunEngineJob {
-			normalized, err := manifest.NormalizeGPUResourceMode(mode)
+			normalized, err = manifest.NormalizeGPUResourceMode(mode)
 			if err != nil {
 				return "", fmt.Errorf("invalid compute.gpu_resource_mode %q: %w", o.gpuResourceMode, err)
 			}
@@ -559,13 +584,13 @@ func requestedWorkloadGPUResource(o unresolvedRunOptions) (string, error) {
 			}
 			return "nvidia.com/gpu", nil
 		}
-	}
-	if migProfile != "" && mode != manifest.GPUResourceModeMIG {
-		mode = manifest.GPUResourceModeMIG
-	}
-	normalized, err := manifest.NormalizeGPUResourceMode(mode)
-	if err != nil {
-		return "", fmt.Errorf("invalid compute.gpu_resource_mode %q: %w", o.gpuResourceMode, err)
+		if migProfile != "" && mode != manifest.GPUResourceModeMIG {
+			mode = manifest.GPUResourceModeMIG
+		}
+		normalized, err = manifest.NormalizeGPUResourceMode(mode)
+		if err != nil {
+			return "", fmt.Errorf("invalid compute.gpu_resource_mode %q: %w", o.gpuResourceMode, err)
+		}
 	}
 	switch normalized {
 	case manifest.GPUResourceModeDRA:
