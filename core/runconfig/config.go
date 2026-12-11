@@ -1059,19 +1059,19 @@ func (c Config) ValidateExecution(engine string) error {
 	switch engine {
 	case EngineJob:
 		switch launcher {
-		case "", "python", "torchrun":
+		case "", "python", "torchrun", "indexed":
 		case "ray-train", "ray-tune":
 			return fmt.Errorf("execution.launcher %q requires engine: rayjob (needs a Ray cluster); got engine: job", launcher)
 		default:
-			return fmt.Errorf("execution.launcher %q is not valid for engine: job; use python or torchrun", launcher)
+			return fmt.Errorf("execution.launcher %q is not valid for engine: job; use python, torchrun, or indexed", launcher)
 		}
 	case EngineRayJob:
 		switch launcher {
 		case "", "ray-train", "ray-tune":
 		case "torchrun":
 			return fmt.Errorf("execution.launcher torchrun is for engine: job; Ray Train manages distributed init via TorchConfig")
-		case "python":
-			return fmt.Errorf("execution.launcher python is for engine: job; use ray-train for engine: rayjob")
+		case "python", "indexed":
+			return fmt.Errorf("execution.launcher %s is for engine: job; use ray-train or ray-tune for engine: rayjob", launcher)
 		default:
 			return fmt.Errorf("execution.launcher %q is not valid for engine: rayjob; use ray-train or ray-tune", launcher)
 		}
@@ -1080,11 +1080,11 @@ func (c Config) ValidateExecution(engine string) error {
 		}
 	case "":
 		switch launcher {
-		case "", "python", "torchrun":
+		case "", "python", "torchrun", "indexed":
 		case "ray-train", "ray-tune":
 			return fmt.Errorf("execution.launcher %q requires engine: rayjob; set engine: rayjob explicitly", launcher)
 		default:
-			return fmt.Errorf("execution.launcher %q is not valid; use python, torchrun (engine: job) or ray-train, ray-tune (engine: rayjob)", launcher)
+			return fmt.Errorf("execution.launcher %q is not valid; use python, torchrun, indexed (engine: job) or ray-train, ray-tune (engine: rayjob)", launcher)
 		}
 	}
 
@@ -1167,7 +1167,7 @@ func (c Config) validateConfigs(engine, launcher string) error {
 	switch effectiveLauncher {
 	case "torchrun":
 		return validateTorchrunConfigs(c.Execution.Configs)
-	case "python":
+	case "python", "indexed":
 		return validateJobConfigs(c.Execution.Configs)
 	case "ray-train":
 		return validateRayTrainConfigs(c.Execution.Configs)

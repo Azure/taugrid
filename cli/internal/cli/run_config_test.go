@@ -647,6 +647,97 @@ execution:
 	}
 }
 
+func TestRunConfigMultiNodeIndexedJobDryRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sweep.sh"), []byte("#!/usr/bin/env bash\necho shard $JOB_COMPLETION_INDEX\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(`name: puffer-indexed
+engine: job
+entrypoint: sweep.sh
+runtime:
+  image: mcr.microsoft.com/azurelinux/base/python:3.12
+compute:
+  gpus: 8
+  cpu_request: "1"
+  memory_request: 512Mi
+policy:
+  namespace: ray
+  queue: jobqueue
+  disable_default_priorities: true
+storage:
+  data_pvc: shared-data
+execution:
+  launcher: indexed
+  nodes: 2
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out := executeTauCommand(t, []string{"run", "validate", "--config", config})
+	if !strings.Contains(out, config+" is valid") {
+		t.Fatalf("validate output = %q", out)
+	}
+
+	rendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+	for _, want := range []string{
+		"kind: Service",
+		"name: puffer-indexed-headless",
+		"kind: Job",
+		"completionMode: Indexed",
+		"completions: 2",
+		"parallelism: 2",
+		"subdomain: puffer-indexed-headless",
+		"name: TAU_NODES",
+		`value: "2"`,
+		"name: TAU_HEADLESS_SERVICE",
+		"value: puffer-indexed-headless",
+		"name: TAU_MASTER_ADDR",
+		"value: puffer-indexed-0.puffer-indexed-headless",
+		"name: dshm",
+		"mountPath: /dev/shm",
+		"exec /tmp/run.sh",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("multi-node indexed Job dry-run missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "torch.distributed.run") {
+		t.Fatalf("indexed Job dry-run must not wrap with torchrun:\n%s", rendered)
+	}
+}
+
+func TestRunConfigValidateRejectsMultiNodeWithoutTorchrunOrIndexed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		launcher string
+	}{
+		{name: "empty launcher", launcher: ""},
+		{name: "python launcher", launcher: "  launcher: python\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('hi')\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(dir, "tau.yaml")
+			raw := "name: bad-multi\nengine: job\nentrypoint: train.py\ncompute:\n  gpus: 1\nexecution:\n  nodes: 2\n" + tc.launcher
+			if err := os.WriteFile(config, []byte(raw), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := NewRoot()
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.SetArgs([]string{"run", "validate", "--config", config})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), "requires execution.launcher=torchrun or execution.launcher=indexed") {
+				t.Fatalf("expected multi-node launcher error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestRunConfigAKSGPUQuickstartExampleDryRun(t *testing.T) {
 	config := filepath.Clean("../../../examples/aks-gpu-quickstart/tau.yaml")
 	rendered := executeTauConfigDryRun(t, []string{
@@ -2045,6 +2136,16 @@ execution:
   launcher: python
 `,
 			wantErr: "python is for engine: job",
+		},
+		{
+			name: "ray+indexed",
+			config: `name: bad-combo
+engine: rayjob
+entrypoint: train.py
+execution:
+  launcher: indexed
+`,
+			wantErr: "indexed is for engine: job",
 		},
 		{
 			name: "job+ray-train",

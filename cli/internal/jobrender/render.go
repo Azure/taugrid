@@ -174,6 +174,15 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if o.Launcher == "indexed" {
+		nodes := max(o.Nodes, 1)
+		env = mergeEnv(env, map[string]string{"TAU_NODES": strconv.Itoa(nodes)})
+		if nodes > 1 {
+			svc := o.Name + HeadlessSuffix
+			env["TAU_HEADLESS_SERVICE"] = svc
+			env["TAU_MASTER_ADDR"] = o.Name + "-0." + svc
+		}
+	}
 	topologyOptions := topology.Options{
 		Team:                            o.Team,
 		Lane:                            o.Lane,
@@ -355,9 +364,9 @@ func (o Options) validate() error {
 		return err
 	}
 	switch strings.ToLower(o.Launcher) {
-	case "", "python", "torchrun":
+	case "", "python", "torchrun", "indexed":
 	default:
-		return fmt.Errorf("Options.Launcher %q: must be one of python|torchrun (or empty)", o.Launcher)
+		return fmt.Errorf("Options.Launcher %q: must be one of python|torchrun|indexed (or empty)", o.Launcher)
 	}
 	if o.ProcessesPerNode > 1 && o.Launcher != "torchrun" {
 		return fmt.Errorf("processes_per_node > 1 requires launcher=torchrun (got launcher=%q)", o.Launcher)
@@ -368,22 +377,23 @@ func (o Options) validate() error {
 	if o.Nodes < 0 {
 		return fmt.Errorf("nodes must be >= 0 (got %d)", o.Nodes)
 	}
-	if o.Nodes > 1 && o.Launcher != "torchrun" {
-		return fmt.Errorf("nodes > 1 requires launcher=torchrun (got launcher=%q)", o.Launcher)
+	if o.Nodes > 1 && o.Launcher != "torchrun" && o.Launcher != "indexed" {
+		return fmt.Errorf("nodes > 1 requires launcher=torchrun or launcher=indexed (got launcher=%q)", o.Launcher)
 	}
+	var reserved []string
 	if o.Launcher == "torchrun" {
-		reserved := []string{"MASTER_ADDR", "MASTER_PORT"}
-		if o.Nodes > 1 {
-			reserved = append(reserved, "JOB_COMPLETION_INDEX")
+		reserved = []string{"MASTER_ADDR", "MASTER_PORT"}
+	}
+	if o.Launcher == "indexed" || o.Nodes > 1 {
+		reserved = append(reserved, "JOB_COMPLETION_INDEX")
+	}
+	for _, key := range reserved {
+		if _, ok := o.Env[key]; ok {
+			return fmt.Errorf("%s is managed by %s and must not be set in runtime.env", key, o.Launcher)
 		}
-		for _, key := range reserved {
-			if _, ok := o.Env[key]; ok {
-				return fmt.Errorf("%s is managed by torchrun and must not be set in runtime.env", key)
-			}
-			for _, s := range o.EnvSecrets {
-				if s.Name == key {
-					return fmt.Errorf("%s is managed by torchrun and must not be set in runtime.env_secret", key)
-				}
+		for _, s := range o.EnvSecrets {
+			if s.Name == key {
+				return fmt.Errorf("%s is managed by %s and must not be set in runtime.env_secret", key, o.Launcher)
 			}
 		}
 	}
@@ -831,7 +841,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		container["workingDir"] = storage.DurableRoot
 	}
 
-	if o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1) && !hasVolume(pod, "dshm") {
+	if (o.Nodes > 1 || o.ProcessesPerNode > 1) && !hasVolume(pod, "dshm") && !storagePlan.hasMountPath("/dev/shm") {
 		shmSize := "16Gi"
 		if o.RDMA.Enabled {
 			shmSize = runconfig.DefaultRDMAShmSize
@@ -946,10 +956,11 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	if hotClaim && !o.TTLExplicit {
 		jobSpec["ttlSecondsAfterFinished"] = HotVolumeTTLSecondsAfterFinished
 	}
-	if o.Nodes > 1 {
+	if o.Nodes > 1 || o.Launcher == "indexed" {
+		nodes := int64(max(o.Nodes, 1))
 		jobSpec["completionMode"] = "Indexed"
-		jobSpec["completions"] = int64(o.Nodes)
-		jobSpec["parallelism"] = int64(o.Nodes)
+		jobSpec["completions"] = nodes
+		jobSpec["parallelism"] = nodes
 	}
 	if p.ActiveDeadlineSeconds > 0 {
 		jobSpec["activeDeadlineSeconds"] = p.ActiveDeadlineSeconds
@@ -963,7 +974,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		"namespace": o.Namespace,
 		"labels":    labels,
 	}
-	hasExecution := o.Launcher == "torchrun"
+	hasExecution := o.Launcher == "torchrun" || o.Launcher == "indexed"
 	checkpointArtifact := strings.TrimSpace(o.CheckpointArtifact)
 	if len(o.Annotations) > 0 || len(topologyPlan.Annotations) > 0 || len(gpu.Annotations()) > 0 || hasExecution || checkpointArtifact != "" {
 		annotations := map[string]any{}
@@ -985,10 +996,10 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 				annotations[k] = v
 			}
 		}
-		if hasExecution {
-			nproc := max(o.ProcessesPerNode, 1)
-			nodes := max(o.Nodes, 1)
-			annotations[workloadmeta.AnnotationSpecExecution] = fmt.Sprintf(`{"launcher":%q,"processes_per_node":%d,"nodes":%d}`, o.Launcher, nproc, nodes)
+		if o.Launcher == "torchrun" {
+			annotations[workloadmeta.AnnotationSpecExecution] = fmt.Sprintf(`{"launcher":%q,"processes_per_node":%d,"nodes":%d}`, o.Launcher, max(o.ProcessesPerNode, 1), max(o.Nodes, 1))
+		} else if o.Launcher == "indexed" {
+			annotations[workloadmeta.AnnotationSpecExecution] = fmt.Sprintf(`{"launcher":%q,"nodes":%d}`, o.Launcher, max(o.Nodes, 1))
 		}
 		if len(annotations) > 0 {
 			metadata["annotations"] = annotations

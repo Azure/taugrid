@@ -983,3 +983,80 @@ func TestClientDryRunPlaceholderWarningNamesOnlySubstitutedFields(t *testing.T) 
 		t.Fatalf("warning does not explain the unresolved namespace: %q", got)
 	}
 }
+
+func TestCreateMultiNodeRunJobManifestHandlesIndexedLauncher(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "sweep.sh")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env bash\necho $JOB_COMPLETION_INDEX\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-gpu-multi"
+	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	o.script = script
+	o.launcher = "indexed"
+	o.nodes = 2
+	o.nodesExplicit = true
+	o.dryRun = "client"
+	o.namespace = "research"
+	o.queue = "jobqueue"
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 8, 2)
+
+	var renderOut, renderErr bytes.Buffer
+	if err := executeRunJob(context.Background(), &renderOut, &renderErr, &runJobRequest{
+		Name:    "puffer-multi",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml"); err != nil {
+		t.Fatalf("render indexed multi-node manifest: %v\nstderr:\n%s", err, renderErr.String())
+	}
+
+	var calls []string
+	var createdJobDoc, createdServiceDoc, patchPayload string
+	runner := cleanupSubmissionRunner{
+		submissionRunnerFunc: func(_ context.Context, args []string, stdin []byte) (string, error) {
+			calls = append(calls, strings.Join(args, " "))
+			switch args[0] {
+			case "create":
+				doc := string(stdin)
+				if strings.Contains(doc, "kind: Job") {
+					createdJobDoc = doc
+					return "job.batch/puffer-multi created\n", nil
+				}
+				if strings.Contains(doc, "kind: Service") {
+					createdServiceDoc = doc
+					return "service/puffer-multi-headless created\n", nil
+				}
+				return "", fmt.Errorf("unexpected create manifest: %s", doc)
+			case "get":
+				return "job-uid-1234", nil
+			case "patch":
+				for i := range args {
+					if args[i] == "-p" && i+1 < len(args) {
+						patchPayload = args[i+1]
+					}
+				}
+				return "service/puffer-multi-headless patched\n", nil
+			default:
+				return "", fmt.Errorf("unexpected args: %v", args)
+			}
+		},
+	}
+
+	var submitOut bytes.Buffer
+	if err := createMultiNodeRunJobManifest(context.Background(), runner, renderOut.Bytes(), "research", "puffer-multi", "sub-123", &submitOut); err != nil {
+		t.Fatalf("createMultiNodeRunJobManifest: %v", err)
+	}
+	if !strings.Contains(createdJobDoc, "completionMode: Indexed") || !strings.Contains(createdJobDoc, "TAU_NODES") {
+		t.Fatalf("created Job doc missing indexed fields:\n%s", createdJobDoc)
+	}
+	if !strings.Contains(createdServiceDoc, "name: puffer-multi-headless") || !strings.Contains(createdServiceDoc, "clusterIP: None") {
+		t.Fatalf("created Service doc missing headless fields:\n%s", createdServiceDoc)
+	}
+	if !strings.Contains(patchPayload, `"uid":"job-uid-1234"`) || !strings.Contains(patchPayload, `"name":"puffer-multi"`) {
+		t.Fatalf("ownerRef patch payload missing Job UID/name: %s", patchPayload)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("expected 4 kubectl calls (create job, create svc, get uid, patch svc), got %d: %v", len(calls), calls)
+	}
+}

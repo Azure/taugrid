@@ -164,14 +164,14 @@ var fieldCatalog = map[string]FieldInfo{
 	"experiment.title":   {Status: statusSupported, Description: "Deprecated pre-v0.1 alias used only to derive experiment.name when name is absent.", Notes: "New configs must use experiment.name. Tau does not emit title metadata on workloads."},
 
 	"execution":                       {Status: statusSupported, Description: "Typed execution topology for the workload."},
-	"execution.launcher":              {Status: statusSupported, Description: "Process launcher, scoped per workload kind. engine: job accepts python | torchrun (default: python). engine: rayjob accepts ray-train | ray-tune (default: ray-train).", Values: []string{"python", "torchrun", "ray-train", "ray-tune"}, Notes: "Cross-engine combinations are rejected: torchrun requires engine: job, ray-train/ray-tune require engine: rayjob."},
+	"execution.launcher":              {Status: statusSupported, Description: "Process launcher, scoped per workload kind. engine: job accepts python | torchrun | indexed (default: python). engine: rayjob accepts ray-train | ray-tune (default: ray-train).", Values: []string{"python", "torchrun", "indexed", "ray-train", "ray-tune"}, Notes: "Cross-engine combinations are rejected: python/torchrun/indexed require engine: job, ray-train/ray-tune require engine: rayjob."},
 	"execution.processes_per_node":    {Status: statusSupported, Description: "Processes per node (torchrun --nproc_per_node). Requires launcher: torchrun. Validated against resolved GPU count."},
-	"execution.nodes":                 {Status: statusSupported, Description: "Number of nodes for multi-node torchrun (engine: job only). Each node runs as one pod in a Kubernetes Indexed Job.", Default: "1"},
+	"execution.nodes":                 {Status: statusSupported, Description: "Number of nodes for multi-node Jobs with launcher: torchrun or indexed (engine: job only). Each node runs as one pod in a Kubernetes Indexed Job.", Default: "1"},
 	"execution.metric":                {Status: statusSupported, Description: "Optimization metric name for Ray Tune. Requires launcher: ray-tune."},
 	"execution.mode":                  {Status: statusSupported, Description: "Optimization direction for the metric.", Values: []string{"min", "max"}, Default: "min"},
 	"execution.num_samples":           {Status: statusSupported, Description: "Number of sampled configurations to try. Each list value in configs generates one sample per grid point.", Default: "1"},
 	"execution.max_concurrent_trials": {Status: statusSupported, Description: "Maximum number of Tune trials running at the same time. Limits GPU contention within the Ray cluster.", Default: "1"},
-	"execution.configs":               {Status: statusSupported, Description: "Extra launcher configuration. job+python: script CLI flags. job+torchrun: torchrun flags. ray+ray-train: Ray Train config (TAU_RAY_TRAIN_CONFIG_JSON). ray+ray-tune: search space."},
+	"execution.configs":               {Status: statusSupported, Description: "Extra launcher configuration. job+python/indexed: script CLI flags. job+torchrun: torchrun flags. ray+ray-train: Ray Train config (TAU_RAY_TRAIN_CONFIG_JSON). ray+ray-tune: search space."},
 	"execution.allow_nccl_override":   {Status: statusSupported, Description: "Opt-in bypass for NCCL_* reserved key validation. When true, NCCL_* keys in runtime.env are accepted. Other reserved keys remain blocked.", Default: "false"},
 
 	"resilience":                 {Status: statusSupported, Description: "Automatic retry on transient job failure (preemption, eviction)."},

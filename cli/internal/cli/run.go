@@ -480,8 +480,9 @@ func validateExplicitJobRunConfig(o unresolvedRunOptions) error {
 			return fmt.Errorf("%s cannot set %s; jobs are single-pod, so use compute.cpu_request, compute.memory_request, compute.cpu_limit, and compute.memory_limit or switch to engine: rayjob", intent, field)
 		}
 	}
-	if o.nodes > 1 && strings.ToLower(strings.TrimSpace(o.launcher)) != "torchrun" {
-		return fmt.Errorf("%s with execution.nodes=%d requires execution.launcher=torchrun", intent, o.nodes)
+	launcher := strings.ToLower(strings.TrimSpace(o.launcher))
+	if o.nodes > 1 && launcher != "torchrun" && launcher != "indexed" {
+		return fmt.Errorf("%s with execution.nodes=%d requires execution.launcher=torchrun or execution.launcher=indexed", intent, o.nodes)
 	}
 	if strings.TrimSpace(o.migProfile) != "" {
 		return fmt.Errorf("%s cannot set compute.mig_profile; switch to engine: rayjob", intent)

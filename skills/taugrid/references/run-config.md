@@ -86,19 +86,22 @@ match it; CPU/memory settings remain workload settings.
 | `compute.gpus_per_worker` | Rejected | GPUs per dedicated worker |
 | `compute.cpu_request`, `cpu_limit`, `memory_request`, `memory_limit` | Main container | Per-pod defaults |
 | `compute.head_cpu_*`, `head_memory_*`, `worker_cpu_*`, `worker_memory_*` | Rejected | Role-specific sizing |
-| `execution.launcher` | `python` (default), `torchrun` | `ray-train` (default), `ray-tune` |
-| `execution.nodes` | Indexed Job pod count for multi-node torchrun | Do not use for Ray worker count |
+| `execution.launcher` | `python` (default), `torchrun`, `indexed` | `ray-train` (default), `ray-tune` |
+| `execution.nodes` | Indexed Job pod count for multi-node `torchrun` or `indexed` | Do not use for Ray worker count |
 | `execution.processes_per_node` | torchrun process count, checked against GPUs per pod | Do not use for Ray Train sizing |
 
 For multi-node DDP set `engine: job`, `launcher: torchrun`, node count, and
-processes per node. Use a profile with the corresponding worker/GPU shape and
-multi-node placement. Tau renders rendezvous metadata and a headless Service.
-The image and platform still need compatible distributed-training libraries
-and network access.
+processes per node. For non-PyTorch multi-node or sharded workloads (such as
+CUDA C / RL sweeps), set `engine: job`, `launcher: indexed`, and node count;
+each pod receives Kubernetes `JOB_COMPLETION_INDEX` plus `TAU_NODES` (and
+`TAU_HEADLESS_SERVICE` / `TAU_MASTER_ADDR` when `execution.nodes > 1`). Use a
+profile with the corresponding worker/GPU shape and multi-node placement. Tau
+renders a headless Service when `execution.nodes > 1`. The image and platform
+still need compatible distributed libraries and network access.
 
 `execution.configs` is launcher-specific:
 
-- `python`: script CLI arguments.
+- `python`, `indexed`: script CLI arguments.
 - `torchrun`: launcher options, excluding Tau-owned rendezvous/cardinality flags.
 - `ray-train`: `torch_config`, `scaling_config`, and `failure_config`, excluding
   Tau-owned `num_workers` and `resources_per_worker`.

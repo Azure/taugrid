@@ -3235,3 +3235,399 @@ func TestRender_ExtraFlags_EmptyValueRendersBareFlag(t *testing.T) {
 		t.Errorf("bare flags not rendered correctly:\n%s", s)
 	}
 }
+
+func TestRender_Indexed_MultiNode_ShellEntrypoint(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "sweep.sh")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env bash\nset -euo pipefail\necho shard $JOB_COMPLETION_INDEX of $TAU_NODES\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Render(multiGPUProfile(8), Options{
+		Name:       "puffer-sweep",
+		Namespace:  "tau",
+		ScriptPath: script,
+		Launcher:   "indexed",
+		Nodes:      2,
+		PVCMount:   "shared-pvc",
+		ExtraFlags: map[string]string{
+			"env": "breakout",
+		},
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML documents (Service + Job), got %d", len(docs))
+	}
+
+	svc := docs[0]
+	if svc["kind"] != "Service" {
+		t.Fatalf("doc[0] kind=%v, want Service", svc["kind"])
+	}
+	svcMeta := svc["metadata"].(map[string]any)
+	if svcMeta["name"] != "puffer-sweep-headless" {
+		t.Errorf("service name=%v, want puffer-sweep-headless", svcMeta["name"])
+	}
+	svcSpec := svc["spec"].(map[string]any)
+	if svcSpec["clusterIP"] != "None" {
+		t.Errorf("clusterIP=%v, want None", svcSpec["clusterIP"])
+	}
+	if svcSpec["publishNotReadyAddresses"] != true {
+		t.Errorf("publishNotReadyAddresses=%v, want true", svcSpec["publishNotReadyAddresses"])
+	}
+	selector := svcSpec["selector"].(map[string]any)
+	if selector["batch.kubernetes.io/job-name"] != "puffer-sweep" {
+		t.Errorf("selector=%v, want batch.kubernetes.io/job-name=puffer-sweep", selector)
+	}
+
+	job := docs[1]
+	if job["kind"] != "Job" {
+		t.Fatalf("doc[1] kind=%v, want Job", job["kind"])
+	}
+	jobSpec := job["spec"].(map[string]any)
+	if jobSpec["completionMode"] != "Indexed" {
+		t.Errorf("completionMode=%v, want Indexed", jobSpec["completionMode"])
+	}
+	if fmt.Sprint(jobSpec["completions"]) != "2" {
+		t.Errorf("completions=%v, want 2", jobSpec["completions"])
+	}
+	if fmt.Sprint(jobSpec["parallelism"]) != "2" {
+		t.Errorf("parallelism=%v, want 2", jobSpec["parallelism"])
+	}
+
+	pod := jobSpec["template"].(map[string]any)["spec"].(map[string]any)
+	if pod["subdomain"] != "puffer-sweep-headless" {
+		t.Errorf("subdomain=%v, want puffer-sweep-headless", pod["subdomain"])
+	}
+	if _, ok := pod["affinity"]; ok {
+		t.Errorf("indexed launcher should not set torchrun host anti-affinity")
+	}
+
+	container := pod["containers"].([]any)[0].(map[string]any)
+	resources := container["resources"].(map[string]any)
+	for _, key := range []string{"requests", "limits"} {
+		if _, ok := resources[key].(map[string]any)[workloadmeta.ResourceTorchrunHostSlot]; ok {
+			t.Errorf("indexed launcher should not set %s host slot", key)
+		}
+	}
+
+	s := string(out)
+	if !strings.Contains(s, "exec /tmp/run.sh --env=breakout") {
+		t.Errorf("indexed shell script should run via /tmp/run.sh:\n%s", s)
+	}
+	if strings.Contains(s, "torch.distributed.run") {
+		t.Errorf("indexed launcher must not wrap with torchrun:\n%s", s)
+	}
+
+	env := envFromContainer(t, job)
+	if env["TAU_NODES"] != "2" {
+		t.Errorf("TAU_NODES=%q, want 2", env["TAU_NODES"])
+	}
+	if env["TAU_HEADLESS_SERVICE"] != "puffer-sweep-headless" {
+		t.Errorf("TAU_HEADLESS_SERVICE=%q, want puffer-sweep-headless", env["TAU_HEADLESS_SERVICE"])
+	}
+	if env["TAU_MASTER_ADDR"] != "puffer-sweep-0.puffer-sweep-headless" {
+		t.Errorf("TAU_MASTER_ADDR=%q, want puffer-sweep-0.puffer-sweep-headless", env["TAU_MASTER_ADDR"])
+	}
+	for _, unwanted := range []string{"MASTER_ADDR", "MASTER_PORT", "OMP_NUM_THREADS"} {
+		if _, ok := env[unwanted]; ok {
+			t.Errorf("indexed launcher should not inject %s", unwanted)
+		}
+	}
+
+	foundVol := false
+	for _, v := range pod["volumes"].([]any) {
+		vol := v.(map[string]any)
+		if vol["name"] == "dshm" {
+			ed := vol["emptyDir"].(map[string]any)
+			if ed["medium"] != "Memory" || ed["sizeLimit"] != "16Gi" {
+				t.Errorf("dshm emptyDir=%v, want Memory/16Gi", ed)
+			}
+			foundVol = true
+		}
+	}
+	if !foundVol {
+		t.Errorf("multi-node indexed job missing dshm volume")
+	}
+	foundMount := false
+	for _, m := range container["volumeMounts"].([]any) {
+		vm := m.(map[string]any)
+		if vm["name"] == "dshm" && vm["mountPath"] == "/dev/shm" {
+			foundMount = true
+		}
+	}
+	if !foundMount {
+		t.Errorf("multi-node indexed job missing /dev/shm volumeMount")
+	}
+
+	ann := job["metadata"].(map[string]any)["annotations"].(map[string]any)
+	execJSON, ok := ann[workloadmeta.AnnotationSpecExecution].(string)
+	if !ok {
+		t.Fatalf("execution annotation missing")
+	}
+	var exec struct {
+		Launcher string `json:"launcher"`
+		Nodes    int    `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(execJSON), &exec); err != nil {
+		t.Fatalf("parse execution annotation: %v", err)
+	}
+	if exec.Launcher != "indexed" || exec.Nodes != 2 {
+		t.Errorf("execution annotation=%+v, want indexed/2", exec)
+	}
+}
+
+func TestRender_Indexed_MultiNode_PythonEntrypoint(t *testing.T) {
+	script := torchrunScript(t)
+	out, err := Render(multiGPUProfile(8), Options{
+		Name:       "py-sharded",
+		Namespace:  "tau",
+		ScriptPath: script,
+		Launcher:   "indexed",
+		Nodes:      4,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML documents, got %d", len(docs))
+	}
+	job := docs[1]
+	jobSpec := job["spec"].(map[string]any)
+	if jobSpec["completionMode"] != "Indexed" || fmt.Sprint(jobSpec["completions"]) != "4" || fmt.Sprint(jobSpec["parallelism"]) != "4" {
+		t.Fatalf("unexpected indexed job spec: completionMode=%v completions=%v parallelism=%v", jobSpec["completionMode"], jobSpec["completions"], jobSpec["parallelism"])
+	}
+	s := string(out)
+	if !strings.Contains(s, "exec python3 /tmp/tau-entrypoint.py") {
+		t.Errorf("indexed .py entrypoint should run via python3:\n%s", s)
+	}
+	if strings.Contains(s, "torch.distributed.run") {
+		t.Errorf("indexed launcher must not wrap with torchrun:\n%s", s)
+	}
+	env := envFromContainer(t, job)
+	if env["TAU_NODES"] != "4" || env["TAU_HEADLESS_SERVICE"] != "py-sharded-headless" || env["TAU_MASTER_ADDR"] != "py-sharded-0.py-sharded-headless" {
+		t.Errorf("unexpected shard env: %+v", env)
+	}
+}
+
+func TestRender_Indexed_MultiNode_Source(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	src := &runconfig.Source{
+		Image: "example.azurecr.io/puffer-src@sha256:" + digest,
+		Path:  "/workspace",
+	}
+	for _, tc := range []struct {
+		name        string
+		entrypoint  string
+		wantCommand string
+	}{
+		{name: "shell", entrypoint: "scripts/sweep.sh", wantCommand: "exec /tau/source/scripts/sweep.sh"},
+		{name: "python", entrypoint: "scripts/sweep.py", wantCommand: "exec python3 /tau/source/scripts/sweep.py"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Render(multiGPUProfile(8), Options{
+				Name:       "src-sweep",
+				Namespace:  "tau",
+				Source:     src,
+				ScriptPath: tc.entrypoint,
+				Launcher:   "indexed",
+				Nodes:      2,
+			})
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			docs := parseMultiDocYAML(t, out)
+			if len(docs) != 2 {
+				t.Fatalf("expected 2 YAML documents, got %d", len(docs))
+			}
+			job := docs[1]
+			jobSpec := job["spec"].(map[string]any)
+			if jobSpec["completionMode"] != "Indexed" || fmt.Sprint(jobSpec["completions"]) != "2" || fmt.Sprint(jobSpec["parallelism"]) != "2" {
+				t.Fatalf("unexpected indexed job spec: %v", jobSpec)
+			}
+			s := string(out)
+			if !strings.Contains(s, tc.wantCommand) {
+				t.Errorf("missing %q in:\n%s", tc.wantCommand, s)
+			}
+			if strings.Contains(s, "torch.distributed.run") {
+				t.Errorf("indexed source job must not wrap with torchrun:\n%s", s)
+			}
+			env := envFromContainer(t, job)
+			if env["TAU_NODES"] != "2" || env["TAU_HEADLESS_SERVICE"] != "src-sweep-headless" || env["TAU_MASTER_ADDR"] != "src-sweep-0.src-sweep-headless" {
+				t.Errorf("unexpected shard env: %+v", env)
+			}
+		})
+	}
+}
+
+func TestRender_Indexed_MultiNode_ExplicitCommand(t *testing.T) {
+	out, err := Render(multiGPUProfile(8), Options{
+		Name:      "cmd-sweep",
+		Namespace: "tau",
+		Command:   []string{"/usr/local/bin/puffer", "sweep", "--env", "breakout"},
+		Launcher:  "indexed",
+		Nodes:     2,
+		RDMA:      RDMAOptions{Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML documents, got %d", len(docs))
+	}
+	job := docs[1]
+	pod := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	container := pod["containers"].([]any)[0].(map[string]any)
+	cmd := container["command"].([]any)
+	if len(cmd) != 4 || cmd[0] != "/usr/local/bin/puffer" || cmd[1] != "sweep" {
+		t.Errorf("unexpected command: %v", cmd)
+	}
+	env := envFromContainer(t, job)
+	if env["TAU_NODES"] != "2" || env["TAU_HEADLESS_SERVICE"] != "cmd-sweep-headless" || env["TAU_MASTER_ADDR"] != "cmd-sweep-0.cmd-sweep-headless" {
+		t.Errorf("unexpected shard env: %+v", env)
+	}
+	foundRDMAShm := false
+	for _, v := range pod["volumes"].([]any) {
+		vol := v.(map[string]any)
+		if vol["name"] == "dshm" {
+			ed := vol["emptyDir"].(map[string]any)
+			if ed["medium"] == "Memory" && ed["sizeLimit"] == runconfig.DefaultRDMAShmSize {
+				foundRDMAShm = true
+			}
+		}
+	}
+	if !foundRDMAShm {
+		t.Errorf("RDMA multi-node indexed job should mount %s dshm", runconfig.DefaultRDMAShmSize)
+	}
+}
+
+func TestRender_Indexed_SingleNode(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "shard.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho $JOB_COMPLETION_INDEX\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, nodes := range []int{0, 1} {
+		t.Run(fmt.Sprintf("nodes=%d", nodes), func(t *testing.T) {
+			out, err := Render(trainProfile(), Options{
+				Name:       "single-shard",
+				Namespace:  "tau",
+				ScriptPath: script,
+				Launcher:   "indexed",
+				Nodes:      nodes,
+			})
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			docs := parseMultiDocYAML(t, out)
+			if len(docs) != 1 {
+				t.Fatalf("single-node indexed job should render 1 document, got %d", len(docs))
+			}
+			job := docs[0]
+			jobSpec := job["spec"].(map[string]any)
+			if jobSpec["completionMode"] != "Indexed" {
+				t.Errorf("completionMode=%v, want Indexed", jobSpec["completionMode"])
+			}
+			if fmt.Sprint(jobSpec["completions"]) != "1" {
+				t.Errorf("completions=%v, want 1", jobSpec["completions"])
+			}
+			if fmt.Sprint(jobSpec["parallelism"]) != "1" {
+				t.Errorf("parallelism=%v, want 1", jobSpec["parallelism"])
+			}
+			pod := jobSpec["template"].(map[string]any)["spec"].(map[string]any)
+			if _, ok := pod["subdomain"]; ok {
+				t.Errorf("single-node indexed job should not set subdomain")
+			}
+			if vols, ok := pod["volumes"].([]any); ok {
+				for _, v := range vols {
+					if v.(map[string]any)["name"] == "dshm" {
+						t.Errorf("single-node indexed job should not mount dshm")
+					}
+				}
+			}
+			env := envFromContainer(t, job)
+			if env["TAU_NODES"] != "1" {
+				t.Errorf("TAU_NODES=%q, want 1", env["TAU_NODES"])
+			}
+			if _, ok := env["TAU_HEADLESS_SERVICE"]; ok {
+				t.Errorf("single-node indexed job should not set TAU_HEADLESS_SERVICE")
+			}
+			if _, ok := env["TAU_MASTER_ADDR"]; ok {
+				t.Errorf("single-node indexed job should not set TAU_MASTER_ADDR")
+			}
+		})
+	}
+}
+
+func TestRender_Indexed_MultiNode_RespectsExistingDevShm(t *testing.T) {
+	out, err := Render(multiGPUProfile(8), Options{
+		Name:         "custom-shm",
+		Namespace:    "tau",
+		Command:      []string{"/bin/sh", "-c", "true"},
+		Launcher:     "indexed",
+		Nodes:        2,
+		Volumes:      []Volume{{Name: "custom-shm", PVC: "shm-pvc"}},
+		VolumeMounts: []VolumeMount{{Name: "custom-shm", MountPath: "/dev/shm"}},
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	docs := parseMultiDocYAML(t, out)
+	job := docs[1]
+	pod := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	container := pod["containers"].([]any)[0].(map[string]any)
+	shmMounts := 0
+	for _, m := range container["volumeMounts"].([]any) {
+		if m.(map[string]any)["mountPath"] == "/dev/shm" {
+			shmMounts++
+		}
+	}
+	if shmMounts != 1 {
+		t.Fatalf("expected exactly 1 /dev/shm mount, got %d", shmMounts)
+	}
+}
+
+func TestRender_Indexed_ReservedJobCompletionIndexRejected(t *testing.T) {
+	_, err := Render(multiGPUProfile(8), Options{
+		Name:      "bad-env",
+		Namespace: "tau",
+		Command:   []string{"/bin/sh", "-c", "true"},
+		Launcher:  "indexed",
+		Nodes:     2,
+		Env:       map[string]string{"JOB_COMPLETION_INDEX": "0"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "JOB_COMPLETION_INDEX") {
+		t.Fatalf("expected JOB_COMPLETION_INDEX error, got %v", err)
+	}
+	_, err = Render(multiGPUProfile(8), Options{
+		Name:       "bad-secret",
+		Namespace:  "tau",
+		Command:    []string{"/bin/sh", "-c", "true"},
+		Launcher:   "indexed",
+		Nodes:      1,
+		EnvSecrets: []envspec.Var{envspec.Secret("JOB_COMPLETION_INDEX", "my-sec", "idx")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "JOB_COMPLETION_INDEX") {
+		t.Fatalf("expected JOB_COMPLETION_INDEX secret error, got %v", err)
+	}
+}
+
+func TestRender_MultiNode_PythonLauncher_Rejected(t *testing.T) {
+	_, err := Render(multiGPUProfile(8), Options{
+		Name:      "bad-python-multi",
+		Namespace: "tau",
+		Command:   []string{"python", "train.py"},
+		Launcher:  "python",
+		Nodes:     2,
+	})
+	if err == nil {
+		t.Fatal("expected error: nodes > 1 with launcher=python")
+	}
+	if !strings.Contains(err.Error(), "requires launcher=torchrun or launcher=indexed") {
+		t.Errorf("error %q should mention torchrun or indexed", err)
+	}
+}

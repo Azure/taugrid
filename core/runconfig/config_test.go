@@ -1452,11 +1452,16 @@ func TestValidateExecution(t *testing.T) {
 
 		{name: "rayjob/torchrun", engine: "rayjob", execution: Execution{Launcher: strPtr("torchrun")}, wantErr: "torchrun is for engine: job"},
 		{name: "rayjob/python", engine: "rayjob", execution: Execution{Launcher: strPtr("python")}, wantErr: "python is for engine: job"},
+		{name: "rayjob/indexed", engine: "rayjob", execution: Execution{Launcher: strPtr("indexed")}, wantErr: "indexed is for engine: job"},
 		{name: "rayjob/unknown", engine: "rayjob", execution: Execution{Launcher: strPtr("vllm")}, wantErr: "not valid for engine: rayjob"},
 		{name: "rayjob/nodes>1", engine: "rayjob", execution: Execution{Nodes: intPtr(2)}, wantErr: "execution.nodes is for engine: job"},
 
 		{name: "job/python", engine: "job", execution: Execution{Launcher: strPtr("python")}, wantErr: ""},
 		{name: "job/torchrun", engine: "job", execution: Execution{Launcher: strPtr("torchrun")}, wantErr: ""},
+		{name: "job/indexed", engine: "job", execution: Execution{Launcher: strPtr("indexed")}, wantErr: ""},
+		{name: "job/indexed-multinode", engine: "job", execution: Execution{Launcher: strPtr("indexed"), Nodes: intPtr(2)}, wantErr: ""},
+		{name: "job/indexed-configs", engine: "job", execution: Execution{Launcher: strPtr("indexed"), Nodes: intPtr(2), Configs: map[string]any{"seed": 42, "env": "breakout"}}, wantErr: ""},
+		{name: "job/indexed-configs-non-scalar", engine: "job", execution: Execution{Launcher: strPtr("indexed"), Configs: map[string]any{"bad": []any{1, 2}}}, wantErr: "non-scalar"},
 		{name: "job/nil-launcher", engine: "job", execution: Execution{}, wantErr: ""},
 
 		{name: "job/ray-train", engine: "job", execution: Execution{Launcher: strPtr("ray-train")}, wantErr: "requires engine: rayjob"},
@@ -1465,6 +1470,7 @@ func TestValidateExecution(t *testing.T) {
 
 		{name: "inferred/torchrun", engine: "", execution: Execution{Launcher: strPtr("torchrun")}, wantErr: ""},
 		{name: "inferred/python", engine: "", execution: Execution{Launcher: strPtr("python")}, wantErr: ""},
+		{name: "inferred/indexed", engine: "", execution: Execution{Launcher: strPtr("indexed")}, wantErr: ""},
 		{name: "inferred/nil-launcher", engine: "", execution: Execution{}, wantErr: ""},
 		{name: "inferred/unknown", engine: "", execution: Execution{Launcher: strPtr("bogus")}, wantErr: "not valid"},
 		{name: "inferred/ray-train-requires-engine", engine: "", execution: Execution{Launcher: strPtr("ray-train")}, wantErr: "requires engine: rayjob"},
@@ -1473,6 +1479,7 @@ func TestValidateExecution(t *testing.T) {
 		{name: "ppn/torchrun-ok", engine: "job", execution: Execution{Launcher: strPtr("torchrun"), ProcessesPerNode: intPtr(4)}, wantErr: ""},
 		{name: "ppn/python-ppn1-ok", engine: "job", execution: Execution{Launcher: strPtr("python"), ProcessesPerNode: intPtr(1)}, wantErr: ""},
 		{name: "ppn/python-ppn2-rejected", engine: "job", execution: Execution{Launcher: strPtr("python"), ProcessesPerNode: intPtr(2)}, wantErr: "requires execution.launcher: torchrun"},
+		{name: "ppn/indexed-ppn2-rejected", engine: "job", execution: Execution{Launcher: strPtr("indexed"), ProcessesPerNode: intPtr(2)}, wantErr: "requires execution.launcher: torchrun"},
 		{name: "ppn/ray-train-rejected", engine: "rayjob", execution: Execution{Launcher: strPtr("ray-train"), ProcessesPerNode: intPtr(4)}, wantErr: "requires execution.launcher: torchrun"},
 		{name: "ppn/nil-launcher-rejected", engine: "job", execution: Execution{ProcessesPerNode: intPtr(2)}, wantErr: "requires execution.launcher: torchrun"},
 
@@ -1482,6 +1489,7 @@ func TestValidateExecution(t *testing.T) {
 
 		{name: "case/Ray-Train", engine: "RayJob", execution: Execution{Launcher: strPtr("Ray-Train")}, wantErr: ""},
 		{name: "case/TORCHRUN", engine: "job", execution: Execution{Launcher: strPtr("TORCHRUN")}, wantErr: ""},
+		{name: "case/INDEXED", engine: "job", execution: Execution{Launcher: strPtr("INDEXED")}, wantErr: ""},
 
 		{name: "tune/valid", engine: "rayjob", execution: Execution{
 			Launcher: strPtr("ray-tune"), Metric: "val_loss", Mode: "min",
@@ -1500,6 +1508,9 @@ func TestValidateExecution(t *testing.T) {
 		}, wantErr: "execution.mode must be min or max"},
 		{name: "tune/fields-without-tune-launcher", engine: "rayjob", execution: Execution{
 			Launcher: strPtr("ray-train"), Metric: "val_loss",
+		}, wantErr: "require execution.launcher: ray-tune"},
+		{name: "tune/fields-with-indexed-launcher", engine: "job", execution: Execution{
+			Launcher: strPtr("indexed"), Metric: "reward",
 		}, wantErr: "require execution.launcher: ray-tune"},
 		{name: "tune/mode-default-empty-ok", engine: "rayjob", execution: Execution{
 			Launcher: strPtr("ray-tune"), Metric: "val_loss",
@@ -1553,5 +1564,34 @@ func TestParseAllowsManagedWorkflowEvalBlock(t *testing.T) {
 	raw := "schema_version: 1\nname: e\nworkflow:\n  file: manifest.yaml\n  main_script: train.py\neval:\n  cpu_workers: 2\n  upstream: train-model\n"
 	if _, err := parse([]byte(raw), "tau.yaml"); err != nil {
 		t.Fatalf("managed workflow eval block rejected: %v", err)
+	}
+}
+
+func TestJSONSchemaAndReferenceIncludeIndexedLauncher(t *testing.T) {
+	raw, err := JSONSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	props := schema["properties"].(map[string]any)
+	execution := props["execution"].(map[string]any)["properties"].(map[string]any)
+	launcher := execution["launcher"].(map[string]any)
+	enumVals := launcher["enum"].([]any)
+	found := false
+	for _, v := range enumVals {
+		if v == "indexed" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("execution.launcher enum missing indexed: %v", enumVals)
+	}
+	md := ReferenceMarkdown()
+	if !strings.Contains(md, "indexed") {
+		t.Fatalf("ReferenceMarkdown missing indexed launcher")
 	}
 }
