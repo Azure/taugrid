@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -880,4 +881,165 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
+}
+
+type tarTestEntry struct {
+	hdr  tar.Header
+	body []byte
+}
+
+func makeTarArchive(t *testing.T, entries []tarTestEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, entry := range entries {
+		hdr := entry.hdr
+		if hdr.Typeflag == tar.TypeReg {
+			hdr.Size = int64(len(entry.body))
+		}
+		if err := tw.WriteHeader(&hdr); err != nil {
+			t.Fatal(err)
+		}
+		if len(entry.body) > 0 {
+			if _, err := tw.Write(entry.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestExtractTarStreamExtractsFilesDirsAndModes(t *testing.T) {
+	binPayload := []byte{0x00, 0x01, 0xff, 0xfe, 'O', 'K'}
+	archive := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: ".", Typeflag: tar.TypeDir, Mode: 0o755}},
+		{hdr: tar.Header{Name: "./metrics.json", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte(`{"loss":0.5}`)},
+		{hdr: tar.Header{Name: "./nested/weights.bin", Typeflag: tar.TypeReg, Mode: 0o600}, body: binPayload},
+		{hdr: tar.Header{Name: "./scripts/run.sh", Typeflag: tar.TypeReg, Mode: 0o4755}, body: []byte("#!/bin/sh\necho hi\n")},
+		{hdr: tar.Header{Name: "./empty/", Typeflag: tar.TypeDir, Mode: 0o755}},
+	})
+	dest := filepath.Join(t.TempDir(), "out")
+	files, total, err := extractTarStream(bytes.NewReader(archive), dest)
+	if err != nil {
+		t.Fatalf("extractTarStream: %v", err)
+	}
+	wantBytes := int64(len(`{"loss":0.5}`) + len(binPayload) + len("#!/bin/sh\necho hi\n"))
+	if files != 3 || total != wantBytes {
+		t.Fatalf("got (%d files, %d bytes), want (3, %d)", files, total, wantBytes)
+	}
+	gotBin, err := os.ReadFile(filepath.Join(dest, "nested", "weights.bin"))
+	if err != nil || !bytes.Equal(gotBin, binPayload) {
+		t.Fatalf("weights.bin = %v, err=%v", gotBin, err)
+	}
+	if fi, err := os.Stat(filepath.Join(dest, "empty")); err != nil || !fi.IsDir() {
+		t.Fatalf("empty dir stat = %v, err=%v", fi, err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(filepath.Join(dest, "metrics.json")); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Fatalf("metrics.json mode = %v, err=%v", fi.Mode(), err)
+		}
+		if fi, err := os.Stat(filepath.Join(dest, "scripts", "run.sh")); err != nil || fi.Mode() != 0o755 {
+			t.Fatalf("run.sh mode = %v, err=%v", fi.Mode(), err)
+		}
+	}
+}
+
+func TestExtractTarStreamRejectsUnsafeEntries(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry tarTestEntry
+	}{
+		{name: "absolute", entry: tarTestEntry{hdr: tar.Header{Name: "/etc/passwd", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "nested-dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "sub/../../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "backslash", entry: tarTestEntry{hdr: tar.Header{Name: `sub\file.txt`, Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "symlink", entry: tarTestEntry{hdr: tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}}},
+		{name: "hardlink", entry: tarTestEntry{hdr: tar.Header{Name: "hard", Typeflag: tar.TypeLink, Linkname: "other"}}},
+		{name: "fifo", entry: tarTestEntry{hdr: tar.Header{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0o644}}},
+		{name: "char-device", entry: tarTestEntry{hdr: tar.Header{Name: "dev", Typeflag: tar.TypeChar, Mode: 0o644}}},
+		{name: "block-device", entry: tarTestEntry{hdr: tar.Header{Name: "blk", Typeflag: tar.TypeBlock, Mode: 0o644}}},
+		{name: "dot-reg", entry: tarTestEntry{hdr: tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := makeTarArchive(t, []tarTestEntry{tc.entry})
+			if _, _, err := extractTarStream(bytes.NewReader(archive), filepath.Join(t.TempDir(), "dest")); err == nil {
+				t.Fatalf("expected error for %s entry", tc.name)
+			}
+		})
+	}
+	if _, _, err := extractTarStream(bytes.NewReader([]byte("not-a-valid-tar-stream")), filepath.Join(t.TempDir(), "dest")); err == nil {
+		t.Fatal("expected error for corrupt tar stream")
+	}
+}
+
+func TestExtractTarStreamRejectsPreExistingSymlinksInDest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevated privileges on Windows")
+	}
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "sub/secret.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("pwned")},
+	})
+
+	rootLink := filepath.Join(t.TempDir(), "dest-link")
+	if err := os.Symlink(outside, rootLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStream(bytes.NewReader(archive), rootLink); err == nil {
+		t.Fatal("expected error when dest itself is a symlink")
+	}
+
+	destWithDirLink := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(destWithDirLink, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStream(bytes.NewReader(archive), destWithDirLink); err == nil {
+		t.Fatal("expected error when intermediate directory is a symlink")
+	}
+
+	destWithFileLink := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(destWithFileLink, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(destWithFileLink, "sub", "secret.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStream(bytes.NewReader(archive), destWithFileLink); err == nil {
+		t.Fatal("expected error when target file is a symlink")
+	}
+
+	got, err := os.ReadFile(secret)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("symlink target was modified: %q err=%v", got, err)
+	}
+}
+
+func TestWaitForHelperPodPhaseRunning(t *testing.T) {
+	reads := 0
+	runner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+		reads++
+		if reads == 1 {
+			return "Pending", nil
+		}
+		return "Running", nil
+	})
+	phase, err := waitForHelperPodPhase(context.Background(), runner, "team-a", "tau-dl-run", 3*time.Second, "Running")
+	if err != nil || phase != "Running" {
+		t.Fatalf("waitForHelperPodPhase = (%q, %v), want (Running, nil)", phase, err)
+	}
+
+	earlyExit := rawRunnerFunc(func(_ context.Context, _ []string, _ []byte) (string, error) {
+		return "Succeeded", nil
+	})
+	if _, err := waitForHelperPodPhase(context.Background(), earlyExit, "team-a", "tau-dl-run", 3*time.Second, "Running"); err == nil {
+		t.Fatal("expected error when helper pod exited early before Running")
+	}
 }

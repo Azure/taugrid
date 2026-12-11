@@ -7,7 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -254,5 +258,88 @@ func TestRunGetStaysQuietWhenArtifactsPresent(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "storage.checkpoint") {
 		t.Errorf("missing-checkpoint diagnostic shown for a run with artifacts:\n%s", got)
+	}
+}
+
+func TestRunGetRejectsDestWithRawOutput(t *testing.T) {
+	cmd := newRunGetCmd()
+	cmd.SetArgs([]string{"demo-run", "--dest", t.TempDir(), "--output", "raw"})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "--dest cannot be combined with --output raw") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestSaveRunGetFileWritesFileAndDirectoryDest(t *testing.T) {
+	payload := []byte{0x00, 0x01, 'a', 'b'}
+
+	fileDest := filepath.Join(t.TempDir(), "nested", "out.bin")
+	cmd := &cobra.Command{}
+	var tableOut bytes.Buffer
+	cmd.SetOut(&tableOut)
+	if err := saveRunGetFile(cmd, "table", fileDest, "/data/runs/demo/metrics.bin", "blob-training", payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(fileDest); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("saved file = %v, err=%v", got, err)
+	}
+	wantTable := "SAVED: " + fileDest + " (4 bytes)\n"
+	if tableOut.String() != wantTable {
+		t.Fatalf("table output = %q, want %q", tableOut.String(), wantTable)
+	}
+
+	dirDest := t.TempDir()
+	jsonCmd := &cobra.Command{}
+	var jsonOut bytes.Buffer
+	jsonCmd.SetOut(&jsonOut)
+	if err := saveRunGetFile(jsonCmd, "json", dirDest, "/data/runs/demo/metrics.bin", "blob-training", payload); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(dirDest, "metrics.bin")
+	if got, err := os.ReadFile(wantPath); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("saved dir file = %v, err=%v", got, err)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &summary); err != nil {
+		t.Fatalf("invalid json: %v\n%s", err, jsonOut.String())
+	}
+	if summary["dest"] != wantPath || summary["bytes"] != float64(4) || summary["pvc"] != "blob-training" {
+		t.Fatalf("json summary = %#v", summary)
+	}
+
+	if runtime.GOOS != "windows" {
+		symDest := filepath.Join(t.TempDir(), "link.bin")
+		if err := os.Symlink(fileDest, symDest); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveRunGetFile(cmd, "table", symDest, "/data/runs/demo/metrics.bin", "blob-training", payload); err == nil {
+			t.Fatal("expected symlink destination rejection")
+		}
+	}
+}
+
+func TestWriteRunGetSavedDirectorySummary(t *testing.T) {
+	cmd := &cobra.Command{}
+	var tableOut bytes.Buffer
+	cmd.SetOut(&tableOut)
+	if err := writeRunGetSaved(cmd, "table", "/data/runs/demo", "blob-training", "./results", 3, 42, true); err != nil {
+		t.Fatal(err)
+	}
+	if tableOut.String() != "SAVED: ./results (3 files, 42 bytes)\n" {
+		t.Fatalf("table output = %q", tableOut.String())
+	}
+
+	jsonCmd := &cobra.Command{}
+	var jsonOut bytes.Buffer
+	jsonCmd.SetOut(&jsonOut)
+	if err := writeRunGetSaved(jsonCmd, "json", "/data/runs/demo", "blob-training", "./results", 3, 42, true); err != nil {
+		t.Fatal(err)
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if summary["dest"] != "./results" || summary["files"] != float64(3) || summary["bytes"] != float64(42) {
+		t.Fatalf("json summary = %#v", summary)
 	}
 }

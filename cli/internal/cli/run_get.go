@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,7 @@ func newRunGetCmd() *cobra.Command {
 	var (
 		connection   runLifecycleConnectionFlags
 		artifact     string
+		dest         string
 		pathOverride string
 		pvcOverride  string
 		output       string
@@ -53,27 +55,32 @@ func newRunGetCmd() *cobra.Command {
 Reads the ` + workloadmeta.AnnotationResultPath + ` and ` + workloadmeta.AnnotationResultPVC + ` annotations the
 run recorded on the Job. If the path is a file, it's catted directly. If the
 path is a directory, its recursive listing is printed; pass --artifact NAME to
-fetch one file from it. Object-backed mounts are allowed to settle before Tau
-accepts a zero-entry listing, so a populated directory is not reported as empty
-during the BlobFuse mount-time list suppression window.
+fetch one file from it, or --dest PATH to save locally. Object-backed mounts
+are allowed to settle before Tau accepts a zero-entry listing, so a populated
+directory is not reported as empty during the BlobFuse mount-time list
+suppression window.
 Override the recorded path/pvc with --path/--pvc. For an externally submitted
 or already deleted workload with no Tau result annotations, pass both flags.`,
 		Example: `  tau run get swordfish-bench-001 -n ray
   tau run get swordfish-bench-001 -n ray --artifact profile/rank-0.summary.md
+  tau run get swordfish-bench-001 -n ray --dest ./results
   tau run get my-job --path /data/my-job/results --pvc research-data --output json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			resolvedContext, ns, restore, err := connection.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			defer restore()
 			switch output {
 			case "table", "json", "raw":
 			default:
 				return fmt.Errorf("--output must be one of: table, json, raw")
 			}
+			if dest != "" && output == "raw" {
+				return fmt.Errorf("--dest cannot be combined with --output raw")
+			}
+			resolvedContext, ns, restore, err := connection.resolve(cmd)
+			if err != nil {
+				return err
+			}
+			defer restore()
 
 			ref := runResultRef{}
 			if pathOverride == "" || pvcOverride == "" {
@@ -111,24 +118,30 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 			}
 
 			isDir := looksLikeDirectory(resultPath)
-			if isDir && artifact != "" {
-				cleanArtifact, err := cleanRelativeArtifact(artifact)
+			if !isDir || artifact != "" {
+				filePath := resultPath
+				if isDir {
+					cleanArtifact, err := cleanRelativeArtifact(artifact)
+					if err != nil {
+						return err
+					}
+					filePath = path.Join(resultPath, cleanArtifact)
+				}
+				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, filePath)
 				if err != nil {
 					return err
 				}
-				file := path.Join(resultPath, cleanArtifact)
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, file)
-				if err != nil {
-					return err
+				if dest != "" {
+					return saveRunGetFile(cmd, output, dest, filePath, ref.PVC, raw)
 				}
-				return writeRunGet(cmd, output, raw, nil, file, ref.PVC, "")
+				return writeRunGet(cmd, output, raw, nil, filePath, ref.PVC, "")
 			}
-			if !isDir {
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath)
+			if dest != "" {
+				fileCount, totalBytes, err := streamPVCDirectoryToDest(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath, dest)
 				if err != nil {
 					return err
 				}
-				return writeRunGet(cmd, output, raw, nil, resultPath, ref.PVC, "")
+				return writeRunGetSaved(cmd, output, resultPath, ref.PVC, dest, fileCount, totalBytes, true)
 			}
 			entries, err := fetchPVCListRecursive(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath)
 			if err != nil {
@@ -139,6 +152,7 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 	}
 	connection.add(cmd)
 	cmd.Flags().StringVar(&artifact, "artifact", "", "fetch this filename under the result directory")
+	cmd.Flags().StringVar(&dest, "dest", "", "save the fetched file or directory to this local path")
 	cmd.Flags().StringVar(&pathOverride, "path", "", "override the recorded result path")
 	cmd.Flags().StringVar(&pvcOverride, "pvc", "", "override the recorded result PVC")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or raw (human-readable), or json (machine-readable)")
@@ -281,4 +295,44 @@ func writeRunGet(cmd *cobra.Command, output string, raw []byte, entries []string
 		fmt.Fprintf(w, "\nFetch one file with: tau run get <NAME> --artifact <NAME>\n")
 		return nil
 	}
+}
+
+func saveRunGetFile(cmd *cobra.Command, output, dest, remotePath, pvc string, raw []byte) error {
+	target := dest
+	if fi, err := os.Lstat(dest); err == nil && fi.IsDir() {
+		target = filepath.Join(dest, path.Base(remotePath))
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink destination %s", target)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(target, raw, 0o644); err != nil {
+		return err
+	}
+	return writeRunGetSaved(cmd, output, remotePath, pvc, target, 0, int64(len(raw)), false)
+}
+
+func writeRunGetSaved(cmd *cobra.Command, output, remotePath, pvc, savedPath string, fileCount int, totalBytes int64, isDir bool) error {
+	w := cmd.OutOrStdout()
+	if output == "json" {
+		out := map[string]any{"path": remotePath, "pvc": pvc, "dest": savedPath, "bytes": totalBytes}
+		if isDir {
+			out["files"] = fileCount
+		}
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+	if isDir {
+		_, err := fmt.Fprintf(w, "SAVED: %s (%d files, %d bytes)\n", savedPath, fileCount, totalBytes)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "SAVED: %s (%d bytes)\n", savedPath, totalBytes)
+	return err
 }
