@@ -614,3 +614,90 @@ func TestDiscoverExternalKueueNamespace(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverExternalKubeRayNamespace(t *testing.T) {
+	t.Run("discovers BYO KubeRay via cluster scan", func(t *testing.T) {
+		runner := fakeRunner{
+			"get deployments --all-namespaces --output=json": {
+				output: `{"items":[{"metadata":{"name":"kuberay-operator","namespace":"ray-system","labels":{"app.kubernetes.io/name":"kuberay-operator"}}}]}`,
+			},
+		}
+		ns, found, err := DiscoverExternalKubeRayNamespace(context.Background(), runner, "taugrid", "tau-system", "")
+		if err != nil || !found || ns != "ray-system" {
+			t.Fatalf("DiscoverExternalKubeRayNamespace() = (%q, %v, %v), want (ray-system, true, nil)", ns, found, err)
+		}
+	})
+
+	t.Run("ignores bundled TauGrid KubeRay in the same release", func(t *testing.T) {
+		runner := fakeRunner{
+			"get deployments --all-namespaces --output=json": {
+				output: `{"items":[{"metadata":{"name":"taugrid-kuberay-operator","namespace":"tau-system","labels":{"app.kubernetes.io/instance":"taugrid","helm.sh/chart":"kuberay-operator-1.7.0"}}}]}`,
+			},
+		}
+		ns, found, err := DiscoverExternalKubeRayNamespace(context.Background(), runner, "taugrid", "tau-system", "")
+		if err != nil || found || ns != "" {
+			t.Fatalf("DiscoverExternalKubeRayNamespace() = (%q, %v, %v), want empty", ns, found, err)
+		}
+	})
+}
+
+func TestCheckBYOKubeRayValidation(t *testing.T) {
+	validRayCRDs := `{"items":[
+		{"metadata":{"name":"rayclusters.ray.io"},"spec":{"versions":[{"name":"v1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+		{"metadata":{"name":"rayjobs.ray.io"},"spec":{"versions":[{"name":"v1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+		{"metadata":{"name":"rayservices.ray.io"},"spec":{"versions":[{"name":"v1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}
+	]}`
+
+	t.Run("healthy auto-discovered BYO KubeRay passes", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get deployments --all-namespaces --output=json"] = fakeResponse{
+			output: `{"items":[{"metadata":{"name":"kuberay-operator","namespace":"ray-system","generation":1,"labels":{"app.kubernetes.io/name":"kuberay-operator"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}]}`,
+		}
+		runner["get crd rayclusters.ray.io rayjobs.ray.io rayservices.ray.io --ignore-not-found --output=json"] = fakeResponse{
+			output: validRayCRDs,
+		}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue, ComponentKubeRay}
+
+		report := Check(context.Background(), runner, opts)
+		if !report.Ready() {
+			t.Fatalf("BYO KubeRay report not ready:\n%s", report.Summary())
+		}
+		if !strings.Contains(report.Summary(), "BYO KubeRay Deployment ray-system/kuberay-operator is available (1/1)") {
+			t.Fatalf("summary missing BYO KubeRay pass:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("missing v1 ray.io CRD fails", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get deployments --namespace ray-system --output=json"] = fakeResponse{
+			output: `{"items":[{"metadata":{"name":"kuberay-operator","namespace":"ray-system","generation":1,"labels":{"app.kubernetes.io/name":"kuberay-operator"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}]}`,
+		}
+		runner["get crd rayclusters.ray.io rayjobs.ray.io rayservices.ray.io --ignore-not-found --output=json"] = fakeResponse{
+			output: `{"items":[{"metadata":{"name":"rayjobs.ray.io"},"spec":{"versions":[{"name":"v1alpha1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}]}`,
+		}
+		opts := testOptions()
+		opts.KubeRayNamespace = "ray-system"
+		opts.DisabledComponents = []Component{ComponentKueue, ComponentKubeRay}
+
+		report := Check(context.Background(), runner, opts)
+		if report.Ready() || !strings.Contains(report.Summary(), "rayclusters.ray.io") {
+			t.Fatalf("missing ray.io CRDs were not reported:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("ray.io CRDs without operator fails", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get deployments --all-namespaces --output=json"] = fakeResponse{output: `{"items":[]}`}
+		runner["get crd rayclusters.ray.io rayjobs.ray.io rayservices.ray.io --ignore-not-found --output=json"] = fakeResponse{
+			output: validRayCRDs,
+		}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue, ComponentKubeRay}
+
+		report := Check(context.Background(), runner, opts)
+		if report.Ready() || !strings.Contains(report.Summary(), "no BYO KubeRay operator Deployment was found") {
+			t.Fatalf("orphaned ray.io CRDs without operator did not fail:\n%s", report.Summary())
+		}
+	})
+}

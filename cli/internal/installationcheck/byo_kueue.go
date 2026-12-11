@@ -5,6 +5,7 @@ package installationcheck
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -45,10 +46,6 @@ type crdDoc struct {
 	Status struct {
 		Conditions []conditionDoc `json:"conditions"`
 	} `json:"status"`
-}
-
-type crdListDoc struct {
-	Items []crdDoc `json:"items"`
 }
 
 type configMapListDoc struct {
@@ -169,7 +166,7 @@ func checkBYOKueue(ctx context.Context, runner Runner, opts Options) Result {
 		return fail("Kueue", fmt.Sprintf("BYO Kueue in %s: %v", namespace, err))
 	}
 
-	requiredFrameworks := requiredKueueFrameworks(opts.DisabledComponents)
+	requiredFrameworks := requiredKueueFrameworks(opts)
 	if err := checkBYOKueueFrameworks(ctx, runner, namespace, requiredFrameworks); err != nil {
 		return fail("Kueue", fmt.Sprintf("BYO Kueue in %s: %v", namespace, err))
 	}
@@ -244,15 +241,44 @@ func isKueueControllerDeployment(deployment deploymentDoc) bool {
 	return strings.Contains(name, "kueue") && strings.Contains(name, "controller")
 }
 
-func checkBYOKueueCRDs(ctx context.Context, runner Runner) error {
-	var doc crdListDoc
-	args := append([]string{"get", "crd"}, requiredBYOKueueCRDs...)
+func getCRDList(ctx context.Context, runner Runner, names []string) ([]crdDoc, error) {
+	args := append([]string{"get", "crd"}, names...)
 	args = append(args, "--ignore-not-found", "--output=json")
-	if err := getJSON(ctx, runner, args, &doc); err != nil {
+	output, err := runner.Raw(ctx, args, nil)
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(output)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var doc struct {
+		Kind  string   `json:"kind"`
+		Items []crdDoc `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return nil, fmt.Errorf("decode kubectl output for %q: %w", strings.Join(args, " "), err)
+	}
+	if doc.Kind == "CustomResourceDefinition" {
+		var single crdDoc
+		if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
+			return nil, fmt.Errorf("decode kubectl output for %q: %w", strings.Join(args, " "), err)
+		}
+		if single.Metadata.Name == "" {
+			return nil, nil
+		}
+		return []crdDoc{single}, nil
+	}
+	return doc.Items, nil
+}
+
+func checkBYOKueueCRDs(ctx context.Context, runner Runner) error {
+	items, err := getCRDList(ctx, runner, requiredBYOKueueCRDs)
+	if err != nil {
 		return fmt.Errorf("inspect Kueue CRDs: %w", err)
 	}
-	byName := make(map[string]crdDoc, len(doc.Items))
-	for _, crd := range doc.Items {
+	byName := make(map[string]crdDoc, len(items))
+	for _, crd := range items {
 		byName[crd.Metadata.Name] = crd
 	}
 	var missing []string
@@ -288,9 +314,9 @@ func checkBYOKueueCRDs(ctx context.Context, runner Runner) error {
 	return nil
 }
 
-func requiredKueueFrameworks(disabled []Component) []string {
+func requiredKueueFrameworks(opts Options) []string {
 	frameworks := append([]string(nil), coreRequiredBYOKueueFrameworks...)
-	if !slices.Contains(disabled, ComponentKubeRay) {
+	if !slices.Contains(opts.DisabledComponents, ComponentKubeRay) || strings.TrimSpace(opts.KubeRayNamespace) != "" {
 		frameworks = append(frameworks, rayRequiredBYOKueueFrameworks...)
 	}
 	sort.Strings(frameworks)

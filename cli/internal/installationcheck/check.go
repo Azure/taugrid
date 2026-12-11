@@ -34,6 +34,7 @@ type Options struct {
 	Release            string
 	SystemNamespace    string
 	KueueNamespace     string
+	KubeRayNamespace   string
 	Timeout            time.Duration
 	PollInterval       time.Duration
 	QueryTimeout       time.Duration
@@ -229,6 +230,8 @@ func Check(ctx context.Context, runner Runner, opts Options) Report {
 		switch {
 		case component.name == ComponentKueue && slices.Contains(opts.DisabledComponents, ComponentKueue):
 			results = append(results, checkBYOKueue(ctx, runner, opts))
+		case component.name == ComponentKubeRay && slices.Contains(opts.DisabledComponents, ComponentKubeRay):
+			results = append(results, checkBYOKubeRay(ctx, runner, opts))
 		case slices.Contains(opts.DisabledComponents, component.name):
 			results = append(results, skip(name, fmt.Sprintf("components.%s.enabled is false in the Helm release", component.valuesKey)))
 		case listErr != nil:

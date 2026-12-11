@@ -286,6 +286,65 @@ func TestClusterInstallRespectsExplicitBundledKueueOverride(t *testing.T) {
 	}
 }
 
+type byoKubeRayDetectRunner struct{}
+
+func (byoKubeRayDetectRunner) Raw(_ context.Context, args []string, _ []byte) (string, error) {
+	if strings.Join(args, " ") == "get deployments --all-namespaces --output=json" {
+		return `{"items":[{"metadata":{"name":"kuberay-operator","namespace":"ray-system","labels":{"app.kubernetes.io/name":"kuberay-operator"}}}]}`, nil
+	}
+	return `{"items":[]}`, nil
+}
+
+func TestClusterInstallAutoDiscoversBYOKubeRay(t *testing.T) {
+	stubForceConflicts(t, false)
+	var calls [][]string
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	})
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return byoKubeRayDetectRunner{}
+	}
+	var gotOpts installationcheck.Options
+	waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+		gotOpts = opts
+		return readyInstallationReport(), nil
+	}
+
+	out, err := runCluster(t, "install")
+	if err != nil {
+		t.Fatalf("install with auto-discovered BYO KubeRay errored: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Detected existing BYO KubeRay operator in namespace ray-system") {
+		t.Fatalf("install output missing BYO KubeRay auto-discovery message:\n%s", out)
+	}
+	if len(calls) != 2 || !containsArgPair(calls[1], "--set", "components.kuberayOperator.enabled=false") {
+		t.Fatalf("expected bundled KubeRay disabled automatically, calls=%#v", calls)
+	}
+	if gotOpts.KubeRayNamespace != "ray-system" {
+		t.Fatalf("KubeRayNamespace = %q, want ray-system", gotOpts.KubeRayNamespace)
+	}
+}
+
+func TestClusterInstallRespectsExplicitBundledKubeRayOverride(t *testing.T) {
+	stubForceConflicts(t, false)
+	var calls [][]string
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	})
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return byoKubeRayDetectRunner{}
+	}
+
+	if _, err := runCluster(t, "install", "--byo-kuberay=false"); err != nil {
+		t.Fatalf("install with --byo-kuberay=false errored: %v", err)
+	}
+	if len(calls) != 2 || containsArgPair(calls[1], "--set", "components.kuberayOperator.enabled=false") {
+		t.Fatalf("explicit --byo-kuberay=false should not disable bundled KubeRay, calls=%#v", calls)
+	}
+}
+
 func TestClusterInstallExistingReleaseSkipsBootstrap(t *testing.T) {
 	original := runHelmCommand
 	var upgrades int
