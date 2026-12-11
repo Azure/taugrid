@@ -20,6 +20,8 @@ import (
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
 	"github.com/Azure/taugrid/cli/internal/payload"
 	"github.com/Azure/taugrid/cli/internal/raylogoffload"
+	"github.com/Azure/taugrid/cli/internal/storage"
+	"github.com/Azure/taugrid/core/envspec"
 	"github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/topology"
@@ -4534,5 +4536,504 @@ func TestWorkloadTemplatesPutUserSiteBinOnPath(t *testing.T) {
 			t.Errorf("%s: --user fallback does not add the user base bin dir to PATH, "+
 				"so console scripts such as torchrun are installed but not runnable", name)
 		}
+	}
+}
+
+func singleEnvEntry(t *testing.T, label string, container map[string]any, name string) map[string]any {
+	t.Helper()
+	env, ok := container["env"].([]any)
+	if !ok {
+		t.Fatalf("%s: env missing: %+v", label, container)
+	}
+	var matched map[string]any
+	count := 0
+	for _, item := range env {
+		entry, ok := item.(map[string]any)
+		if ok && entry["name"] == name {
+			matched = entry
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("%s: env %s appeared %d times, want 1 in %+v", label, name, count, env)
+	}
+	return matched
+}
+
+func assertUniqueEnvVar(t *testing.T, label string, container map[string]any, name, value string) {
+	t.Helper()
+	entry := singleEnvEntry(t, label, container, name)
+	if entry["value"] != value {
+		t.Fatalf("%s: env %s=%v, want %s", label, name, entry["value"], value)
+	}
+}
+
+func assertSecretEnvVar(t *testing.T, label string, container map[string]any, name, secretName, secretKey string) {
+	t.Helper()
+	entry := singleEnvEntry(t, label, container, name)
+	if gotName := dig(entry, "valueFrom", "secretKeyRef", "name"); gotName != secretName {
+		t.Fatalf("%s: env %s secretKeyRef.name=%v, want %s", label, name, gotName, secretName)
+	}
+	if gotKey := dig(entry, "valueFrom", "secretKeyRef", "key"); gotKey != secretKey {
+		t.Fatalf("%s: env %s secretKeyRef.key=%v, want %s", label, name, gotKey, secretKey)
+	}
+}
+
+func assertContainerHotMountAndStorageEnv(t *testing.T, label string, podSpec any, container map[string]any) {
+	t.Helper()
+	for name, value := range storage.RuntimeEnv() {
+		assertUniqueEnvVar(t, label, container, name, value)
+	}
+	mounts, ok := container["volumeMounts"].([]any)
+	if !ok {
+		t.Fatalf("%s: volumeMounts missing: %+v", label, container)
+	}
+	foundMount := false
+	for _, raw := range mounts {
+		entry, ok := raw.(map[string]any)
+		if ok && entry["name"] == "tau-hot" {
+			if entry["mountPath"] != storage.HotRoot {
+				t.Fatalf("%s: tau-hot mountPath=%v, want %s", label, entry["mountPath"], storage.HotRoot)
+			}
+			foundMount = true
+			break
+		}
+	}
+	if !foundMount {
+		t.Fatalf("%s: volumeMounts missing tau-hot: %+v", label, mounts)
+	}
+	volumes, ok := dig(podSpec, "volumes").([]any)
+	if !ok {
+		t.Fatalf("%s: pod volumes missing: %+v", label, podSpec)
+	}
+	for _, raw := range volumes {
+		entry, ok := raw.(map[string]any)
+		if ok && entry["name"] == "tau-hot" {
+			emptyDir, ok := entry["emptyDir"].(map[string]any)
+			if !ok {
+				t.Fatalf("%s: tau-hot volume is not an emptyDir: %+v", label, entry)
+			}
+			if len(emptyDir) != 0 {
+				t.Fatalf("%s: tau-hot emptyDir = %+v, want empty map", label, emptyDir)
+			}
+			return
+		}
+	}
+	t.Fatalf("%s: pod volumes missing tau-hot: %+v", label, volumes)
+}
+
+func TestRenderCPURayJobMountsHotVolumeAndStorageEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "without data pvc",
+			raw: []byte(`
+schema_version: 1
+name: cpu-hot-nopvc
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+`),
+		},
+		{
+			name: "with data pvc",
+			raw: []byte(`
+schema_version: 1
+name: cpu-hot-pvc
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+storage:
+  data_pvc: research-data
+`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := Render(RenderOptions{
+				Manifest:         m,
+				ManifestRaw:      tc.raw,
+				ManifestFilename: "cpu-hot.yaml",
+				Namespace:        "ray",
+				WorkloadKind:     WorkloadKindRayJob,
+				MainScript:       []byte("# trainer\n"),
+			})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			rj := unmarshalLast(t, out)
+			headPodSpec := dig(rj, "spec", "rayClusterSpec", "headGroupSpec", "template", "spec")
+			workerPodSpec := dig(rj, "spec", "rayClusterSpec", "workerGroupSpecs", 0, "template", "spec")
+			assertContainerHotMountAndStorageEnv(t, "cpu rayjob head", headPodSpec, rayJobHeadContainer(t, rj))
+			assertContainerHotMountAndStorageEnv(t, "cpu rayjob worker", workerPodSpec, rayJobWorkerContainer(t, rj))
+		})
+	}
+}
+
+func TestCPURayTemplateDoesNotHardcodeStorageRuntimeEnv(t *testing.T) {
+	raw, err := assets.ReadFile("assets/managed-workflow-rayjob-cpu.yaml.tmpl")
+	if err != nil {
+		t.Fatalf("read managed-workflow-rayjob-cpu.yaml.tmpl: %v", err)
+	}
+	body := string(raw)
+	for name := range storage.RuntimeEnv() {
+		if strings.Contains(body, name) {
+			t.Fatalf("managed-workflow-rayjob-cpu.yaml.tmpl hard-codes %s instead of populating from storage.RuntimeEnv()", name)
+		}
+	}
+}
+
+func TestRenderCPURayJobStorageEnvAllowsUserOverrides(t *testing.T) {
+	raw := []byte(`
+schema_version: 1
+name: cpu-env-override
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+  env:
+    - name: TAU_HOT_DIR
+      value: /custom-hot
+    - name: TAU_CHECKPOINTS_DIR
+      value: /custom-hot/checkpoints
+    - name: WANDB_MODE
+      value: offline
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-secret
+          key: token
+`)
+	m, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	out, err := Render(RenderOptions{
+		Manifest:         m,
+		ManifestRaw:      raw,
+		ManifestFilename: "cpu-env-override.yaml",
+		Namespace:        "ray",
+		WorkloadKind:     WorkloadKindRayJob,
+		MainScript:       []byte("# trainer\n"),
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	rj := unmarshalLast(t, out)
+	expected := storage.RuntimeEnv()
+	expected["TAU_HOT_DIR"] = "/custom-hot"
+	expected["TAU_CHECKPOINTS_DIR"] = "/custom-hot/checkpoints"
+	expected["WANDB_MODE"] = "offline"
+
+	for label, container := range map[string]map[string]any{
+		"cpu rayjob head":   rayJobHeadContainer(t, rj),
+		"cpu rayjob worker": rayJobWorkerContainer(t, rj),
+	} {
+		for name, value := range expected {
+			assertUniqueEnvVar(t, label, container, name, value)
+		}
+		assertSecretEnvVar(t, label, container, "HF_TOKEN", "hf-secret", "token")
+	}
+}
+
+func TestRenderNonCPUTemplatesDoNotDuplicateStorageRuntimeEnv(t *testing.T) {
+	cases := []struct {
+		name               string
+		kind               string
+		upstreamCheckpoint string
+		raw                []byte
+		containers         func(t *testing.T, doc map[string]any) map[string]map[string]any
+	}{
+		{
+			name: "job",
+			kind: WorkloadKindJob,
+			raw: []byte(`
+schema_version: 1
+name: gpu-job-env
+compute:
+  gpus: 1
+runtime:
+  pip:
+    - torch==2.4.0
+`),
+			containers: func(t *testing.T, doc map[string]any) map[string]map[string]any {
+				t.Helper()
+				c, ok := dig(doc, "spec", "template", "spec", "containers", 0).(map[string]any)
+				if !ok {
+					t.Fatalf("job container missing")
+				}
+				return map[string]map[string]any{"job trainer": c}
+			},
+		},
+		{
+			name: "gpu rayjob",
+			kind: WorkloadKindRayJob,
+			raw: []byte(`
+schema_version: 1
+name: gpu-ray-env
+compute:
+  gpus: 1
+runtime:
+  pip:
+    - torch==2.4.0
+`),
+			containers: func(t *testing.T, doc map[string]any) map[string]map[string]any {
+				t.Helper()
+				return map[string]map[string]any{
+					"gpu rayjob head":   rayJobHeadContainer(t, doc),
+					"gpu rayjob worker": rayJobWorkerContainer(t, doc),
+				}
+			},
+		},
+		{
+			name:               "eval rayjob",
+			kind:               WorkloadKindRayJobEval,
+			upstreamCheckpoint: "/data/checkpoints/train/last.safetensors",
+			raw: []byte(`
+schema_version: 1
+name: eval-ray-env
+compute:
+  gpus: 1
+eval:
+  cpu_workers: 2
+runtime:
+  pip:
+    - torch==2.4.0
+`),
+			containers: func(t *testing.T, doc map[string]any) map[string]map[string]any {
+				t.Helper()
+				gpuWorker, ok := dig(doc, "spec", "rayClusterSpec", "workerGroupSpecs", 0, "template", "spec", "containers", 0).(map[string]any)
+				if !ok {
+					t.Fatalf("eval gpu worker container missing")
+				}
+				cpuWorker, ok := dig(doc, "spec", "rayClusterSpec", "workerGroupSpecs", 1, "template", "spec", "containers", 0).(map[string]any)
+				if !ok {
+					t.Fatalf("eval cpu worker container missing")
+				}
+				return map[string]map[string]any{
+					"eval rayjob head":       rayJobHeadContainer(t, doc),
+					"eval rayjob gpu worker": gpuWorker,
+					"eval rayjob cpu worker": cpuWorker,
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := Render(RenderOptions{
+				Manifest:           m,
+				ManifestRaw:        tc.raw,
+				ManifestFilename:   tc.name + ".yaml",
+				Namespace:          "ray",
+				WorkloadKind:       tc.kind,
+				UpstreamCheckpoint: tc.upstreamCheckpoint,
+				MainScript:         []byte("# trainer\n"),
+			})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			doc := unmarshalLast(t, out)
+			for label, container := range tc.containers(t, doc) {
+				for name, value := range storage.RuntimeEnv() {
+					assertUniqueEnvVar(t, label, container, name, value)
+				}
+			}
+		})
+	}
+}
+
+func envVarIndex(t *testing.T, label string, container map[string]any, name string) int {
+	t.Helper()
+	singleEnvEntry(t, label, container, name)
+	env := container["env"].([]any)
+	for i, item := range env {
+		entry, ok := item.(map[string]any)
+		if ok && entry["name"] == name {
+			return i
+		}
+	}
+	t.Fatalf("%s: env %s index missing", label, name)
+	return -1
+}
+
+func assertEnvOrder(t *testing.T, label string, container map[string]any, before, after string) {
+	t.Helper()
+	beforeIdx := envVarIndex(t, label, container, before)
+	afterIdx := envVarIndex(t, label, container, after)
+	if beforeIdx >= afterIdx {
+		t.Fatalf("%s: expected %s (index %d) before %s (index %d)", label, before, beforeIdx, after, afterIdx)
+	}
+}
+
+func TestRenderCPURayJobOrdersStorageDefaultsBeforeDependentEnvRefs(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       []byte
+		overrides map[string]string
+		order     [][2]string
+	}{
+		{
+			name: "default storage paths",
+			raw: []byte(`
+schema_version: 1
+name: cpu-dep-env
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+  env:
+    - name: FINEWEB_DATASET_URIS
+      value: "$(TAU_DATA_DIR)/corpus/shard.bin"
+    - name: CACHE_DIR
+      value: "$(TAU_HOT_DIR)/cache"
+    - name: CHAINED_PATH
+      value: "$(FINEWEB_DATASET_URIS).idx"
+`),
+			overrides: map[string]string{
+				"FINEWEB_DATASET_URIS": "$(TAU_DATA_DIR)/corpus/shard.bin",
+				"CACHE_DIR":            "$(TAU_HOT_DIR)/cache",
+				"CHAINED_PATH":         "$(FINEWEB_DATASET_URIS).idx",
+			},
+			order: [][2]string{
+				{"TAU_DATA_DIR", "FINEWEB_DATASET_URIS"},
+				{"TAU_HOT_DIR", "CACHE_DIR"},
+				{"FINEWEB_DATASET_URIS", "CHAINED_PATH"},
+			},
+		},
+		{
+			name: "overridden storage paths",
+			raw: []byte(`
+schema_version: 1
+name: cpu-dep-override
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+  env:
+    - name: FINEWEB_DATASET_URIS
+      value: "$(TAU_DATA_DIR)/corpus/shard.bin"
+    - name: TAU_DATA_DIR
+      value: /custom-data
+    - name: TAU_CHECKPOINTS_DIR
+      value: "$(TAU_HOT_DIR)/custom-ckpt"
+`),
+			overrides: map[string]string{
+				"TAU_DATA_DIR":         "/custom-data",
+				"TAU_CHECKPOINTS_DIR":  "$(TAU_HOT_DIR)/custom-ckpt",
+				"FINEWEB_DATASET_URIS": "$(TAU_DATA_DIR)/corpus/shard.bin",
+			},
+			order: [][2]string{
+				{"TAU_DATA_DIR", "FINEWEB_DATASET_URIS"},
+				{"TAU_HOT_DIR", "TAU_CHECKPOINTS_DIR"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			out, err := Render(RenderOptions{
+				Manifest:         m,
+				ManifestRaw:      tc.raw,
+				ManifestFilename: tc.name + ".yaml",
+				Namespace:        "ray",
+				WorkloadKind:     WorkloadKindRayJob,
+				MainScript:       []byte("# trainer\n"),
+			})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			rj := unmarshalLast(t, out)
+			expected := storage.RuntimeEnv()
+			for k, v := range tc.overrides {
+				expected[k] = v
+			}
+			for label, container := range map[string]map[string]any{
+				"cpu rayjob head":   rayJobHeadContainer(t, rj),
+				"cpu rayjob worker": rayJobWorkerContainer(t, rj),
+			} {
+				for name, value := range expected {
+					assertUniqueEnvVar(t, label, container, name, value)
+				}
+				for _, pair := range tc.order {
+					assertEnvOrder(t, label, container, pair[0], pair[1])
+				}
+			}
+		})
+	}
+}
+
+func TestOrderEnvVarsHandlesEscapesCyclesAndNonPriorityChains(t *testing.T) {
+	input := []envspec.Var{
+		{Name: "BROKEN", Value: "$(UNCLOSED"},
+		{Name: "CYCLE_A", Value: "$(CYCLE_B)"},
+		{Name: "CYCLE_B", Value: "$(CYCLE_A)"},
+		{Name: "DOWNSTREAM", Value: "$(TAU_HOT_DIR)/ds"},
+		{Name: "EXT", Value: "$(UNKNOWN_POD_VAR)/y"},
+		{Name: "LITERAL_ESCAPED", Value: "$$(TAU_DATA_DIR)/ok"},
+		{Name: "NVME_BASE", Value: "/local-nvme"},
+		{Name: "SELF", Value: "$(SELF)/x"},
+		{Name: "TAU_DATA_DIR", Value: "/data"},
+		{Name: "TAU_HOT_DIR", Value: "$(NVME_BASE)/hot"},
+	}
+
+	ordered := orderEnvVars(input, storage.RuntimeEnv())
+	if len(ordered) != len(input) {
+		t.Fatalf("orderEnvVars len = %d, want %d", len(ordered), len(input))
+	}
+
+	pos := make(map[string]int, len(ordered))
+	got := make(map[string]string, len(ordered))
+	for i, v := range ordered {
+		if _, dup := pos[v.Name]; dup {
+			t.Fatalf("duplicate env %q in ordered output", v.Name)
+		}
+		pos[v.Name] = i
+		got[v.Name] = v.Value
+	}
+	for _, v := range input {
+		if got[v.Name] != v.Value {
+			t.Fatalf("env %s value = %q, want %q", v.Name, got[v.Name], v.Value)
+		}
+	}
+	if pos["NVME_BASE"] >= pos["TAU_HOT_DIR"] || pos["TAU_HOT_DIR"] >= pos["DOWNSTREAM"] {
+		t.Fatalf("unexpected dependency chain order: NVME_BASE=%d TAU_HOT_DIR=%d DOWNSTREAM=%d",
+			pos["NVME_BASE"], pos["TAU_HOT_DIR"], pos["DOWNSTREAM"])
+	}
+	if pos["TAU_DATA_DIR"] >= pos["LITERAL_ESCAPED"] {
+		t.Fatalf("expected priority key TAU_DATA_DIR (%d) before LITERAL_ESCAPED (%d)",
+			pos["TAU_DATA_DIR"], pos["LITERAL_ESCAPED"])
 	}
 }

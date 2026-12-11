@@ -15,6 +15,7 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/manifest"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -1666,5 +1667,120 @@ runtime:
 	_, stderr, err := runManagedWorkflowDispatch(t, o)
 	if err == nil || !strings.Contains(err.Error(), "a ServiceAccount is required") {
 		t.Fatalf("expected service-account error, got %v\nstderr:\n%s", err, stderr)
+	}
+}
+
+func TestManagedWorkflowSubmitCPURayJobDryRunIncludesHotVolumeAndEnv(t *testing.T) {
+	manifestPath := writeFinetuneManifest(t, `
+schema_version: 1
+name: cpu-ray-hot
+compute:
+  gpus: 0
+  workers: 2
+runtime:
+  image: mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0
+  pip:
+    - pyyaml
+`)
+	mainScript := writeMainScript(t)
+	o := defaultRunDispatchOptions()
+	o.file = manifestPath
+	o.mainScript = mainScript
+	o.dryRun = "client"
+	out, stderr, err := runManagedWorkflowDispatch(t, o)
+	if err != nil {
+		t.Fatalf("managed cpu ray dry-run: %v\nstderr:\n%s", err, stderr)
+	}
+	var doc map[string]any
+	dec := yaml.NewDecoder(strings.NewReader(out))
+	for {
+		var candidate map[string]any
+		if decErr := dec.Decode(&candidate); decErr != nil {
+			break
+		}
+		if candidate["kind"] == "RayJob" {
+			doc = candidate
+			break
+		}
+	}
+	if doc == nil {
+		t.Fatalf("dry-run output missing RayJob document:\n%s", out)
+	}
+	spec, _ := doc["spec"].(map[string]any)
+	rayCluster, _ := spec["rayClusterSpec"].(map[string]any)
+	headGroup, _ := rayCluster["headGroupSpec"].(map[string]any)
+	headTmpl, _ := headGroup["template"].(map[string]any)
+	headSpec, _ := headTmpl["spec"].(map[string]any)
+	workerGroups, _ := rayCluster["workerGroupSpecs"].([]any)
+	if len(workerGroups) != 1 {
+		t.Fatalf("expected 1 workerGroupSpec, got %d", len(workerGroups))
+	}
+	workerGroup, _ := workerGroups[0].(map[string]any)
+	workerTmpl, _ := workerGroup["template"].(map[string]any)
+	workerSpec, _ := workerTmpl["spec"].(map[string]any)
+	for label, podSpec := range map[string]any{
+		"head":   headSpec,
+		"worker": workerSpec,
+	} {
+		podMap, _ := podSpec.(map[string]any)
+		volumes, _ := podMap["volumes"].([]any)
+		hasHotVolume := false
+		for _, raw := range volumes {
+			vol, ok := raw.(map[string]any)
+			if ok && vol["name"] == "tau-hot" {
+				emptyDir, ok := vol["emptyDir"].(map[string]any)
+				if !ok || len(emptyDir) != 0 {
+					t.Fatalf("%s pod tau-hot volume = %+v, want emptyDir: {}", label, vol)
+				}
+				hasHotVolume = true
+				break
+			}
+		}
+		if !hasHotVolume {
+			t.Fatalf("%s pod missing tau-hot volume: %+v", label, volumes)
+		}
+
+		containers, _ := podMap["containers"].([]any)
+		if len(containers) == 0 {
+			t.Fatalf("%s pod missing containers", label)
+		}
+		container, _ := containers[0].(map[string]any)
+		mounts, _ := container["volumeMounts"].([]any)
+		hasHotMount := false
+		for _, raw := range mounts {
+			mount, ok := raw.(map[string]any)
+			if ok && mount["name"] == "tau-hot" {
+				if mount["mountPath"] != storage.HotRoot {
+					t.Fatalf("%s tau-hot mountPath = %v, want %s", label, mount["mountPath"], storage.HotRoot)
+				}
+				hasHotMount = true
+				break
+			}
+		}
+		if !hasHotMount {
+			t.Fatalf("%s container missing tau-hot mount: %+v", label, mounts)
+		}
+
+		envList, _ := container["env"].([]any)
+		envValues := map[string]string{}
+		envCounts := map[string]int{}
+		for _, raw := range envList {
+			entry, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := entry["name"].(string)
+			val, _ := entry["value"].(string)
+			envCounts[name]++
+			envValues[name] = val
+		}
+		for name, want := range storage.RuntimeEnv() {
+			if envCounts[name] != 1 {
+				t.Fatalf("%s env %s appeared %d times, want 1", label, name, envCounts[name])
+			}
+			if envValues[name] != want {
+				t.Fatalf("%s env %s = %q, want %q", label, name, envValues[name], want)
+			}
+		}
 	}
 }
