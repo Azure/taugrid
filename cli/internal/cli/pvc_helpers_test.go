@@ -919,6 +919,7 @@ func TestExtractTarStreamExtractsFilesDirsAndModes(t *testing.T) {
 		{hdr: tar.Header{Name: "./metrics.json", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte(`{"loss":0.5}`)},
 		{hdr: tar.Header{Name: "./nested/weights.bin", Typeflag: tar.TypeReg, Mode: 0o600}, body: binPayload},
 		{hdr: tar.Header{Name: "./scripts/run.sh", Typeflag: tar.TypeReg, Mode: 0o4755}, body: []byte("#!/bin/sh\necho hi\n")},
+		{hdr: tar.Header{Name: "./foo..bar/model..v1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v1")},
 		{hdr: tar.Header{Name: "./empty/", Typeflag: tar.TypeDir, Mode: 0o755}},
 	})
 	dest := filepath.Join(t.TempDir(), "out")
@@ -926,13 +927,17 @@ func TestExtractTarStreamExtractsFilesDirsAndModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("extractTarStream: %v", err)
 	}
-	wantBytes := int64(len(`{"loss":0.5}`) + len(binPayload) + len("#!/bin/sh\necho hi\n"))
-	if files != 3 || total != wantBytes {
-		t.Fatalf("got (%d files, %d bytes), want (3, %d)", files, total, wantBytes)
+	wantBytes := int64(len(`{"loss":0.5}`) + len(binPayload) + len("#!/bin/sh\necho hi\n") + len("v1"))
+	if files != 4 || total != wantBytes {
+		t.Fatalf("got (%d files, %d bytes), want (4, %d)", files, total, wantBytes)
 	}
 	gotBin, err := os.ReadFile(filepath.Join(dest, "nested", "weights.bin"))
 	if err != nil || !bytes.Equal(gotBin, binPayload) {
 		t.Fatalf("weights.bin = %v, err=%v", gotBin, err)
+	}
+	gotDoubleDot, err := os.ReadFile(filepath.Join(dest, "foo..bar", "model..v1.bin"))
+	if err != nil || string(gotDoubleDot) != "v1" {
+		t.Fatalf("model..v1.bin = %q, err=%v", gotDoubleDot, err)
 	}
 	if fi, err := os.Stat(filepath.Join(dest, "empty")); err != nil || !fi.IsDir() {
 		t.Fatalf("empty dir stat = %v, err=%v", fi, err)
@@ -952,22 +957,35 @@ func TestExtractTarStreamRejectsUnsafeEntries(t *testing.T) {
 		name  string
 		entry tarTestEntry
 	}{
+		{name: "empty", entry: tarTestEntry{hdr: tar.Header{Name: "", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
 		{name: "absolute", entry: tarTestEntry{hdr: tar.Header{Name: "/etc/passwd", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "dotdot-only", entry: tarTestEntry{hdr: tar.Header{Name: "..", Typeflag: tar.TypeDir, Mode: 0o755}}},
 		{name: "dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "dot-slash-dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "./../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "mid-dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "sub/../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "trailing-dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "sub/..", Typeflag: tar.TypeDir, Mode: 0o755}}},
 		{name: "nested-dotdot", entry: tarTestEntry{hdr: tar.Header{Name: "sub/../../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
 		{name: "backslash", entry: tarTestEntry{hdr: tar.Header{Name: `sub\file.txt`, Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
 		{name: "symlink", entry: tarTestEntry{hdr: tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}}},
+		{name: "symlink-relative-escape", entry: tarTestEntry{hdr: tar.Header{Name: "rel-link", Typeflag: tar.TypeSymlink, Linkname: "../escape.txt"}}},
+		{name: "symlink-internal", entry: tarTestEntry{hdr: tar.Header{Name: "in-link", Typeflag: tar.TypeSymlink, Linkname: "metrics.json"}}},
 		{name: "hardlink", entry: tarTestEntry{hdr: tar.Header{Name: "hard", Typeflag: tar.TypeLink, Linkname: "other"}}},
 		{name: "fifo", entry: tarTestEntry{hdr: tar.Header{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0o644}}},
 		{name: "char-device", entry: tarTestEntry{hdr: tar.Header{Name: "dev", Typeflag: tar.TypeChar, Mode: 0o644}}},
 		{name: "block-device", entry: tarTestEntry{hdr: tar.Header{Name: "blk", Typeflag: tar.TypeBlock, Mode: 0o644}}},
 		{name: "dot-reg", entry: tarTestEntry{hdr: tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
+		{name: "dot-slash-dot-reg", entry: tarTestEntry{hdr: tar.Header{Name: "./.", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("x")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dest := filepath.Join(parent, "dest")
 			archive := makeTarArchive(t, []tarTestEntry{tc.entry})
-			if _, _, err := extractTarStream(bytes.NewReader(archive), filepath.Join(t.TempDir(), "dest")); err == nil {
+			if _, _, err := extractTarStream(bytes.NewReader(archive), dest); err == nil {
 				t.Fatalf("expected error for %s entry", tc.name)
+			}
+			if _, err := os.Lstat(filepath.Join(parent, "escape.txt")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("entry %s escaped destination: err=%v", tc.name, err)
 			}
 		})
 	}
@@ -1003,6 +1021,25 @@ func TestExtractTarStreamRejectsPreExistingSymlinksInDest(t *testing.T) {
 	}
 	if _, _, err := extractTarStream(bytes.NewReader(archive), destWithDirLink); err == nil {
 		t.Fatal("expected error when intermediate directory is a symlink")
+	}
+
+	destWithInternalDirLink := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(destWithInternalDirLink, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(destWithInternalDirLink, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStream(bytes.NewReader(archive), destWithInternalDirLink); err == nil {
+		t.Fatal("expected error when intermediate directory is an internal symlink")
+	}
+
+	destWithDanglingDirLink := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "missing"), filepath.Join(destWithDanglingDirLink, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStream(bytes.NewReader(archive), destWithDanglingDirLink); err == nil {
+		t.Fatal("expected error when intermediate directory is a dangling symlink")
 	}
 
 	destWithFileLink := t.TempDir()

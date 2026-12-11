@@ -303,6 +303,13 @@ func extractTarStream(r io.Reader, dest string) (files int, total int64, err err
 	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
 		return 0, 0, err
 	}
+	root, err := os.OpenRoot(cleanDest)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -312,9 +319,16 @@ func extractTarStream(r io.Reader, dest string) (files int, total int64, err err
 		if err != nil {
 			return files, total, fmt.Errorf("read tar stream: %w", err)
 		}
-		rel := path.Clean(hdr.Name)
 		if hdr.Name == "" || strings.HasPrefix(hdr.Name, "/") || strings.ContainsAny(hdr.Name, "\\\x00") ||
 			filepath.IsAbs(hdr.Name) || filepath.VolumeName(hdr.Name) != "" || slices.Contains(strings.Split(hdr.Name, "/"), "..") {
+			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		rel := path.Clean(hdr.Name)
+		if !filepath.IsLocal(rel) {
+			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		nativeRel := filepath.FromSlash(rel)
+		if !filepath.IsLocal(nativeRel) {
 			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
 		}
 		if rel == "." && hdr.Typeflag == tar.TypeDir {
@@ -323,16 +337,21 @@ func extractTarStream(r io.Reader, dest string) (files int, total int64, err err
 		if rel == "." || (hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg) {
 			return files, total, fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
-		parts, cur := strings.Split(rel, "/"), cleanDest
+		parts := strings.Split(rel, "/")
+		cur := ""
 		for i, part := range parts {
-			cur = filepath.Join(cur, part)
+			if cur == "" {
+				cur = part
+			} else {
+				cur = filepath.Join(cur, part)
+			}
 			isFile := hdr.Typeflag == tar.TypeReg && i == len(parts)-1
-			if fi, err := os.Lstat(cur); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile) {
-				return files, total, fmt.Errorf("unsafe destination path %s", cur)
-			} else if err != nil && !os.IsNotExist(err) {
+			if fi, err := root.Lstat(cur); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile) {
+				return files, total, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return files, total, err
-			} else if os.IsNotExist(err) && !isFile {
-				if err := os.Mkdir(cur, 0o755); err != nil {
+			} else if errors.Is(err, os.ErrNotExist) && !isFile {
+				if err := root.Mkdir(cur, 0o755); err != nil {
 					return files, total, err
 				}
 			}
@@ -344,7 +363,7 @@ func extractTarStream(r io.Reader, dest string) (files int, total int64, err err
 		if hdr.Mode&0o111 != 0 {
 			mode = 0o755
 		}
-		f, err := os.OpenFile(cur, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		f, err := root.OpenFile(nativeRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 		if err != nil {
 			return files, total, err
 		}
