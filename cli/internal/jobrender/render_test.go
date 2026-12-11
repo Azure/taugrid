@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -3374,6 +3375,57 @@ func TestRender_CustomDshmVolumeNotOverwritten(t *testing.T) {
 	}
 	if dshmCount != 1 {
 		t.Fatalf("dshm volume count = %d, want 1", dshmCount)
+	}
+}
+
+func TestRender_CustomDevShmMountWithOtherVolumeNamePreserved(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mountPath string
+		shmSize   string
+	}{
+		{name: "default multi-gpu", mountPath: "/dev/shm"},
+		{name: "trailing slash", mountPath: "/dev/shm/"},
+		{name: "dot segment", mountPath: "/dev/shm/."},
+		{name: "double slash", mountPath: "//dev/shm"},
+		{name: "explicit shm_size", mountPath: "/dev/shm", shmSize: "64Gi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := renderedPodSpecForProfile(t, multiGPUProfile(8), Options{
+				Name:         "custom-shm-mount",
+				Namespace:    "tau",
+				Command:      []string{"python3", "train.py"},
+				ShmSize:      tc.shmSize,
+				Volumes:      []Volume{{Name: "shm", PVC: "shared-memory"}},
+				VolumeMounts: []VolumeMount{{Name: "shm", MountPath: tc.mountPath}},
+			})
+			if podVolume(pod, "dshm") != nil {
+				t.Fatalf("unexpected dshm volume added alongside custom /dev/shm mount: %+v", pod["volumes"])
+			}
+			shmVol := podVolume(pod, "shm")
+			if shmVol == nil {
+				t.Fatalf("custom shm volume missing: %+v", pod["volumes"])
+			}
+			pvc, ok := shmVol["persistentVolumeClaim"].(map[string]any)
+			if !ok || pvc["claimName"] != "shared-memory" {
+				t.Fatalf("custom shm volume = %+v, want PVC shared-memory", shmVol)
+			}
+			container := pod["containers"].([]any)[0].(map[string]any)
+			mounts := container["volumeMounts"].([]any)
+			shmMountCount := 0
+			for _, item := range mounts {
+				m := item.(map[string]any)
+				if mp, _ := m["mountPath"].(string); path.Clean(mp) == "/dev/shm" {
+					shmMountCount++
+					if m["name"] != "shm" || mp != tc.mountPath {
+						t.Fatalf("unexpected /dev/shm mount: %+v", m)
+					}
+				}
+			}
+			if shmMountCount != 1 {
+				t.Fatalf("/dev/shm mount count = %d, want 1 (mounts: %+v)", shmMountCount, mounts)
+			}
+		})
 	}
 }
 

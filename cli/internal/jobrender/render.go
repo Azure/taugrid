@@ -835,7 +835,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		container["workingDir"] = storage.DurableRoot
 	}
 
-	if (o.ShmSize != "" || gpu.Count > 1 || (o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1))) && !hasVolume(pod, "dshm") {
+	if (o.ShmSize != "" || gpu.Count > 1 || (o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1))) && !hasVolume(pod, "dshm") && !hasMountPath(container, "/dev/shm") {
 		shmSize := runconfig.DefaultShmSize
 		if o.RDMA.Enabled {
 			shmSize = runconfig.DefaultRDMAShmSize
@@ -1676,6 +1676,22 @@ func hasVolume(pod map[string]any, name string) bool {
 	for _, v := range vols {
 		if m, ok := v.(map[string]any); ok && m["name"] == name {
 			return true
+		}
+	}
+	return false
+}
+
+func hasMountPath(container map[string]any, mountPath string) bool {
+	mounts, ok := container["volumeMounts"].([]any)
+	if !ok {
+		return false
+	}
+	want := path.Clean(mountPath)
+	for _, item := range mounts {
+		if m, ok := item.(map[string]any); ok {
+			if p, ok := m["mountPath"].(string); ok && path.Clean(p) == want {
+				return true
+			}
 		}
 	}
 	return false
