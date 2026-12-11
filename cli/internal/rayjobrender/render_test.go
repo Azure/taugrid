@@ -2533,3 +2533,86 @@ func TestRenderRejectsCheckpointArtifactWithoutDurablePVC(t *testing.T) {
 		}
 	})
 }
+
+func dshmEmptyDir(t *testing.T, role string, pod map[string]any) map[string]any {
+	t.Helper()
+	for _, item := range pod["volumes"].([]any) {
+		v := item.(map[string]any)
+		if v["name"] == "dshm" {
+			return v["emptyDir"].(map[string]any)
+		}
+	}
+	t.Fatalf("%s pod has no dshm volume: %+v", role, pod["volumes"])
+	return nil
+}
+
+func TestRenderShmSizeOverridesDefaultOnHeadAndWorkers(t *testing.T) {
+	o := archiveOptions()
+	o.ShmSize = "64Gi"
+	for role, pod := range rayPodSpecs(t, renderWithArchive(t, o)) {
+		emptyDir := dshmEmptyDir(t, role, pod)
+		if emptyDir["medium"] != "Memory" {
+			t.Fatalf("%s dshm medium = %v, want Memory", role, emptyDir["medium"])
+		}
+		if emptyDir["sizeLimit"] != "64Gi" {
+			t.Fatalf("%s dshm sizeLimit = %v, want 64Gi", role, emptyDir["sizeLimit"])
+		}
+	}
+}
+
+func TestRenderShmSizeOverridesRDMADefaultAndPreservesIBLibs(t *testing.T) {
+	o := archiveOptions()
+	o.RDMA = runconfig.NormalizedRDMA{Enabled: true}
+	o.ShmSize = "96Gi"
+	for role, pod := range rayPodSpecs(t, renderWithArchive(t, o)) {
+		emptyDir := dshmEmptyDir(t, role, pod)
+		if emptyDir["sizeLimit"] != "96Gi" {
+			t.Fatalf("%s dshm sizeLimit = %v, want 96Gi", role, emptyDir["sizeLimit"])
+		}
+		if strings.HasPrefix(role, "worker/") {
+			hasIBLibs := false
+			for _, item := range pod["volumes"].([]any) {
+				if item.(map[string]any)["name"] == "ib-libs" {
+					hasIBLibs = true
+					break
+				}
+			}
+			if !hasIBLibs {
+				t.Fatalf("%s missing ib-libs volume when ShmSize overrides RDMA default", role)
+			}
+		}
+	}
+}
+
+func TestRenderDefaultShmSizeOnHeadAndWorkers(t *testing.T) {
+	for role, pod := range rayPodSpecs(t, renderWithArchive(t, archiveOptions())) {
+		if got := dshmEmptyDir(t, role, pod)["sizeLimit"]; got != runconfig.DefaultShmSize {
+			t.Fatalf("%s default dshm sizeLimit = %v, want %s", role, got, runconfig.DefaultShmSize)
+		}
+	}
+
+	rdmaOpts := archiveOptions()
+	rdmaOpts.RDMA = runconfig.NormalizedRDMA{Enabled: true}
+	for role, pod := range rayPodSpecs(t, renderWithArchive(t, rdmaOpts)) {
+		want := runconfig.DefaultShmSize
+		if strings.HasPrefix(role, "worker/") {
+			want = runconfig.DefaultRDMAShmSize
+		}
+		if got := dshmEmptyDir(t, role, pod)["sizeLimit"]; got != want {
+			t.Fatalf("%s RDMA default dshm sizeLimit = %v, want %s", role, got, want)
+		}
+	}
+}
+
+func TestRenderRejectsInvalidShmSize(t *testing.T) {
+	for _, value := range []string{"0", "0Gi", "-1Gi", "invalid"} {
+		t.Run(value, func(t *testing.T) {
+			o := archiveOptions()
+			o.ShmSize = value
+			_, err := Render(o)
+			if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+				t.Fatalf("Render(ShmSize=%q) error = %v, want runtime.shm_size error", value, err)
+			}
+		})
+	}
+}

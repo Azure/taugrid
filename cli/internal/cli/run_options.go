@@ -114,6 +114,7 @@ func (w dispatchWorkingDir) jobContainerPath() string {
 
 type runContainerRuntime struct {
 	image                 string
+	shmSize               string
 	env                   []string
 	envSecrets            []string
 	securityMode          string

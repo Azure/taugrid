@@ -57,6 +57,7 @@ type Options struct {
 	Source     *runconfig.Source
 
 	WorkingDir string
+	ShmSize    string
 
 	ScriptArgs []string
 
@@ -332,6 +333,9 @@ func (o Options) validate() error {
 		return err
 	}
 	if err := runconfig.ValidateContainerWorkingDir(o.WorkingDir); err != nil {
+		return err
+	}
+	if err := runconfig.ValidateShmSize(o.ShmSize); err != nil {
 		return err
 	}
 	if o.Source != nil && o.WorkingDir != "" {
@@ -831,10 +835,13 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		container["workingDir"] = storage.DurableRoot
 	}
 
-	if o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1) && !hasVolume(pod, "dshm") {
-		shmSize := "16Gi"
+	if (o.ShmSize != "" || gpu.Count > 1 || (o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1))) && !hasVolume(pod, "dshm") {
+		shmSize := runconfig.DefaultShmSize
 		if o.RDMA.Enabled {
 			shmSize = runconfig.DefaultRDMAShmSize
+		}
+		if o.ShmSize != "" {
+			shmSize = o.ShmSize
 		}
 		shmVol := map[string]any{
 			"name":     "dshm",
