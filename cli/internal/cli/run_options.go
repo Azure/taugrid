@@ -154,8 +154,21 @@ type runStorageInput struct {
 type runResourceLimits struct {
 	cpuRequest    string
 	memoryRequest string
+	cpuPerGPU     string
+	memoryPerGPU  string
 	cpuLimit      string
 	memoryLimit   string
+}
+
+func (r runResourceLimits) scalePerGPU(gpus int, workerCPU, workerMem string) (string, string, error) {
+	return runconfig.Compute{
+		CPURequest:    r.cpuRequest,
+		MemoryRequest: r.memoryRequest,
+		CPUPerGPU:     r.cpuPerGPU,
+		MemoryPerGPU:  r.memoryPerGPU,
+		WorkerCPUReq:  workerCPU,
+		WorkerMemReq:  workerMem,
+	}.ScalePerGPU(gpus)
 }
 
 type runRayJobResources struct {

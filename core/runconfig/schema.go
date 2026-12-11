@@ -87,6 +87,8 @@ var fieldCatalog = map[string]FieldInfo{
 	"compute.mig_profile":           {Status: statusSupported, Description: "MIG partition profile (e.g., 1g.18gb, 3g.71gb). Required when gpu_resource_mode=mig."},
 	"compute.cpu_request":           {Status: statusSupported, Description: "CPU request for the Job container or per-pod default for direct RayJob configs."},
 	"compute.memory_request":        {Status: statusSupported, Description: "Memory request for the Job container or per-pod default for direct RayJob configs."},
+	"compute.cpu_per_gpu":           {Status: statusSupported, Description: "CPU request per allocated GPU for direct Job pods or RayJob worker pods; multiplied by the resolved GPU count. Cannot be combined with compute.cpu_request or compute.worker_cpu_request."},
+	"compute.memory_per_gpu":        {Status: statusSupported, Description: "Memory request per allocated GPU for direct Job pods or RayJob worker pods; multiplied by the resolved GPU count. Cannot be combined with compute.memory_request or compute.worker_memory_request."},
 	"compute.cpu_limit":             {Status: statusSupported, Description: "CPU limit for the Job container or per-pod default for direct RayJob configs."},
 	"compute.memory_limit":          {Status: statusSupported, Description: "Memory limit for the Job container or per-pod default for direct RayJob configs."},
 	"compute.head_cpu_request":      {Status: statusSupported, Description: "CPU request for the Ray head pod in direct RayJob configs."},

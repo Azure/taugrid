@@ -244,6 +244,8 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.migProfile = c.Compute.MIGProfile
 	o.cpuRequest = c.Compute.CPURequest
 	o.memoryRequest = c.Compute.MemoryRequest
+	o.cpuPerGPU = c.Compute.CPUPerGPU
+	o.memoryPerGPU = c.Compute.MemoryPerGPU
 	o.cpuLimit = c.Compute.CPULimit
 	o.memoryLimit = c.Compute.MemoryLimit
 	o.headCPURequest = c.Compute.HeadCPURequest

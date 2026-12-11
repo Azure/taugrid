@@ -12,6 +12,7 @@ import (
 
 	"github.com/Azure/taugrid/core/envspec"
 	"github.com/Azure/taugrid/core/topology"
+	"k8s.io/apimachinery/pkg/api/resource"
 )
 
 func parse(raw []byte, source string) (Config, error) {
@@ -159,6 +160,13 @@ func TestValidateDirectResourceQuantities(t *testing.T) {
 		{name: "worker memory request malformed", field: "compute.worker_memory_request", set: func(c *Compute) { c.WorkerMemReq = "lots" }},
 		{name: "worker cpu limit negative", field: "compute.worker_cpu_limit", set: func(c *Compute) { c.WorkerCPULimit = "-500m" }},
 		{name: "worker memory limit malformed", field: "compute.worker_memory_limit", set: func(c *Compute) { c.WorkerMemLimit = "1 Mi" }},
+		{name: "cpu per gpu zero", field: "compute.cpu_per_gpu", set: func(c *Compute) { c.CPUPerGPU = "0" }},
+		{name: "cpu per gpu zero milli", field: "compute.cpu_per_gpu", set: func(c *Compute) { c.CPUPerGPU = "0m" }},
+		{name: "cpu per gpu negative", field: "compute.cpu_per_gpu", set: func(c *Compute) { c.CPUPerGPU = "-1" }},
+		{name: "cpu per gpu malformed", field: "compute.cpu_per_gpu", set: func(c *Compute) { c.CPUPerGPU = "banana" }},
+		{name: "memory per gpu zero", field: "compute.memory_per_gpu", set: func(c *Compute) { c.MemoryPerGPU = "0Gi" }},
+		{name: "memory per gpu negative", field: "compute.memory_per_gpu", set: func(c *Compute) { c.MemoryPerGPU = "-64Gi" }},
+		{name: "memory per gpu malformed", field: "compute.memory_per_gpu", set: func(c *Compute) { c.MemoryPerGPU = "lots" }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,6 +177,181 @@ func TestValidateDirectResourceQuantities(t *testing.T) {
 				t.Fatalf("ValidateDirect error = %v, want exact field %s", err, tt.field)
 			}
 		})
+	}
+}
+
+func TestValidateDirectPerGPUResourcesMutualExclusionAndZeroGPU(t *testing.T) {
+	validConfigs := []struct {
+		name    string
+		compute Compute
+	}{
+		{
+			name:    "cpu and memory per gpu",
+			compute: Compute{GPUs: intPtr(4), CPUPerGPU: "8", MemoryPerGPU: "64Gi"},
+		},
+		{
+			name:    "fractional cpu per gpu with explicit memory request",
+			compute: Compute{GPUs: intPtr(2), CPUPerGPU: "1500m", MemoryRequest: "32Gi"},
+		},
+		{
+			name:    "memory per gpu with explicit cpu request",
+			compute: Compute{GPUs: intPtr(2), CPURequest: "8", MemoryPerGPU: "64Gi"},
+		},
+		{
+			name: "per gpu with head requests and limits",
+			compute: Compute{
+				GPUsPerWorker:  intPtr(4),
+				CPUPerGPU:      "1.5",
+				MemoryPerGPU:   "64Gi",
+				HeadCPURequest: "2",
+				HeadMemRequest: "8Gi",
+				CPULimit:       "16",
+				MemoryLimit:    "512Gi",
+				WorkerCPULimit: "16",
+				WorkerMemLimit: "512Gi",
+			},
+		},
+	}
+	for _, tt := range validConfigs {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := (Config{Compute: tt.compute}).ValidateDirect(); err != nil {
+				t.Fatalf("ValidateDirect(%+v): %v", tt.compute, err)
+			}
+		})
+	}
+
+	invalidConfigs := []struct {
+		name    string
+		compute Compute
+		wantErr string
+	}{
+		{
+			name:    "cpu_per_gpu with cpu_request",
+			compute: Compute{CPUPerGPU: "8", CPURequest: "16"},
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.cpu_request",
+		},
+		{
+			name:    "cpu_per_gpu with worker_cpu_request",
+			compute: Compute{CPUPerGPU: "8", WorkerCPUReq: "16"},
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.worker_cpu_request",
+		},
+		{
+			name:    "memory_per_gpu with memory_request",
+			compute: Compute{MemoryPerGPU: "64Gi", MemoryRequest: "128Gi"},
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.memory_request",
+		},
+		{
+			name:    "memory_per_gpu with worker_memory_request",
+			compute: Compute{MemoryPerGPU: "64Gi", WorkerMemReq: "128Gi"},
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.worker_memory_request",
+		},
+		{
+			name:    "cpu_per_gpu with zero job gpus",
+			compute: Compute{GPUs: intPtr(0), CPUPerGPU: "8"},
+			wantErr: "compute.cpu_per_gpu requires at least 1 GPU",
+		},
+		{
+			name:    "memory_per_gpu with zero job gpus",
+			compute: Compute{GPUs: intPtr(0), MemoryPerGPU: "64Gi"},
+			wantErr: "compute.memory_per_gpu requires at least 1 GPU",
+		},
+		{
+			name:    "cpu_per_gpu with zero worker gpus",
+			compute: Compute{GPUsPerWorker: intPtr(0), CPUPerGPU: "8"},
+			wantErr: "compute.cpu_per_gpu requires at least 1 GPU",
+		},
+		{
+			name:    "memory_per_gpu with zero worker gpus",
+			compute: Compute{GPUsPerWorker: intPtr(0), MemoryPerGPU: "64Gi"},
+			wantErr: "compute.memory_per_gpu requires at least 1 GPU",
+		},
+	}
+	for _, tt := range invalidConfigs {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (Config{Compute: tt.compute}).ValidateDirect()
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ValidateDirect() error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestScalePerGPUResources(t *testing.T) {
+	cpuTests := []struct {
+		perGPU    string
+		gpus      int
+		want      string
+		wantMilli int64
+	}{
+		{perGPU: "8", gpus: 1, want: "8", wantMilli: 8000},
+		{perGPU: "8", gpus: 2, want: "16", wantMilli: 16000},
+		{perGPU: "8", gpus: 4, want: "32", wantMilli: 32000},
+		{perGPU: "8", gpus: 8, want: "64", wantMilli: 64000},
+		{perGPU: "1500m", gpus: 1, want: "1500m", wantMilli: 1500},
+		{perGPU: "1500m", gpus: 2, want: "3", wantMilli: 3000},
+		{perGPU: "1500m", gpus: 4, want: "6", wantMilli: 6000},
+		{perGPU: "1500m", gpus: 8, want: "12", wantMilli: 12000},
+		{perGPU: "1.5", gpus: 1, want: "1500m", wantMilli: 1500},
+		{perGPU: "1.5", gpus: 4, want: "6", wantMilli: 6000},
+		{perGPU: "250m", gpus: 3, want: "750m", wantMilli: 750},
+	}
+	for _, tt := range cpuTests {
+		t.Run(fmt.Sprintf("cpu_%s_x_%d", tt.perGPU, tt.gpus), func(t *testing.T) {
+			got, err := ScaleQuantity("compute.cpu_per_gpu", tt.perGPU, tt.gpus, true)
+			if err != nil {
+				t.Fatalf("ScaleQuantity(cpu, %q, %d): %v", tt.perGPU, tt.gpus, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ScaleQuantity(cpu, %q, %d) = %q, want %q", tt.perGPU, tt.gpus, got, tt.want)
+			}
+			parsed := resource.MustParse(got)
+			if parsed.MilliValue() != tt.wantMilli {
+				t.Fatalf("parsed millicores = %d, want %d", parsed.MilliValue(), tt.wantMilli)
+			}
+		})
+	}
+
+	memTests := []struct {
+		perGPU    string
+		gpus      int
+		want      string
+		wantBytes int64
+	}{
+		{perGPU: "64Gi", gpus: 1, want: "64Gi", wantBytes: 64 << 30},
+		{perGPU: "64Gi", gpus: 2, want: "128Gi", wantBytes: 128 << 30},
+		{perGPU: "64Gi", gpus: 4, want: "256Gi", wantBytes: 256 << 30},
+		{perGPU: "64Gi", gpus: 8, want: "512Gi", wantBytes: 512 << 30},
+		{perGPU: "512Mi", gpus: 2, want: "1Gi", wantBytes: 1 << 30},
+		{perGPU: "1.5Gi", gpus: 2, want: "3Gi", wantBytes: 3 << 30},
+		{perGPU: "100G", gpus: 4, want: "400G", wantBytes: 400_000_000_000},
+	}
+	for _, tt := range memTests {
+		t.Run(fmt.Sprintf("mem_%s_x_%d", tt.perGPU, tt.gpus), func(t *testing.T) {
+			got, err := ScaleQuantity("compute.memory_per_gpu", tt.perGPU, tt.gpus, false)
+			if err != nil {
+				t.Fatalf("ScaleQuantity(mem, %q, %d): %v", tt.perGPU, tt.gpus, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ScaleQuantity(mem, %q, %d) = %q, want %q", tt.perGPU, tt.gpus, got, tt.want)
+			}
+			parsed := resource.MustParse(got)
+			if parsed.Value() != tt.wantBytes {
+				t.Fatalf("parsed bytes = %d, want %d", parsed.Value(), tt.wantBytes)
+			}
+		})
+	}
+
+	if _, err := ScaleQuantity("compute.cpu_per_gpu", "8", 0, true); err == nil || !strings.Contains(err.Error(), "compute.cpu_per_gpu requires at least 1 GPU") {
+		t.Fatalf("ScaleQuantity(cpu, 8, 0) error = %v", err)
+	}
+	if _, err := ScaleQuantity("compute.memory_per_gpu", "64Gi", 0, false); err == nil || !strings.Contains(err.Error(), "compute.memory_per_gpu requires at least 1 GPU") {
+		t.Fatalf("ScaleQuantity(mem, 64Gi, 0) error = %v", err)
+	}
+	if _, err := ScaleQuantity("compute.cpu_per_gpu", "5000000000000000", 8, true); err == nil || !strings.Contains(err.Error(), "overflows") {
+		t.Fatalf("ScaleQuantity(cpu) overflow error = %v", err)
+	}
+	if _, err := ScaleQuantity("compute.memory_per_gpu", "5Ei", 8, false); err == nil || !strings.Contains(err.Error(), "overflows") {
+		t.Fatalf("ScaleQuantity(mem) overflow error = %v", err)
 	}
 }
 
@@ -1154,6 +1337,19 @@ func TestJSONSchemaCoversCoreFields(t *testing.T) {
 	if !strings.Contains(workingDir["description"].(string), "container.workingDir") {
 		t.Fatalf("runtime.working_dir description does not name the Kubernetes field: %v", workingDir["description"])
 	}
+	computeProps := props["compute"].(map[string]any)["properties"].(map[string]any)
+	for _, field := range []string{"cpu_per_gpu", "memory_per_gpu"} {
+		entry, ok := computeProps[field].(map[string]any)
+		if !ok {
+			t.Fatalf("schema missing compute.%s", field)
+		}
+		if entry["type"] != "string" {
+			t.Fatalf("compute.%s type = %v, want string", field, entry["type"])
+		}
+		if entry["x-tau-status"] != string(statusSupported) {
+			t.Fatalf("compute.%s status = %v, want supported", field, entry["x-tau-status"])
+		}
+	}
 	for path, name := range map[string]map[string]any{
 		"name":     props["name"].(map[string]any),
 		"run.name": props["run"].(map[string]any)["properties"].(map[string]any)["name"].(map[string]any),
@@ -1257,6 +1453,8 @@ func TestReferenceMarkdownCallsOutScopeAndUnsupportedFields(t *testing.T) {
 		"`metrics.offload.enabled` | supported",
 		"`metrics.offload.image` | supported",
 		"`metrics.offload.out` | supported",
+		"`compute.cpu_per_gpu` | supported",
+		"`compute.memory_per_gpu` | supported",
 		"`experiment.project` | supported",
 	} {
 		if !strings.Contains(got, want) {
@@ -1423,10 +1621,12 @@ func TestConfigHashCoversBehaviorFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variants := []Config{base, base, base}
+	variants := []Config{base, base, base, base, base}
 	variants[0].Compute.CPURequest = "2"
 	variants[1].Runtime.Env = map[string]string{"EPOCHS": "2"}
 	variants[2].Storage.Output = "/data/other"
+	variants[3].Compute = Compute{CPUPerGPU: "8"}
+	variants[4].Compute = Compute{MemoryPerGPU: "64Gi"}
 	for i, variant := range variants {
 		hash, err := variant.Hash()
 		if err != nil {

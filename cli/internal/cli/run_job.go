@@ -134,6 +134,14 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if err != nil {
 		return err
 	}
+	effectiveGPUs := jobGPUCount
+	if effectiveGPUs == 0 && o.jobGPUs == nil {
+		effectiveGPUs = gpuCountFromProfile(p)
+	}
+	cpuRequest, memoryRequest, err := o.scalePerGPU(effectiveGPUs, "", "")
+	if err != nil {
+		return err
+	}
 	namespaceExplicit := strings.TrimSpace(o.namespace) != ""
 	ns := o.namespace
 	if ns == "" {
@@ -210,8 +218,8 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		ProcessesPerNode:        o.processesPerNode,
 		Nodes:                   o.nodes,
 		ExtraFlags:              stringifyConfigs(o.configs),
-		CPURequest:              o.cpuRequest,
-		MemoryRequest:           o.memoryRequest,
+		CPURequest:              firstNonEmpty(cpuRequest, o.cpuRequest),
+		MemoryRequest:           firstNonEmpty(memoryRequest, o.memoryRequest),
 		CPULimit:                o.cpuLimit,
 		MemoryLimit:             o.memoryLimit,
 		PVCMount:                pvcMount,

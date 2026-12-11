@@ -18,6 +18,7 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"gopkg.in/yaml.v3"
 )
@@ -981,5 +982,274 @@ func TestClientDryRunPlaceholderWarningNamesOnlySubstitutedFields(t *testing.T) 
 	}
 	if !strings.Contains(got, "namespace") || !strings.Contains(got, "resolved at submit") {
 		t.Fatalf("warning does not explain the unresolved namespace: %q", got)
+	}
+}
+
+func TestExecuteRunJobScalesPerGPUResourcesAcrossProfiles(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "train.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name         string
+		profileName  string
+		cpuPerGPU    string
+		memoryPerGPU string
+		wantGPU      string
+		wantCPU      string
+		wantMemory   string
+	}{
+		{
+			name:         "1 GPU integer cpu and binary memory",
+			profileName:  "azure.research.training.l",
+			cpuPerGPU:    "8",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "1",
+			wantCPU:      "8",
+			wantMemory:   "64Gi",
+		},
+		{
+			name:         "2 GPUs integer cpu and binary memory",
+			profileName:  "azure.research.training.2x",
+			cpuPerGPU:    "8",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "2",
+			wantCPU:      "16",
+			wantMemory:   "128Gi",
+		},
+		{
+			name:         "4 GPUs integer cpu and binary memory",
+			profileName:  "azure.research.training.4x",
+			cpuPerGPU:    "8",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "4",
+			wantCPU:      "32",
+			wantMemory:   "256Gi",
+		},
+		{
+			name:         "8 GPUs integer cpu and binary memory",
+			profileName:  "azure.research.training.xl",
+			cpuPerGPU:    "8",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "8",
+			wantCPU:      "64",
+			wantMemory:   "512Gi",
+		},
+		{
+			name:         "1 GPU fractional cpu",
+			profileName:  "azure.research.training.l",
+			cpuPerGPU:    "1500m",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "1",
+			wantCPU:      "1500m",
+			wantMemory:   "64Gi",
+		},
+		{
+			name:         "2 GPUs fractional cpu",
+			profileName:  "azure.research.training.2x",
+			cpuPerGPU:    "1500m",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "2",
+			wantCPU:      "3",
+			wantMemory:   "128Gi",
+		},
+		{
+			name:         "4 GPUs fractional cpu",
+			profileName:  "azure.research.training.4x",
+			cpuPerGPU:    "1500m",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "4",
+			wantCPU:      "6",
+			wantMemory:   "256Gi",
+		},
+		{
+			name:         "8 GPUs fractional cpu",
+			profileName:  "azure.research.training.xl",
+			cpuPerGPU:    "1500m",
+			memoryPerGPU: "64Gi",
+			wantGPU:      "8",
+			wantCPU:      "12",
+			wantMemory:   "512Gi",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = tt.profileName
+			o.image = "busybox:1.36"
+			o.script = script
+			o.dryRun = "client"
+			o.namespace = "team-ns"
+			o.queue = "team-queue"
+			o.cpuPerGPU = tt.cpuPerGPU
+			o.memoryPerGPU = tt.memoryPerGPU
+			attachAuthoritativeProfileForTest(&o)
+
+			target, err := resolveRunTarget(o, "scaled-job")
+			if err != nil {
+				t.Fatalf("resolveRunTarget: %v", err)
+			}
+			var stdout, stderr bytes.Buffer
+			if err := target.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml --dry-run client"); err != nil {
+				t.Fatalf("execute scaled Job: %v\nstderr:\n%s", err, stderr.String())
+			}
+			resources := renderedJobResources(t, stdout.String())
+			assertResourceQuantities(t, resources, "requests", map[string]string{
+				"cpu":            tt.wantCPU,
+				"memory":         tt.wantMemory,
+				"nvidia.com/gpu": tt.wantGPU,
+			})
+			assertResourceQuantities(t, resources, "limits", map[string]string{
+				"nvidia.com/gpu": tt.wantGPU,
+			})
+			limits := resources["limits"].(map[string]any)
+			if _, hasCPU := limits["cpu"]; hasCPU {
+				t.Fatalf("unexpected unsolicited cpu limit: %#v", limits)
+			}
+			if _, hasMem := limits["memory"]; hasMem {
+				t.Fatalf("unexpected unsolicited memory limit: %#v", limits)
+			}
+		})
+	}
+}
+
+func TestExecuteRunJobScalesPerGPUResourcesForDirectCapacityJob(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "train.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gpus := 4
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.image = "busybox:1.36"
+	o.script = script
+	o.dryRun = "client"
+	o.namespace = "team-ns"
+	o.queue = "team-queue"
+	o.jobGPUs = &gpus
+	o.jobGPUsExplicit = true
+	o.cpuPerGPU = "1500m"
+	o.memoryPerGPU = "64Gi"
+	o.directJobProfile = &profile.Profile{
+		Queue:     "team-queue",
+		Topology:  profile.Topology{Placement: profile.PlacementUnconstrained},
+		Resources: profile.Resources{GPU: profile.GPUContract{Count: gpus}},
+	}
+
+	target, err := resolveRunTarget(o, "direct-scaled-job")
+	if err != nil {
+		t.Fatalf("resolveRunTarget: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := target.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml --dry-run client"); err != nil {
+		t.Fatalf("execute direct capacity Job: %v\nstderr:\n%s", err, stderr.String())
+	}
+	resources := renderedJobResources(t, stdout.String())
+	assertResourceQuantities(t, resources, "requests", map[string]string{
+		"cpu":            "6",
+		"memory":         "256Gi",
+		"nvidia.com/gpu": "4",
+	})
+}
+
+func TestExecuteRunJobRejectsPerGPUResourcesOnCPUOnlyJob(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "train.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name         string
+		cpuPerGPU    string
+		memoryPerGPU string
+		wantErr      string
+	}{
+		{
+			name:      "cpu_per_gpu on cpu-only job",
+			cpuPerGPU: "8",
+			wantErr:   "compute.cpu_per_gpu requires at least 1 GPU",
+		},
+		{
+			name:         "memory_per_gpu on cpu-only job",
+			memoryPerGPU: "64Gi",
+			wantErr:      "compute.memory_per_gpu requires at least 1 GPU",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = "tau-cpu-smoke"
+			o.image = "busybox:1.36"
+			o.script = script
+			o.dryRun = "client"
+			o.namespace = "team-ns"
+			o.queue = "team-queue"
+			o.cpuPerGPU = tt.cpuPerGPU
+			o.memoryPerGPU = tt.memoryPerGPU
+			attachAuthoritativeProfileForTest(&o)
+			setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+
+			if _, err := resolveRunTarget(o, "cpu-only-job"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("resolveRunTarget error = %v, want %q", err, tt.wantErr)
+			}
+			var stdout, stderr bytes.Buffer
+			err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+				Name:    "cpu-only-job",
+				Options: resolveRunJobOptions(o),
+			}, "tau run --config tau.yaml --dry-run client")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("executeRunJob error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestExecuteRunJobRejectsPerGPUResourceConflicts(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "train.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*runDispatchOptions)
+		wantErr string
+	}{
+		{
+			name: "cpu_per_gpu with cpu_request",
+			mutate: func(o *runDispatchOptions) {
+				o.cpuPerGPU = "8"
+				o.cpuRequest = "16"
+			},
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.cpu_request",
+		},
+		{
+			name: "memory_per_gpu with memory_request",
+			mutate: func(o *runDispatchOptions) {
+				o.memoryPerGPU = "64Gi"
+				o.memoryRequest = "128Gi"
+			},
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.memory_request",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = "azure.research.training.2x"
+			o.image = "busybox:1.36"
+			o.script = script
+			o.dryRun = "client"
+			o.namespace = "team-ns"
+			o.queue = "team-queue"
+			tt.mutate(&o)
+			attachAuthoritativeProfileForTest(&o)
+
+			if _, err := resolveRunTarget(o, "conflict-job"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("resolveRunTarget error = %v, want %q", err, tt.wantErr)
+			}
+		})
 	}
 }

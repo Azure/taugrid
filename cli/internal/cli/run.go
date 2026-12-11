@@ -504,7 +504,12 @@ func validateExplicitJobRunConfig(o unresolvedRunOptions) error {
 			return fmt.Errorf("policy.shape %q does not prove a direct Job GPU count; set compute.gpus explicitly", shape)
 		}
 	}
-	return nil
+	gpus, err := resolveDirectJobGPUCount(o.jobGPUs, o.shape)
+	if err != nil {
+		return err
+	}
+	_, _, err = o.scalePerGPU(gpus, "", "")
+	return err
 }
 
 func dispatchIntent(o unresolvedRunOptions) string {

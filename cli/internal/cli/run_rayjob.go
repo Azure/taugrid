@@ -49,6 +49,9 @@ func newRunRayJobRequest(options unresolvedRunOptions, name string) (runRayJobRe
 	if strings.TrimSpace(options.workingDir.jobContainerPath()) != "" {
 		return runRayJobRequest{}, fmt.Errorf("runtime.working_dir requires engine: job")
 	}
+	if _, _, err := options.scalePerGPU(options.gpusPerWorker, options.workerCPURequest, options.workerMemoryRequest); err != nil {
+		return runRayJobRequest{}, err
+	}
 	return runRayJobRequest{Name: name, Options: resolveRunRayJobOptions(options)}, nil
 }
 
@@ -194,6 +197,10 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 		return err
 	}
 
+	workerCPU, workerMem, err := o.scalePerGPU(o.gpusPerWorker, o.workerCPURequest, o.workerMemoryRequest)
+	if err != nil {
+		return err
+	}
 	projectArchive, scriptName, err := buildResolvedProjectArchive(o)
 	if err != nil {
 		return err
@@ -243,8 +250,8 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 					MemoryLimit:   o.headMemoryLimit,
 				},
 				Worker: rayjobrender.ResourceOverrides{
-					CPURequest:    o.workerCPURequest,
-					MemoryRequest: o.workerMemoryRequest,
+					CPURequest:    firstNonEmpty(workerCPU, o.workerCPURequest),
+					MemoryRequest: firstNonEmpty(workerMem, o.workerMemoryRequest),
 					CPULimit:      o.workerCPULimit,
 					MemoryLimit:   o.workerMemoryLimit,
 				},

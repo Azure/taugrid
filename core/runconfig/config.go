@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -214,6 +215,8 @@ type Compute struct {
 	MIGProfile      string `yaml:"mig_profile"`
 	CPURequest      string `yaml:"cpu_request"`
 	MemoryRequest   string `yaml:"memory_request"`
+	CPUPerGPU       string `yaml:"cpu_per_gpu"`
+	MemoryPerGPU    string `yaml:"memory_per_gpu"`
 	CPULimit        string `yaml:"cpu_limit"`
 	MemoryLimit     string `yaml:"memory_limit"`
 	HeadCPURequest  string `yaml:"head_cpu_request"`
@@ -248,7 +251,62 @@ func (c Compute) ValidateResourceQuantities() error {
 			return err
 		}
 	}
-	return nil
+	gpus := 1
+	if (c.GPUs != nil && *c.GPUs == 0) || (c.GPUsPerWorker != nil && *c.GPUsPerWorker <= 0) {
+		gpus = 0
+	}
+	_, _, err := c.ScalePerGPU(gpus)
+	return err
+}
+
+func (c Compute) ScalePerGPU(gpus int) (string, string, error) {
+	for _, conflict := range [4]struct{ field, val, other, otherVal string }{
+		{"compute.cpu_per_gpu", c.CPUPerGPU, "compute.cpu_request", c.CPURequest},
+		{"compute.cpu_per_gpu", c.CPUPerGPU, "compute.worker_cpu_request", c.WorkerCPUReq},
+		{"compute.memory_per_gpu", c.MemoryPerGPU, "compute.memory_request", c.MemoryRequest},
+		{"compute.memory_per_gpu", c.MemoryPerGPU, "compute.worker_memory_request", c.WorkerMemReq},
+	} {
+		if conflict.val != "" && conflict.otherVal != "" {
+			return "", "", fmt.Errorf("%s cannot be combined with %s", conflict.field, conflict.other)
+		}
+	}
+	cpu, err := ScaleQuantity("compute.cpu_per_gpu", c.CPUPerGPU, gpus, true)
+	if err != nil {
+		return "", "", err
+	}
+	mem, err := ScaleQuantity("compute.memory_per_gpu", c.MemoryPerGPU, gpus, false)
+	return cpu, mem, err
+}
+
+func ScaleQuantity(field, value string, count int, milli bool) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	q, err := resource.ParseQuantity(value)
+	if err != nil {
+		return "", fmt.Errorf("%s %q is not a valid Kubernetes resource quantity", field, value)
+	}
+	if q.Sign() <= 0 {
+		return "", fmt.Errorf("%s must be > 0, got %q", field, value)
+	}
+	if count <= 0 {
+		return "", fmt.Errorf("%s requires at least 1 GPU", field)
+	}
+	var n int64
+	if milli {
+		n = q.MilliValue()
+	} else if v, ok := q.AsInt64(); ok {
+		n = v
+	} else if q.Mul(int64(count)) {
+		return q.String(), nil
+	}
+	if n <= 0 || (milli && n == math.MaxInt64) || n > math.MaxInt64/int64(count) {
+		return "", fmt.Errorf("%s %q scaled by %d GPUs overflows Kubernetes resource quantity", field, value, count)
+	}
+	if milli {
+		return resource.NewMilliQuantity(n*int64(count), resource.DecimalSI).String(), nil
+	}
+	return resource.NewQuantity(n*int64(count), q.Format).String(), nil
 }
 
 func ValidateResourceQuantity(field, value string) error {

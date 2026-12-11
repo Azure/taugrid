@@ -2425,3 +2425,118 @@ storage:
 		t.Fatalf("RDMA config dry-run missing default shm 32Gi:\n%s", rendered)
 	}
 }
+
+func TestRunConfigPerGPUResourcesValidationAndMapping(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('train')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validConfig := filepath.Join(dir, "valid.yaml")
+	if err := os.WriteFile(validConfig, []byte(`name: scaled-job
+engine: job
+entrypoint: train.py
+runtime:
+  image: busybox:1.36
+compute:
+  gpus: 4
+  cpu_per_gpu: 1500m
+  memory_per_gpu: 64Gi
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts, _, err := loadRunConfig(validConfig)
+	if err != nil {
+		t.Fatalf("loadRunConfig(valid): %v", err)
+	}
+	if opts.cpuPerGPU != "1500m" || opts.memoryPerGPU != "64Gi" {
+		t.Fatalf("per-gpu options = (%q, %q), want (1500m, 64Gi)", opts.cpuPerGPU, opts.memoryPerGPU)
+	}
+	validateCmd := NewRoot()
+	validateCmd.SetOut(&bytes.Buffer{})
+	validateCmd.SetErr(&bytes.Buffer{})
+	validateCmd.SetArgs([]string{"run", "validate", "--config", validConfig})
+	if err := validateCmd.Execute(); err != nil {
+		t.Fatalf("tau run validate failed on valid per-gpu config: %v", err)
+	}
+
+	invalidCases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "zero cpu_per_gpu",
+			yaml: `name: bad
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 1
+  cpu_per_gpu: "0"
+`,
+			wantErr: "compute.cpu_per_gpu must be > 0",
+		},
+		{
+			name: "cpu_per_gpu conflicts with cpu_request",
+			yaml: `name: bad
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 2
+  cpu_per_gpu: "8"
+  cpu_request: "16"
+`,
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.cpu_request",
+		},
+		{
+			name: "memory_per_gpu conflicts with worker_memory_request",
+			yaml: `name: bad
+engine: rayjob
+entrypoint: train.py
+compute:
+  gpus_per_worker: 2
+  memory_per_gpu: 64Gi
+  worker_memory_request: 128Gi
+`,
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.worker_memory_request",
+		},
+		{
+			name: "cpu_per_gpu on zero-GPU job",
+			yaml: `name: bad
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+  cpu_per_gpu: "8"
+`,
+			wantErr: "compute.cpu_per_gpu requires at least 1 GPU",
+		},
+		{
+			name: "memory_per_gpu on zero-GPU rayjob",
+			yaml: `name: bad
+engine: rayjob
+entrypoint: train.py
+compute:
+  gpus_per_worker: 0
+  memory_per_gpu: 64Gi
+`,
+			wantErr: "compute.memory_per_gpu requires at least 1 GPU",
+		},
+	}
+
+	for _, tt := range invalidCases {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, strings.ReplaceAll(tt.name, " ", "_")+".yaml")
+			if err := os.WriteFile(cfgPath, []byte(tt.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := NewRoot()
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.SetArgs([]string{"run", "validate", "--config", cfgPath})
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("tau run validate error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}

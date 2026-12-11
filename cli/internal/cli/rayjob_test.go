@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 func runRayJobDryRun(t *testing.T, name string, mutate func(*runDispatchOptions)) string {
@@ -268,5 +269,212 @@ func TestExecuteRunRayJobClientDryRunUsesAuthoritativeProfileRouting(t *testing.
 	}
 	if strings.Contains(stderr.String(), "resolved at submit") {
 		t.Fatalf("authoritative profile routing was reported as unresolved:\n%s", stderr.String())
+	}
+}
+
+func renderedRayJobContainerResources(t *testing.T, rendered string) (map[string]any, map[string]any) {
+	t.Helper()
+	var manifest map[string]any
+	if err := yaml.Unmarshal([]byte(rendered), &manifest); err != nil {
+		t.Fatalf("parse rendered RayJob: %v\n%s", err, rendered)
+	}
+	spec := manifest["spec"].(map[string]any)
+	cluster := spec["rayClusterSpec"].(map[string]any)
+	headPod := cluster["headGroupSpec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	headContainer := headPod["containers"].([]any)[0].(map[string]any)
+	headResources := headContainer["resources"].(map[string]any)
+
+	workerGroup := cluster["workerGroupSpecs"].([]any)[0].(map[string]any)
+	workerPod := workerGroup["template"].(map[string]any)["spec"].(map[string]any)
+	workerContainer := workerPod["containers"].([]any)[0].(map[string]any)
+	workerResources := workerContainer["resources"].(map[string]any)
+	return headResources, workerResources
+}
+
+func TestExecuteRunRayJobScalesWorkerPerGPUResources(t *testing.T) {
+	script := writeRayScript(t, t.TempDir())
+	tests := []struct {
+		name           string
+		profileName    string
+		cpuPerGPU      string
+		memoryPerGPU   string
+		headCPURequest string
+		headMemRequest string
+		wantGPU        string
+		wantWorkerCPU  string
+		wantWorkerMem  string
+		wantHeadCPU    string
+		wantHeadMem    string
+	}{
+		{
+			name:          "1 GPU per worker",
+			profileName:   "azure.research.training.l",
+			cpuPerGPU:     "8",
+			memoryPerGPU:  "64Gi",
+			wantGPU:       "1",
+			wantWorkerCPU: "8",
+			wantWorkerMem: "64Gi",
+			wantHeadCPU:   "2",
+			wantHeadMem:   "8Gi",
+		},
+		{
+			name:          "2 GPUs per worker",
+			profileName:   "azure.research.training.2x",
+			cpuPerGPU:     "8",
+			memoryPerGPU:  "64Gi",
+			wantGPU:       "2",
+			wantWorkerCPU: "16",
+			wantWorkerMem: "128Gi",
+			wantHeadCPU:   "2",
+			wantHeadMem:   "8Gi",
+		},
+		{
+			name:          "4 GPUs per worker with fractional cpu",
+			profileName:   "azure.research.training.4x",
+			cpuPerGPU:     "1500m",
+			memoryPerGPU:  "64Gi",
+			wantGPU:       "4",
+			wantWorkerCPU: "6",
+			wantWorkerMem: "256Gi",
+			wantHeadCPU:   "2",
+			wantHeadMem:   "8Gi",
+		},
+		{
+			name:           "8 GPUs per worker preserves explicit head requests",
+			profileName:    "azure.research.training.xl",
+			cpuPerGPU:      "8",
+			memoryPerGPU:   "64Gi",
+			headCPURequest: "4",
+			headMemRequest: "16Gi",
+			wantGPU:        "8",
+			wantWorkerCPU:  "64",
+			wantWorkerMem:  "512Gi",
+			wantHeadCPU:    "4",
+			wantHeadMem:    "16Gi",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rendered := runRayJobDryRun(t, "ray-scaled", func(o *runDispatchOptions) {
+				o.script = script
+				o.profileName = tt.profileName
+				o.cpuPerGPU = tt.cpuPerGPU
+				o.memoryPerGPU = tt.memoryPerGPU
+				o.headCPURequest = tt.headCPURequest
+				o.headMemoryRequest = tt.headMemRequest
+			})
+			headResources, workerResources := renderedRayJobContainerResources(t, rendered)
+			assertResourceQuantities(t, headResources, "requests", map[string]string{
+				"cpu":    tt.wantHeadCPU,
+				"memory": tt.wantHeadMem,
+			})
+			assertResourceQuantities(t, workerResources, "requests", map[string]string{
+				"cpu":            tt.wantWorkerCPU,
+				"memory":         tt.wantWorkerMem,
+				"nvidia.com/gpu": tt.wantGPU,
+			})
+		})
+	}
+}
+
+func TestExecuteRunRayJobRejectsPerGPUResourcesOnCPUOnlyWorker(t *testing.T) {
+	script := writeRayScript(t, t.TempDir())
+	tests := []struct {
+		name         string
+		cpuPerGPU    string
+		memoryPerGPU string
+		wantErr      string
+	}{
+		{
+			name:      "cpu_per_gpu with zero worker gpus",
+			cpuPerGPU: "8",
+			wantErr:   "compute.cpu_per_gpu requires at least 1 GPU",
+		},
+		{
+			name:         "memory_per_gpu with zero worker gpus",
+			memoryPerGPU: "64Gi",
+			wantErr:      "compute.memory_per_gpu requires at least 1 GPU",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = "rayjob"
+			o.dryRun = "client"
+			o.script = script
+			o.cpuPerGPU = tt.cpuPerGPU
+			o.memoryPerGPU = tt.memoryPerGPU
+			attachAuthoritativeProfileForTest(&o)
+			setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+
+			if _, err := newRunRayJobRequest(o, "ray-cpu-only"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("newRunRayJobRequest error = %v, want %q", err, tt.wantErr)
+			}
+			var out, stderr bytes.Buffer
+			err := executeRunRayJob(context.Background(), &out, &stderr, &runRayJobRequest{
+				Name:    "ray-cpu-only",
+				Options: resolveRunRayJobOptions(o),
+			}, "tau run --config tau.yaml")
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("executeRunRayJob error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestExecuteRunRayJobRejectsPerGPUResourceConflicts(t *testing.T) {
+	script := writeRayScript(t, t.TempDir())
+	tests := []struct {
+		name    string
+		mutate  func(*runDispatchOptions)
+		wantErr string
+	}{
+		{
+			name: "cpu_per_gpu with worker_cpu_request",
+			mutate: func(o *runDispatchOptions) {
+				o.cpuPerGPU = "8"
+				o.workerCPURequest = "16"
+			},
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.worker_cpu_request",
+		},
+		{
+			name: "cpu_per_gpu with cpu_request",
+			mutate: func(o *runDispatchOptions) {
+				o.cpuPerGPU = "8"
+				o.cpuRequest = "16"
+			},
+			wantErr: "compute.cpu_per_gpu cannot be combined with compute.cpu_request",
+		},
+		{
+			name: "memory_per_gpu with worker_memory_request",
+			mutate: func(o *runDispatchOptions) {
+				o.memoryPerGPU = "64Gi"
+				o.workerMemoryRequest = "128Gi"
+			},
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.worker_memory_request",
+		},
+		{
+			name: "memory_per_gpu with memory_request",
+			mutate: func(o *runDispatchOptions) {
+				o.memoryPerGPU = "64Gi"
+				o.memoryRequest = "128Gi"
+			},
+			wantErr: "compute.memory_per_gpu cannot be combined with compute.memory_request",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = "rayjob"
+			o.dryRun = "client"
+			o.script = script
+			tt.mutate(&o)
+			attachAuthoritativeProfileForTest(&o)
+
+			if _, err := newRunRayJobRequest(o, "ray-conflict"); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("newRunRayJobRequest error = %v, want %q", err, tt.wantErr)
+			}
+		})
 	}
 }
