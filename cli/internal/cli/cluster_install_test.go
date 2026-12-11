@@ -189,6 +189,103 @@ func TestClusterInstallResetsValuesButKeepsRequestedOverrides(t *testing.T) {
 	}
 }
 
+func TestClusterInstallSupportsBYOFlags(t *testing.T) {
+	stubForceConflicts(t, false)
+	var calls [][]string
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	})
+	var gotOpts installationcheck.Options
+	waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+		gotOpts = opts
+		return readyInstallationReport(), nil
+	}
+
+	out, err := runCluster(t, "install",
+		"--byo-kueue",
+		"--kueue-namespace", "kueue-system",
+		"--no-baseline-queue",
+		"--no-gpu-monitoring")
+	if err != nil {
+		t.Fatalf("install with BYO flags errored: %v\n%s", err, out)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("Helm upgrade calls = %d, want 2", len(calls))
+	}
+	for _, wantPair := range [][2]string{
+		{"--set", "components.kueue.enabled=false"},
+		{"--set", "baselineQueue.enabled=false"},
+		{"--set", "components.gpuMonitoring.enabled=false"},
+	} {
+		if !containsArgPair(calls[1], wantPair[0], wantPair[1]) {
+			t.Fatalf("final args missing %s %s: %#v", wantPair[0], wantPair[1], calls[1])
+		}
+	}
+	if gotOpts.KueueNamespace != "kueue-system" {
+		t.Fatalf("KueueNamespace = %q, want kueue-system", gotOpts.KueueNamespace)
+	}
+}
+
+type byoKueueDetectRunner struct{}
+
+func (byoKueueDetectRunner) Raw(_ context.Context, args []string, _ []byte) (string, error) {
+	if strings.Join(args, " ") == "get deployments --namespace kueue-system --output=json" {
+		return `{"items":[{"metadata":{"name":"kueue-controller-manager","namespace":"kueue-system","labels":{"app.kubernetes.io/name":"kueue","control-plane":"controller-manager"}}}]}`, nil
+	}
+	return `{"items":[]}`, nil
+}
+
+func TestClusterInstallAutoDiscoversBYOKueue(t *testing.T) {
+	stubForceConflicts(t, false)
+	var calls [][]string
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	})
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return byoKueueDetectRunner{}
+	}
+	var gotOpts installationcheck.Options
+	waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+		gotOpts = opts
+		return readyInstallationReport(), nil
+	}
+
+	out, err := runCluster(t, "install")
+	if err != nil {
+		t.Fatalf("install with auto-discovered BYO Kueue errored: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Detected existing BYO Kueue controller in namespace kueue-system") {
+		t.Fatalf("install output missing auto-discovery message:\n%s", out)
+	}
+	if len(calls) != 2 || !containsArgPair(calls[1], "--set", "components.kueue.enabled=false") {
+		t.Fatalf("expected bundled Kueue disabled automatically, calls=%#v", calls)
+	}
+	if gotOpts.KueueNamespace != "kueue-system" {
+		t.Fatalf("KueueNamespace = %q, want kueue-system", gotOpts.KueueNamespace)
+	}
+}
+
+func TestClusterInstallRespectsExplicitBundledKueueOverride(t *testing.T) {
+	stubForceConflicts(t, false)
+	var calls [][]string
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		calls = append(calls, append([]string(nil), args...))
+		return nil
+	})
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return byoKueueDetectRunner{}
+	}
+
+	if _, err := runCluster(t, "install", "--byo-kueue=false"); err != nil {
+		t.Fatalf("install with --byo-kueue=false errored: %v", err)
+	}
+	if len(calls) != 2 || containsArgPair(calls[1], "--set", "components.kueue.enabled=false") {
+		t.Fatalf("explicit --byo-kueue=false should not disable bundled Kueue, calls=%#v", calls)
+	}
+}
+
 func TestClusterInstallExistingReleaseSkipsBootstrap(t *testing.T) {
 	original := runHelmCommand
 	var upgrades int

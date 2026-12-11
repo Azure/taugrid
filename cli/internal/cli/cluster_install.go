@@ -27,20 +27,24 @@ const (
 )
 
 type clusterInstallSpec struct {
-	KubeContext  string
-	Release      string
-	Namespace    string
-	Chart        string
-	Version      string
-	Timeout      string
-	ValuesFiles  []string
-	SetValues    []string
-	SetString    []string
-	CreateNS     bool
-	Wait         bool
-	Atomic       bool
-	DryRun       bool
-	DependencyUp bool
+	KubeContext     string
+	Release         string
+	Namespace       string
+	KueueNamespace  string
+	Chart           string
+	Version         string
+	Timeout         string
+	ValuesFiles     []string
+	SetValues       []string
+	SetString       []string
+	CreateNS        bool
+	Wait            bool
+	Atomic          bool
+	DryRun          bool
+	DependencyUp    bool
+	BYOKueue        bool
+	NoBaselineQueue bool
+	NoGPUMonitoring bool
 }
 
 func newClusterInstallCmd() *cobra.Command {
@@ -76,6 +80,7 @@ The platform pre-provisions and owns that claim, its StorageClass, CSI setup,
 cloud storage, access policy, and lifecycle outside TauGrid.`,
 		Example: `  tau cluster install
   tau cluster install --dry-run
+  tau cluster install --byo-kueue --no-baseline-queue --no-gpu-monitoring
   tau cluster install --namespace tau-system --set portal.enabled=false --wait`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runClusterInstall(cmd, spec)
@@ -85,6 +90,7 @@ cloud storage, access policy, and lifecycle outside TauGrid.`,
 	flags.StringVar(&spec.KubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	flags.StringVar(&spec.Release, "release", spec.Release, "Helm release name")
 	flags.StringVar(&spec.Namespace, "namespace", spec.Namespace, "namespace for all TauGrid system workloads and TauWorkspace objects")
+	flags.StringVar(&spec.KueueNamespace, "kueue-namespace", "", "namespace of an existing BYO Kueue installation for readiness validation (default: kueue-system)")
 	flags.StringVar(&spec.Chart, "chart", spec.Chart, "TauGrid chart reference or local chart path")
 	flags.StringVar(&spec.Version, "version", spec.Version, "TauGrid chart version")
 	flags.StringVar(&spec.Timeout, "timeout", spec.Timeout, "timeout for each Helm operation and the readiness wait")
@@ -96,6 +102,9 @@ cloud storage, access policy, and lifecycle outside TauGrid.`,
 	flags.BoolVar(&spec.Atomic, "atomic", spec.Atomic, "roll back on Helm failure (also enables Helm's generic watcher wait)")
 	flags.BoolVar(&spec.DryRun, "dry-run", false, "summarize the chart manifests offline without contacting the cluster")
 	flags.BoolVar(&spec.DependencyUp, "dependency-update", spec.DependencyUp, "update missing chart dependencies")
+	flags.BoolVar(&spec.BYOKueue, "byo-kueue", false, "use an existing cluster Kueue installation instead of installing the bundled Kueue subchart (auto-detected during install when Kueue is already present)")
+	flags.BoolVar(&spec.NoBaselineQueue, "no-baseline-queue", false, "skip creating the TauGrid baseline ClusterQueue and CPU ResourceFlavor when using BYO Kueue queues")
+	flags.BoolVar(&spec.NoGPUMonitoring, "no-gpu-monitoring", false, "disable bundled GPU monitoring DaemonSets when external GPU monitoring is already installed")
 	return cmd
 }
 
@@ -119,6 +128,29 @@ func runClusterInstall(cmd *cobra.Command, spec clusterInstallSpec) error {
 		return err
 	}
 	installationRunner := newInstallationCheckRunner(spec.KubeContext)
+	if !spec.BYOKueue && !cmd.Flags().Changed("byo-kueue") && !setsKueueEnabledExplicitly(spec) {
+		detectedNS, found, err := installationcheck.DiscoverExternalKueueNamespace(
+			cmd.Context(),
+			installationRunner,
+			spec.Release,
+			spec.Namespace,
+			spec.KueueNamespace,
+		)
+		if err != nil {
+			return err
+		}
+		if found {
+			fmt.Fprintf(
+				cmd.OutOrStdout(),
+				"Detected existing BYO Kueue controller in namespace %s; disabling bundled Kueue (components.kueue.enabled=false).\n",
+				detectedNS,
+			)
+			spec.BYOKueue = true
+			if strings.TrimSpace(spec.KueueNamespace) == "" {
+				spec.KueueNamespace = detectedNS
+			}
+		}
+	}
 	if releaseExists {
 		if err := ensureSystemNamespaceMigrationSafe(cmd.Context(), installationRunner, spec.Namespace); err != nil {
 			return err
@@ -126,6 +158,19 @@ func runClusterInstall(cmd *cobra.Command, spec clusterInstallSpec) error {
 		if err := upgradeTauGridCRDs(cmd, installationRunner, spec); err != nil {
 			return err
 		}
+	} else {
+		hasLeftoverCRDs, err := hasExistingTauGridCRDs(cmd.Context(), installationRunner)
+		if err != nil {
+			return err
+		}
+		if hasLeftoverCRDs {
+			if err := upgradeTauGridCRDs(cmd, installationRunner, spec); err != nil {
+				return err
+			}
+		}
+	}
+	if err := checkExistingRayCRDsCompatible(cmd.Context(), installationRunner); err != nil {
+		return err
 	}
 	if !releaseExists {
 		if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallBootstrapArgs(spec)); err != nil {
@@ -142,6 +187,7 @@ func runClusterInstall(cmd *cobra.Command, spec clusterInstallSpec) error {
 		installationcheck.Options{
 			Release:            spec.Release,
 			SystemNamespace:    spec.Namespace,
+			KueueNamespace:     spec.KueueNamespace,
 			Timeout:            validationTimeout,
 			PollInterval:       defaultInstallationValidationPollInterval,
 			DisabledComponents: disabled,
@@ -358,9 +404,30 @@ func clusterInstallArgs(spec clusterInstallSpec) []string {
 	return appendHelmValueArgs(appendForceConflicts(args), spec)
 }
 
+func setsKueueEnabledExplicitly(spec clusterInstallSpec) bool {
+	for _, raw := range append(append([]string(nil), spec.SetValues...), spec.SetString...) {
+		for entry := range strings.SplitSeq(raw, ",") {
+			key, _, ok := strings.Cut(strings.TrimSpace(entry), "=")
+			if ok && strings.TrimSpace(key) == "components.kueue.enabled" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func appendHelmValueArgs(args []string, spec clusterInstallSpec) []string {
 	for _, file := range spec.ValuesFiles {
 		args = append(args, "--values", file)
+	}
+	if spec.BYOKueue {
+		args = append(args, "--set", "components.kueue.enabled=false")
+	}
+	if spec.NoBaselineQueue {
+		args = append(args, "--set", "baselineQueue.enabled=false")
+	}
+	if spec.NoGPUMonitoring {
+		args = append(args, "--set", "components.gpuMonitoring.enabled=false")
 	}
 	for _, value := range spec.SetValues {
 		args = append(args, "--set", value)

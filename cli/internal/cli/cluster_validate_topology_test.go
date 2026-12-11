@@ -825,6 +825,54 @@ func TestValidateClusterTopologyOutput(t *testing.T) {
 	}
 }
 
+func TestValidateTopologyFallsBackToActiveBYOClusterQueuesWhenNoProfilesReady(t *testing.T) {
+	b200Node := makeNode("gpu-07-03", "8", true, "")
+	b200Node.Metadata.Labels["unbounded-cloud.io/site"] = "dapple"
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "-o", "json"): `{"items":[
+				{"metadata":{"name":"dapple-b200"},"status":{"conditions":[{"type":"Active","status":"True"}]}},
+				{"metadata":{"name":"paused-queue"},"status":{"conditions":[{"type":"Active","status":"False"}]}}
+			]}`,
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "dapple-b200", "-o", "json"): `{
+				"metadata":{"name":"dapple-b200"},
+				"spec":{"resourceGroups":[{"flavors":[{"name":"dapple-b200","resources":[{"name":"nvidia.com/gpu","nominalQuota":"16"}]}]}]}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "dapple-b200", "-o", "json"): `{
+				"metadata":{"name":"dapple-b200"},
+				"spec":{"nodeLabels":{"unbounded-cloud.io/site":"dapple"}}
+			}`,
+			fakeRawKey("get", "nodes", "-l", "unbounded-cloud.io/site=dapple", "-o", "json"): makeNodeListJSON(b200Node),
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := validateActiveClusterQueuesTopology(context.Background(), &buf, runner, "unbounded-stable"); err != nil {
+		t.Fatalf("fallback validation failed: %v\n%s", err, buf.String())
+	}
+	output := buf.String()
+	for _, want := range []string{
+		"validating 1 Active ClusterQueue(s) directly",
+		"clusterqueue: dapple-b200",
+		"resourceflavor dapple-b200:",
+		"ok    gpu-allocatable: 1/1 nodes report nvidia.com/gpu > 0",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("fallback output missing %q:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "paused-queue") {
+		t.Fatalf("inactive ClusterQueue should not be validated:\n%s", output)
+	}
+}
+
+func TestValidateTopologyRejectsProfileAndClusterQueueTogether(t *testing.T) {
+	_, err := runCluster(t, "validate", "topology", "--profile", "p1", "--cluster-queue", "cq1")
+	if err == nil || !strings.Contains(err.Error(), "cannot be used together") {
+		t.Fatalf("expected mutual exclusion error, got: %v", err)
+	}
+}
+
 func TestValidateClusterTopologyErrors(t *testing.T) {
 	runner := &fakeRawRunner{
 		outputs: map[string]string{

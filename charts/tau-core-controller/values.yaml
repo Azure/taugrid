@@ -138,6 +138,46 @@ tauCluster:
       labels:
         kueue.azure.com/gpu-series: nd-gb300-v6
         tau.azure.com/gpu-class: gb300-288gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-A100-SXM4-40GB
+      labels:
+        tau.azure.com/gpu-class: a100-40gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB
+      labels:
+        tau.azure.com/gpu-class: a100-80gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+      labels:
+        tau.azure.com/gpu-class: h100-80gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-H200
+      labels:
+        tau.azure.com/gpu-class: h200-141gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-B200
+      labels:
+        tau.azure.com/gpu-class: b200-180gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-GB10
+      labels:
+        tau.azure.com/gpu-class: gb10
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-GB200
+      labels:
+        tau.azure.com/gpu-class: gb200-192gb
+    - match:
+        labels:
+          nvidia.com/gpu.product: NVIDIA-GB300
+      labels:
+        tau.azure.com/gpu-class: gb300-288gb
   extraNodeLabelRules: []
   queues:
     ownership: External

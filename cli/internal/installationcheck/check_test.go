@@ -104,7 +104,7 @@ func TestCheckRejectsBroadQuotaGuard(t *testing.T) {
 }
 
 func TestCheckSkipsDisabledComponents(t *testing.T) {
-	runner := readyRunner()
+	runner := readyBYOKueueRunner("kueue-system")
 	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
 		output: `{"items":[
 			{"metadata":{"name":"tau-portal","generation":1,"labels":{"helm.sh/chart":"taugrid-core-0.3.0","app.kubernetes.io/component":"portal"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
@@ -122,9 +122,9 @@ func TestCheckSkipsDisabledComponents(t *testing.T) {
 	}
 	summary := report.Summary()
 	for _, want := range []string{
-		"SKIP  Kueue                components.kueue.enabled is false in the Helm release",
+		"PASS  Kueue                BYO Kueue Deployment kueue-system/kueue-controller-manager is available (2/2)",
 		"SKIP  KubeRay              components.kuberayOperator.enabled is false in the Helm release",
-		"READY: 6/6 checks passed",
+		"READY: 7/7 checks passed",
 	} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("summary missing %q:\n%s", want, summary)
@@ -176,7 +176,7 @@ func TestCheckUsesConfiguredSystemNamespaceForPortalAndController(t *testing.T) 
 }
 
 func TestCheckStillValidatesEnabledComponentsWhenAnotherIsDisabled(t *testing.T) {
-	runner := readyRunner()
+	runner := readyBYOKueueRunner("kueue-system")
 	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
 		output: `{"items":[
 			{"metadata":{"name":"tau-portal","generation":1,"labels":{"helm.sh/chart":"taugrid-core-0.3.0","app.kubernetes.io/component":"portal"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
@@ -190,10 +190,10 @@ func TestCheckStillValidatesEnabledComponentsWhenAnotherIsDisabled(t *testing.T)
 		t.Fatalf("missing KubeRay Deployment did not fail validation:\n%s", report.Summary())
 	}
 	summary := report.Summary()
-	if !strings.Contains(summary, "SKIP  Kueue") {
-		t.Fatalf("summary missing Kueue skip:\n%s", summary)
+	if !strings.Contains(summary, "PASS  Kueue") {
+		t.Fatalf("summary missing BYO Kueue pass:\n%s", summary)
 	}
-	if !strings.Contains(summary, "FAIL  KubeRay") || !strings.Contains(summary, "NOT READY: 6/7 checks passed") {
+	if !strings.Contains(summary, "FAIL  KubeRay") || !strings.Contains(summary, "NOT READY: 7/8 checks passed") {
 		t.Fatalf("summary did not fail the enabled component:\n%s", summary)
 	}
 }
@@ -225,7 +225,7 @@ func TestCheckSkipsDisabledTauCoreSurfaces(t *testing.T) {
 }
 
 func TestCheckFailsDisabledComponentPeersWhenDeploymentListErrors(t *testing.T) {
-	runner := readyRunner()
+	runner := readyBYOKueueRunner("kueue-system")
 	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
 		err: errors.New("connection refused"),
 	}
@@ -234,8 +234,8 @@ func TestCheckFailsDisabledComponentPeersWhenDeploymentListErrors(t *testing.T) 
 
 	report := Check(context.Background(), runner, opts)
 	summary := report.Summary()
-	if !strings.Contains(summary, "SKIP  Kueue") {
-		t.Fatalf("disabled component was not skipped despite list error:\n%s", summary)
+	if !strings.Contains(summary, "PASS  Kueue") {
+		t.Fatalf("BYO Kueue should still validate independently of system namespace list error:\n%s", summary)
 	}
 	if !strings.Contains(summary, "FAIL  KubeRay") || !strings.Contains(summary, "connection refused") {
 		t.Fatalf("enabled component did not surface the list error:\n%s", summary)
@@ -275,6 +275,11 @@ func TestDisabledComponentsReadsChartSwitches(t *testing.T) {
 			name:   "only portal disabled",
 			values: `{"taugrid-core":{"portal":{"enabled":false}}}`,
 			want:   []Component{ComponentPortal},
+		},
+		{
+			name:   "baseline queue disabled",
+			values: `{"baselineQueue":{"enabled":false}}`,
+			want:   []Component{ComponentBaselineQueue},
 		},
 		{
 			name:   "shorthand bool leaves the subchart installed",
@@ -440,4 +445,172 @@ func readyRunner() fakeRunner {
 			output: `{"spec":{"policyName":"tau-quota-approval-guard","validationActions":["Deny"]}}`,
 		},
 	}
+}
+
+func readyBYOKueueRunner(kueueNamespace string) fakeRunner {
+	runner := readyRunner()
+	runner["get deployments --namespace "+kueueNamespace+" --output=json"] = fakeResponse{
+		output: `{"items":[{"metadata":{"name":"kueue-controller-manager","generation":1,"labels":{"app.kubernetes.io/name":"kueue","control-plane":"controller-manager"}},"spec":{"replicas":2},"status":{"observedGeneration":1,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}]}`,
+	}
+	runner["get crd clusterqueues.kueue.x-k8s.io localqueues.kueue.x-k8s.io resourceflavors.kueue.x-k8s.io topologies.kueue.x-k8s.io workloads.kueue.x-k8s.io --ignore-not-found --output=json"] = fakeResponse{
+		output: `{"items":[
+			{"metadata":{"name":"clusterqueues.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true},{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+			{"metadata":{"name":"localqueues.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true},{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+			{"metadata":{"name":"resourceflavors.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true},{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+			{"metadata":{"name":"topologies.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true},{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+			{"metadata":{"name":"workloads.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true},{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}
+		]}`,
+	}
+	runner["get configmaps --namespace "+kueueNamespace+" --output=json"] = fakeResponse{
+		output: `{"items":[{"metadata":{"name":"kueue-manager-config"},"data":{"controller_manager_config.yaml":"apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\nintegrations:\n  frameworks:\n    - batch/job\n    - kubeflow.org/mpijob\n    - ray.io/raycluster\n    - ray.io/rayjob\n    - ray.io/rayservice\n"}}]}`,
+	}
+	runner["get validatingwebhookconfigurations --output=json"] = fakeResponse{
+		output: `{"items":[{"metadata":{"name":"kueue-validating-webhook-configuration"},"webhooks":[{"name":"vjob.kb.io","clientConfig":{"service":{"namespace":"` + kueueNamespace + `","name":"kueue-webhook-service"}}}]}]}`,
+	}
+	runner["get mutatingwebhookconfigurations --output=json"] = fakeResponse{
+		output: `{"items":[{"metadata":{"name":"kueue-mutating-webhook-configuration"},"webhooks":[{"name":"mjob.kb.io","clientConfig":{"service":{"namespace":"` + kueueNamespace + `","name":"kueue-webhook-service"}}}]}]}`,
+	}
+	runner["get service kueue-webhook-service --namespace "+kueueNamespace+" --output=json"] = fakeResponse{
+		output: `{"metadata":{"name":"kueue-webhook-service"}}`,
+	}
+	return runner
+}
+
+func TestCheckBYOKueueValidationFailures(t *testing.T) {
+	t.Run("custom namespace passes", func(t *testing.T) {
+		runner := readyBYOKueueRunner("custom-kueue")
+		opts := testOptions()
+		opts.KueueNamespace = "custom-kueue"
+		opts.DisabledComponents = []Component{ComponentKueue}
+
+		report := Check(context.Background(), runner, opts)
+		if !report.Ready() {
+			t.Fatalf("custom BYO Kueue namespace not ready:\n%s", report.Summary())
+		}
+		if !strings.Contains(report.Summary(), "custom-kueue/kueue-controller-manager") {
+			t.Fatalf("summary missing custom Kueue namespace:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("missing v1beta2 CRD fails", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get crd clusterqueues.kueue.x-k8s.io localqueues.kueue.x-k8s.io resourceflavors.kueue.x-k8s.io topologies.kueue.x-k8s.io workloads.kueue.x-k8s.io --ignore-not-found --output=json"] = fakeResponse{
+			output: `{"items":[
+				{"metadata":{"name":"clusterqueues.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+				{"metadata":{"name":"localqueues.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+				{"metadata":{"name":"resourceflavors.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}},
+				{"metadata":{"name":"workloads.kueue.x-k8s.io"},"spec":{"versions":[{"name":"v1beta2","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}
+			]}`,
+		}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue}
+
+		report := Check(context.Background(), runner, opts)
+		if report.Ready() || !strings.Contains(report.Summary(), "topologies.kueue.x-k8s.io") {
+			t.Fatalf("missing Topology CRD was not reported:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("missing framework fails", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get configmaps --namespace kueue-system --output=json"] = fakeResponse{
+			output: `{"items":[{"metadata":{"name":"kueue-manager-config"},"data":{"controller_manager_config.yaml":"integrations:\n  frameworks:\n    - batch/job\n"}}]}`,
+		}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue}
+
+		report := Check(context.Background(), runner, opts)
+		if report.Ready() || !strings.Contains(report.Summary(), "ray.io/rayjob") {
+			t.Fatalf("missing required framework was not reported:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("missing webhook fails", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get validatingwebhookconfigurations --output=json"] = fakeResponse{output: `{"items":[]}`}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue}
+
+		report := Check(context.Background(), runner, opts)
+		if report.Ready() || !strings.Contains(report.Summary(), "validatingwebhookconfigurations") {
+			t.Fatalf("missing validating webhook was not reported:\n%s", report.Summary())
+		}
+	})
+}
+
+func TestCheckDisabledBaselineQueueSupportsBYOClusterQueues(t *testing.T) {
+	t.Run("active BYO ClusterQueues pass", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get clusterqueues --output=json"] = fakeResponse{
+			output: `{"items":[
+				{"metadata":{"name":"dapple-b200"},"status":{"conditions":[{"type":"Active","status":"True"}]}},
+				{"metadata":{"name":"hillsboro-gb200"},"status":{"conditions":[{"type":"Active","status":"True"}]}}
+			]}`,
+		}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue, ComponentBaselineQueue}
+
+		report := Check(context.Background(), runner, opts)
+		if !report.Ready() {
+			t.Fatalf("BYO ClusterQueues report not ready:\n%s", report.Summary())
+		}
+		if !strings.Contains(report.Summary(), "2 Active BYO ClusterQueue(s) available (dapple-b200, hillsboro-gb200)") {
+			t.Fatalf("summary missing BYO ClusterQueues detail:\n%s", report.Summary())
+		}
+	})
+
+	t.Run("no BYO ClusterQueues yet skips cleanly", func(t *testing.T) {
+		runner := readyBYOKueueRunner("kueue-system")
+		runner["get clusterqueues --output=json"] = fakeResponse{output: `{"items":[]}`}
+		opts := testOptions()
+		opts.DisabledComponents = []Component{ComponentKueue, ComponentBaselineQueue}
+
+		report := Check(context.Background(), runner, opts)
+		if !report.Ready() {
+			t.Fatalf("disabled baselineQueue without queues yet blocked readiness:\n%s", report.Summary())
+		}
+		if !strings.Contains(report.Summary(), "SKIP  Baseline queue") {
+			t.Fatalf("summary missing Baseline queue skip:\n%s", report.Summary())
+		}
+	})
+}
+
+func TestDiscoverExternalKueueNamespace(t *testing.T) {
+	t.Run("discovers BYO Kueue in kueue-system", func(t *testing.T) {
+		runner := fakeRunner{
+			"get deployments --namespace kueue-system --output=json": {
+				output: `{"items":[{"metadata":{"name":"kueue-controller-manager","namespace":"kueue-system","labels":{"app.kubernetes.io/name":"kueue","control-plane":"controller-manager"}}}]}`,
+			},
+		}
+		ns, found, err := DiscoverExternalKueueNamespace(context.Background(), runner, "taugrid", "tau-system", "")
+		if err != nil || !found || ns != "kueue-system" {
+			t.Fatalf("DiscoverExternalKueueNamespace() = (%q, %v, %v), want (kueue-system, true, nil)", ns, found, err)
+		}
+	})
+
+	t.Run("discovers BYO Kueue in non-default namespace via cluster scan", func(t *testing.T) {
+		runner := fakeRunner{
+			"get deployments --namespace kueue-system --output=json": {output: `{"items":[]}`},
+			"get deployments --all-namespaces --output=json": {
+				output: `{"items":[{"metadata":{"name":"kueue-controller-manager","namespace":"platform-kueue","labels":{"app.kubernetes.io/name":"kueue","control-plane":"controller-manager"}}}]}`,
+			},
+		}
+		ns, found, err := DiscoverExternalKueueNamespace(context.Background(), runner, "taugrid", "tau-system", "")
+		if err != nil || !found || ns != "platform-kueue" {
+			t.Fatalf("DiscoverExternalKueueNamespace() = (%q, %v, %v), want (platform-kueue, true, nil)", ns, found, err)
+		}
+	})
+
+	t.Run("ignores bundled TauGrid Kueue in the same release", func(t *testing.T) {
+		runner := fakeRunner{
+			"get deployments --namespace kueue-system --output=json": {output: `{"items":[]}`},
+			"get deployments --all-namespaces --output=json": {
+				output: `{"items":[{"metadata":{"name":"taugrid-kueue-controller-manager","namespace":"tau-system","labels":{"app.kubernetes.io/instance":"taugrid","helm.sh/chart":"kueue-0.19.2"}}}]}`,
+			},
+		}
+		ns, found, err := DiscoverExternalKueueNamespace(context.Background(), runner, "taugrid", "tau-system", "")
+		if err != nil || found || ns != "" {
+			t.Fatalf("DiscoverExternalKueueNamespace() = (%q, %v, %v), want empty", ns, found, err)
+		}
+	})
 }

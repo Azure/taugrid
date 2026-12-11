@@ -471,9 +471,39 @@ func TestValidateNodesCLIHelp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v\n%s", err, out)
 	}
-	for _, want := range []string{"gpu-class", "min-healthy", "timeout", "context"} {
+	for _, want := range []string{"gpu-class", "min-healthy", "timeout", "context", "namespace", "image"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing flag %q", want)
+		}
+	}
+}
+
+func TestParseAndAssessNvidiaSMIErrorDetail(t *testing.T) {
+	raw := "nvidia_smi_rc=127\nnvidia_smi_error=nvidia-smi: not found\ngpu_count=0\n"
+	d := parseValidationOutput(raw)
+	if d.NvidiaSMIError != "nvidia-smi: not found" {
+		t.Fatalf("NvidiaSMIError = %q, want %q", d.NvidiaSMIError, "nvidia-smi: not found")
+	}
+	res := assessHealth(d, gpuNodeInfo{Name: "gb200-01", AllocGPU: 4})
+	if res.Status != statusUnhealthy {
+		t.Fatalf("Status = %v, want UNHEALTHY", res.Status)
+	}
+	if len(res.Reasons) != 1 || res.Reasons[0] != "nvidia-smi failed: nvidia-smi: not found" {
+		t.Fatalf("Reasons = %v, want detailed nvidia-smi failure", res.Reasons)
+	}
+}
+
+func TestBuildValidationPodSpecSupportsHostAndDriverRootFallbacks(t *testing.T) {
+	spec := buildValidationPodSpecWithOptions("tau-validate-gb200", "gb200-01", "tau-system", "custom.registry/probe:1")
+	for _, want := range []string{
+		`"namespace":"tau-system"`,
+		`"image":"custom.registry/probe:1"`,
+		"/proc/1/root/usr/bin/nsenter",
+		"/run/nvidia/driver",
+		"nvidia_smi_error=",
+	} {
+		if !strings.Contains(spec, want) {
+			t.Fatalf("pod spec missing %q", want)
 		}
 	}
 }

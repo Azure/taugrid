@@ -52,6 +52,8 @@ const (
 	GPUClassH10080GB            = "h100-80gb"
 	GPUClassH10095GB            = "h100-95gb"
 	GPUClassH200141GB           = "h200-141gb"
+	GPUClassB200180GB           = "b200-180gb"
+	GPUClassGB10                = "gb10"
 	GPUClassGB200192GB          = "gb200-192gb"
 	GPUClassGB300288GB          = "gb300-288gb"
 	LabelTeam                   = workloadmeta.LabelTeam
@@ -115,6 +117,8 @@ var supportedGPUClasses = []string{
 	GPUClassH10080GB,
 	GPUClassH10095GB,
 	GPUClassH200141GB,
+	GPUClassB200180GB,
+	GPUClassGB10,
 	GPUClassGB200192GB,
 	GPUClassGB300288GB,
 }
