@@ -3,8 +3,8 @@ module github.com/Azure/taugrid/tests/e2e
 go 1.27.2
 
 require (
-	github.com/Azure/azure-kusto-go/azkustodata v1.2.3
-	github.com/Azure/azure-kusto-go/azkustoingest v1.2.3
+	github.com/Azure/azure-kusto-go/azkustodata v1.2.4
+	github.com/Azure/azure-kusto-go/azkustoingest v1.2.4
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/Azure/taugrid/core v0.0.0
 	github.com/stretchr/testify v1.12.1
