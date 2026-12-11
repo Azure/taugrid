@@ -54,9 +54,11 @@ func (f *runLifecycleConnectionFlags) resolve(cmd *cobra.Command) (string, strin
 
 func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, underlying runConnectionEnsurer) (string, string, func(), error) {
 	f.systemNamespace = systemNamespaceFromCommand(cmd)
+	var activeConnection workspaceconnection.ActiveConnection
 	ensurer := &observedRunConnectionEnsurer{
 		underlying: underlying,
 		connected: func(connection workspaceconnection.ActiveConnection) {
+			activeConnection = connection
 			f.systemNamespace = systemNamespaceForConnection(cmd, connection)
 		},
 	}
@@ -80,9 +82,61 @@ func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, und
 			)
 		},
 		func(cmd *cobra.Command, kubeContext, _ string, name string) (tauworkspace.Workspace, error) {
-			return fetchWorkspace(cmd, kubeContext, f.systemNamespace, name)
+			workspaceStatus, err := fetchWorkspace(cmd, kubeContext, f.systemNamespace, name)
+			if err != nil {
+				return tauworkspace.Workspace{}, err
+			}
+			if err := validateFetchedLifecycleWorkspace(cmd, workspaceStatus, activeConnection); err != nil {
+				return tauworkspace.Workspace{}, err
+			}
+			return workspaceStatus, nil
 		},
 	)
+}
+
+func validateFetchedLifecycleWorkspace(
+	cmd *cobra.Command,
+	w tauworkspace.Workspace,
+	connection workspaceconnection.ActiveConnection,
+) error {
+	expectedWorkspace := strings.TrimSpace(connection.Workspace)
+	if expectedWorkspace == "" || expectedWorkspace != strings.TrimSpace(w.Metadata.Name) {
+		return nil
+	}
+	if cmd != nil {
+		if flag := cmd.Flag("system-namespace"); flag != nil && flag.Changed {
+			override := strings.TrimSpace(flag.Value.String())
+			if override != "" && override != strings.TrimSpace(connection.SystemNamespace) {
+				return nil
+			}
+		}
+	}
+	if expected, actual := strings.TrimSpace(connection.WorkspaceUID), strings.TrimSpace(w.Metadata.UID); expected != "" && actual != expected {
+		return fmt.Errorf(
+			"active connection workspace UID %q conflicts with TauWorkspace %q UID %q; reconnect the repository workspace",
+			expected,
+			w.Metadata.Name,
+			actual,
+		)
+	}
+	if expected, actual := strings.TrimSpace(connection.SystemNamespace), strings.TrimSpace(w.Metadata.Namespace); expected != "" && actual != "" && actual != expected {
+		return fmt.Errorf(
+			"active connection system namespace %q conflicts with TauWorkspace %q namespace %q; reconnect the repository workspace",
+			expected,
+			w.Metadata.Name,
+			actual,
+		)
+	}
+	targetNamespace := firstNonEmpty(workspaceTargetNamespace(w), w.Metadata.Name)
+	if expected := strings.TrimSpace(connection.Namespace); expected != "" && targetNamespace != expected {
+		return fmt.Errorf(
+			"active connection namespace %q conflicts with TauWorkspace %q namespace %q; reconnect the repository workspace",
+			expected,
+			w.Metadata.Name,
+			targetNamespace,
+		)
+	}
+	return nil
 }
 
 type observedRunConnectionEnsurer struct {

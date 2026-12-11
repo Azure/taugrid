@@ -5,7 +5,9 @@ package cli
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -27,20 +29,34 @@ func systemNamespaceHelp() string {
 	return "namespace containing TauGrid system objects (default: repository workspace connection, $" + systemNamespaceEnvironment + ", or " + tauworkspace.SystemNamespace + ")"
 }
 
+func projectNameFromCommand(cmd *cobra.Command) string {
+	if cmd == nil {
+		return ""
+	}
+	if flag := cmd.Flag("project"); flag != nil {
+		return strings.TrimSpace(flag.Value.String())
+	}
+	return ""
+}
+
 func systemNamespaceFromCommand(cmd *cobra.Command) string {
-	if flag := cmd.Flag("system-namespace"); flag != nil {
-		if namespace := strings.TrimSpace(flag.Value.String()); flag.Changed && namespace != "" {
-			return namespace
+	if cmd != nil {
+		if flag := cmd.Flag("system-namespace"); flag != nil {
+			if namespace := strings.TrimSpace(flag.Value.String()); flag.Changed && namespace != "" {
+				return namespace
+			}
 		}
 	}
 	if workingDirectory, err := os.Getwd(); err == nil {
-		if discovery, err := workspaceconnection.Discover(workingDirectory); err == nil {
+		if _, discovery, _, err := effectiveWorkspaceConnection(workingDirectory, projectNameFromCommand(cmd)); err == nil {
 			return discovery.Descriptor.ResolvedSystemNamespace()
 		}
 	}
-	if flag := cmd.Flag("system-namespace"); flag != nil {
-		if namespace := strings.TrimSpace(flag.Value.String()); namespace != "" {
-			return namespace
+	if cmd != nil {
+		if flag := cmd.Flag("system-namespace"); flag != nil {
+			if namespace := strings.TrimSpace(flag.Value.String()); namespace != "" {
+				return namespace
+			}
 		}
 	}
 	return defaultSystemNamespace()
@@ -71,4 +87,65 @@ func resolveSystemNamespaceAlias(cmd *cobra.Command, systemNamespace, legacyFlag
 		return systemNamespace, nil
 	}
 	return systemNamespaceFromCommand(cmd), nil
+}
+
+func repositoryConnectionPinsSystemNamespace(cmd *cobra.Command, kubeContext string) bool {
+	wd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	_, discovery, _, err := effectiveWorkspaceConnection(wd, projectNameFromCommand(cmd))
+	if err != nil {
+		return false
+	}
+	descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName)
+	kubeContext = strings.TrimSpace(kubeContext)
+	if descriptorContext != "" && kubeContext != "" && kubeContext != descriptorContext && cmd != nil {
+		for _, name := range []string{"context", "kube-context", "aks-cluster"} {
+			if flag := cmd.Flag(name); flag != nil && flag.Changed {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func discoverSystemWorkspaces(cmd *cobra.Command, r kubeRawRunner, kubeContext, namespace string) (string, tauworkspace.WorkspaceList, error) {
+	if strings.TrimSpace(namespace) != tauworkspace.SystemNamespace || strings.TrimSpace(os.Getenv(systemNamespaceEnvironment)) != "" {
+		return "", tauworkspace.WorkspaceList{}, nil
+	}
+	for _, name := range []string{"system-namespace", "platform-namespace", "namespace"} {
+		if flag := cmd.Flag(name); flag != nil && flag.Changed && (name != "namespace" || strings.Contains(flag.Deprecated, "--system-namespace")) {
+			return "", tauworkspace.WorkspaceList{}, nil
+		}
+	}
+	if repositoryConnectionPinsSystemNamespace(cmd, kubeContext) {
+		return "", tauworkspace.WorkspaceList{}, nil
+	}
+	raw, err := r.Raw(cmd.Context(), []string{"get", "workspaces.tau.azure.com", "--all-namespaces", "-o", "json"}, nil)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "forbidden") {
+			return "", tauworkspace.WorkspaceList{}, nil
+		}
+		return "", tauworkspace.WorkspaceList{}, describeWorkspaceLookupError(err, kubeContext)
+	}
+	list, err := tauworkspace.ParseList([]byte(raw))
+	if err != nil {
+		return "", tauworkspace.WorkspaceList{}, err
+	}
+	seen := map[string]struct{}{}
+	for _, item := range list.Items {
+		if ns := strings.TrimSpace(item.Metadata.Namespace); ns != "" {
+			seen[ns] = struct{}{}
+		}
+	}
+	namespaces := slices.Sorted(maps.Keys(seen))
+	if len(namespaces) > 1 {
+		return "", tauworkspace.WorkspaceList{}, fmt.Errorf("TauWorkspaces exist in multiple namespaces (%s); pass --system-namespace <namespace> or set %s to select one", strings.Join(namespaces, ", "), systemNamespaceEnvironment)
+	}
+	if len(namespaces) == 0 || namespaces[0] == tauworkspace.SystemNamespace {
+		return "", tauworkspace.WorkspaceList{}, nil
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "note: discovered TauGrid system namespace %q (pass --system-namespace %s or set %s to pin it)\n", namespaces[0], namespaces[0], systemNamespaceEnvironment)
+	return namespaces[0], list, nil
 }

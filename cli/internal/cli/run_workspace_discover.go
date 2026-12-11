@@ -70,6 +70,13 @@ func discoverPrimaryWorkspace(cmd *cobra.Command, kubeContext string) (tauworksp
 	if err != nil {
 		return tauworkspace.Workspace{}, err
 	}
+	if len(list.Items) == 0 {
+		if discoveredNS, discovered, err := discoverSystemWorkspaces(cmd, r, kubeContext, systemNamespace); err != nil {
+			return tauworkspace.Workspace{}, err
+		} else if discoveredNS != "" {
+			systemNamespace, list = discoveredNS, discovered
+		}
+	}
 	workspace, err := tauworkspace.SelectPrimary(list)
 	if err != nil {
 		if errors.Is(err, tauworkspace.ErrNoWorkspaces) {

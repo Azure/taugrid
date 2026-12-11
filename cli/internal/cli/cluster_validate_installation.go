@@ -4,9 +4,14 @@
 package cli
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -64,7 +69,63 @@ KubeRay can still use this command as a gate.`,
 			if pollInterval <= 0 {
 				return fmt.Errorf("invalid --poll-interval: must be greater than zero")
 			}
-			disabled := disabledTauGridComponents(cmd, kubeContext, release, namespace)
+			var disabled []installationcheck.Component
+			if values, valuesErr := tauGridReleaseValues(cmd, kubeContext, release, namespace); valuesErr == nil {
+				if disabled, err = installationcheck.DisabledComponents(values); err != nil {
+					fmt.Fprintf(cmd.OutOrStdout(), "Cannot read Helm release %s values (%v); validating every component.\n", release, err)
+				}
+			} else {
+				type helmRelease struct{ Name, Namespace, Chart string }
+				var releases []helmRelease
+				var listOut bytes.Buffer
+				if err = runHelmCommand(cmd.Context(), cmd.InOrStdin(), &listOut, io.Discard, appendKubeContext([]string{"list", "--all-namespaces", "--output", "json"}, kubeContext)); err == nil {
+					err = json.Unmarshal(listOut.Bytes(), &releases)
+				}
+				found := err != nil
+				if msg := strings.ToLower(valuesErr.Error()); found && (strings.Contains(msg, "release: not found") || strings.Contains(msg, "release not found")) {
+					return fmt.Errorf("Helm release %q was not found in namespace %q: %w", release, namespace, valuesErr)
+				}
+				slices.SortFunc(releases, func(a, b helmRelease) int {
+					return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Chart, b.Chart))
+				})
+				var firstUmbrella, firstCore helmRelease
+				var umbrella, core, detected []string
+				for _, r := range releases {
+					if r.Name == release && (r.Namespace == "" || r.Namespace == namespace) {
+						found = true
+						break
+					}
+					chart := strings.TrimSpace(r.Chart)
+					desc := fmt.Sprintf("%s (namespace: %s, chart: %s)", r.Name, r.Namespace, chart)
+					switch {
+					case strings.HasPrefix(chart, "taugrid-core-"):
+						firstCore, core, detected = r, append(core, desc), append(detected, desc)
+					case strings.HasPrefix(chart, "taugrid-"):
+						firstUmbrella, umbrella, detected = r, append(umbrella, desc), append(detected, desc)
+					case strings.HasPrefix(chart, "tau-core-controller-"):
+						detected = append(detected, desc)
+					}
+				}
+				candidate, candidates := firstUmbrella, umbrella
+				if len(candidates) == 0 {
+					candidate, candidates = firstCore, core
+				}
+				explicit := cmd.Flags().Changed("release") || cmd.Flags().Changed("namespace")
+				switch {
+				case found:
+					fmt.Fprintf(cmd.OutOrStdout(), "Cannot read Helm release %s values (%v); validating every component.\n", release, valuesErr)
+				case !explicit && len(candidates) == 1:
+					release, namespace = candidate.Name, candidate.Namespace
+					fmt.Fprintf(cmd.ErrOrStderr(), "note: discovered TauGrid Helm release %q in namespace %q (pass --release %s --namespace %s to pin it)\n", release, namespace, release, namespace)
+					disabled = disabledTauGridComponents(cmd, kubeContext, release, namespace)
+				case !explicit && len(candidates) > 1:
+					return fmt.Errorf("Helm release %q was not found in namespace %q and multiple TauGrid releases were detected (%s); rerun with --release <name> --namespace <namespace>", release, namespace, strings.Join(candidates, ", "))
+				case len(detected) > 0:
+					return fmt.Errorf("Helm release %q was not found in namespace %q; detected TauGrid releases: %s; rerun with --release <name> --namespace <namespace>", release, namespace, strings.Join(detected, ", "))
+				default:
+					return fmt.Errorf("Helm release %q was not found in namespace %q; install TauGrid with `tau cluster install` or rerun with --release <name> --namespace <namespace>", release, namespace)
+				}
+			}
 			return runTauGridInstallationValidation(
 				cmd.Context(),
 				newInstallationCheckRunner(kubeContext),
