@@ -92,11 +92,15 @@ type Run struct {
 	WorkingDirExcludes []string `yaml:"working_dir_excludes"`
 }
 
-const SourceMountPath = "/tau/source"
+const (
+	SourceMountPath   = "/tau/source"
+	DefaultSourcePath = "/workspace"
+)
 
 type Source struct {
 	Image string `yaml:"image"`
 	Path  string `yaml:"path"`
+	Dir   string `yaml:"dir"`
 }
 
 type Workflow struct {
@@ -476,6 +480,9 @@ func parseWithDiagnostics(raw []byte, source string) (Config, []string, error) {
 		}
 		return Config{}, nil, fmt.Errorf("parse %s: %w", source, err)
 	}
+	if cfg.Run.Source != nil && cfg.Run.Source.Dir != "" && cfg.Run.Source.Path == "" {
+		cfg.Run.Source.Path = DefaultSourcePath
+	}
 	if err := cfg.ValidateDirect(); err != nil {
 		return Config{}, nil, fmt.Errorf("validate %s: %w", source, err)
 	}
@@ -611,16 +618,46 @@ func (s *Source) Validate() error {
 	if s == nil {
 		return nil
 	}
-	if err := validatePinnedImage("run.source.image", s.Image); err != nil {
+	sourcePath := s.Path
+	if s.Dir != "" {
+		if strings.TrimSpace(s.Dir) == "" || strings.TrimSpace(s.Dir) != s.Dir || strings.ContainsAny(s.Dir, "\r\n\x00") {
+			return fmt.Errorf("run.source.dir %q must be a non-empty clean path", s.Dir)
+		}
+		named, err := reference.ParseNormalizedNamed(s.Image)
+		if err != nil || named.String() != s.Image || named.Name() != strings.ToLower(named.Name()) {
+			return fmt.Errorf("run.source.image must be a valid OCI image reference without an @sha256 digest when run.source.dir is set")
+		}
+		if _, pinned := named.(reference.Digested); pinned {
+			return fmt.Errorf("run.source.image must not include an @sha256 digest when run.source.dir is set")
+		}
+		if sourcePath == "" {
+			sourcePath = DefaultSourcePath
+		}
+	} else if err := validatePinnedImage("run.source.image", s.Image); err != nil {
 		return err
 	}
-	if err := validateImageAssetPath("run.source.path", s.Path); err != nil {
+	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
 		return err
 	}
-	if s.Path == "/tau-source" || strings.HasPrefix(s.Path, "/tau-source/") {
-		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", s.Path)
+	if strings.ContainsAny(sourcePath, " \t\r\n\\") {
+		return fmt.Errorf("run.source.path %q must not contain whitespace or backslashes", sourcePath)
+	}
+	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
+		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
 	}
 	return nil
+}
+
+func (s Source) PinDigest(digest string) (string, error) {
+	named, err := reference.ParseNormalizedNamed(s.Image)
+	if err != nil {
+		return "", fmt.Errorf("run.source.image %q: %w", s.Image, err)
+	}
+	pinned := named.Name() + "@" + strings.TrimSpace(digest)
+	if err := validatePinnedImage("run.source.image", pinned); err != nil {
+		return "", err
+	}
+	return pinned, nil
 }
 
 func (s *Source) ValidateEntrypoint(entrypoint string) error {

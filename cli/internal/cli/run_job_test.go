@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"gopkg.in/yaml.v3"
 )
@@ -981,6 +983,243 @@ func TestClientDryRunPlaceholderWarningNamesOnlySubstitutedFields(t *testing.T) 
 	}
 	if !strings.Contains(got, "namespace") || !strings.Contains(got, "resolved at submit") {
 		t.Fatalf("warning does not explain the unresolved namespace: %q", got)
+	}
+}
+
+func TestRunSourceDirClientDryRunSkipsDockerAndPinsPlaceholder(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(configPath, []byte(`name: rl-source-dir
+engine: job
+entrypoint: kernels/train.py
+runtime:
+  image: mcr.microsoft.com/azurelinux/base/python:3.12
+compute:
+  gpus: 0
+run:
+  source:
+    dir: ./src
+    image: example.azurecr.io/rl-src:dev
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, o, name, _, err := readRunConfig(configPath)
+	if err != nil {
+		t.Fatalf("readRunConfig: %v", err)
+	}
+	if o.source == nil || o.source.Dir != srcDir || o.source.Path != runconfig.DefaultSourcePath {
+		t.Fatalf("resolved source = %+v, want dir=%q path=%q", o.source, srcDir, runconfig.DefaultSourcePath)
+	}
+	o.dryRun = "client"
+	o.profileName = "tau-cpu-smoke"
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+		t.Fatal("docker buildx must not run during --dry-run=client")
+		return "", nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    name,
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml --dry-run client"); err != nil {
+		t.Fatalf("executeRunJob client dry-run: %v\nstderr:\n%s", err, stderr.String())
+	}
+	rendered := stdout.String()
+	wantImage := "example.azurecr.io/rl-src@" + clientDryRunSourceDigestPlaceholder
+	for _, want := range []string{
+		"name: tau-source",
+		"image: " + wantImage,
+		"- /workspace",
+		"- kernels/train.py",
+		"mountPath: /tau/source",
+		"workingDir: /tau/source",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered Job missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "cuda-rl")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var submitted []byte
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) kubeRawRunner {
+		return rawRunnerFunc(func(_ context.Context, args []string, stdin []byte) (string, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "get localqueue"):
+				return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+			case strings.Contains(joined, "get clusterqueue"):
+				return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+			case strings.Contains(joined, "get resourceflavor"):
+				return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+			case strings.Contains(joined, "create") || strings.Contains(joined, "apply"):
+				submitted = append([]byte(nil), stdin...)
+				return "job.batch/rl-live created\n", nil
+			default:
+				return "{}\n", nil
+			}
+		})
+	}
+
+	wantDigest := "sha256:" + strings.Repeat("a", 64)
+	var gotDir, gotImage, gotPath string
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath string) (string, error) {
+		gotDir, gotImage, gotPath = buildDir, image, sourcePath
+		return wantDigest, nil
+	}
+
+	zeroGPUs := 0
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-cpu-smoke"
+	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	o.script = "train.py"
+	o.jobGPUs = &zeroGPUs
+	o.namespace = "test-workspace"
+	o.queue = "jobqueue"
+	o.disableDefaultPriorities = true
+	o.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+	var stdout, stderr bytes.Buffer
+	if err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    "rl-live",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml"); err != nil {
+		t.Fatalf("executeRunJob live: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if gotDir != srcDir || gotImage != "example.azurecr.io/rl-src:dev" || gotPath != "/opt/rl" {
+		t.Fatalf("builder args = (%q, %q, %q), want (%q, %q, %q)", gotDir, gotImage, gotPath, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
+	}
+	if len(submitted) == 0 {
+		t.Fatal("expected submitted manifest to be captured")
+	}
+	rendered := string(submitted)
+	for _, want := range []string{
+		"image: example.azurecr.io/rl-src@" + wantDigest,
+		"- /opt/rl",
+		workloadmeta.AnnotationPayloadDigest + ":",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("submitted manifest missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestRunSourceDirMissingOrNotDirectoryFails(t *testing.T) {
+	dir := t.TempDir()
+	regularFile := filepath.Join(dir, "not-a-dir.txt")
+	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name      string
+		sourceDir string
+		want      string
+	}{
+		{name: "missing", sourceDir: filepath.Join(dir, "does-not-exist"), want: "run.source.dir"},
+		{name: "file", sourceDir: regularFile, want: "not a directory"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zeroGPUs := 0
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = "tau-cpu-smoke"
+			o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+			o.script = "train.py"
+			o.jobGPUs = &zeroGPUs
+			o.dryRun = "client"
+			o.source = &runconfig.Source{Dir: tt.sourceDir, Image: "example.azurecr.io/rl-src:dev"}
+			attachAuthoritativeProfileForTest(&o)
+			setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+
+			var stdout, stderr bytes.Buffer
+			err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+				Name:    "bad-dir",
+				Options: resolveRunJobOptions(o),
+			}, "tau run --dry-run client")
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := "sha256:" + strings.Repeat("b", 64)
+	fakeDigest := wantDigest
+	var gotArgs []string
+	var gotDockerfile string
+	origDocker := runSourceImageDocker
+	t.Cleanup(func() { runSourceImageDocker = origDocker })
+	runSourceImageDocker = func(_ context.Context, _, _ io.Writer, args []string) error {
+		gotArgs = append([]string(nil), args...)
+		var metaPath, dockerfilePath string
+		for i := 0; i < len(args)-1; i++ {
+			switch args[i] {
+			case "--metadata-file":
+				metaPath = args[i+1]
+			case "-f":
+				dockerfilePath = args[i+1]
+			}
+		}
+		dfBytes, err := os.ReadFile(dockerfilePath)
+		if err != nil {
+			return err
+		}
+		gotDockerfile = string(dfBytes)
+		return os.WriteFile(metaPath, []byte(fmt.Sprintf(`{"containerimage.digest":%q}`+"\n", fakeDigest)), 0o600)
+	}
+
+	var stderr bytes.Buffer
+	gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace")
+	if err != nil {
+		t.Fatalf("buildAndPushSourceImage: %v", err)
+	}
+	if gotDigest != wantDigest {
+		t.Fatalf("digest = %q, want %q", gotDigest, wantDigest)
+	}
+	wantDockerfile := "FROM " + sourceImageBase + "\nCOPY . /workspace\n"
+	if gotDockerfile != wantDockerfile {
+		t.Fatalf("Dockerfile = %q, want %q", gotDockerfile, wantDockerfile)
+	}
+	if len(gotArgs) != 10 || gotArgs[0] != "buildx" || gotArgs[1] != "build" || gotArgs[2] != "--push" || gotArgs[3] != "--metadata-file" || gotArgs[5] != "-f" || gotArgs[7] != "-t" || gotArgs[8] != "example.azurecr.io/rl-src:dev" || gotArgs[9] != srcDir {
+		t.Fatalf("docker args = %q", gotArgs)
+	}
+
+	fakeDigest = " "
+	if _, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace"); err == nil || !strings.Contains(err.Error(), "missing containerimage.digest") {
+		t.Fatalf("expected missing digest error, got %v", err)
 	}
 }
 

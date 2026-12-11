@@ -403,6 +403,116 @@ run:
 	}
 }
 
+func TestParseAcceptsSourceDirForDirectJob(t *testing.T) {
+	cfg, err := parse([]byte(`name: source-dir-default
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: ./src
+    image: example.azurecr.io/rl-src:dev
+`), "tau.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Run.Source == nil || cfg.Run.Source.Dir != "./src" || cfg.Run.Source.Image != "example.azurecr.io/rl-src:dev" || cfg.Run.Source.Path != DefaultSourcePath {
+		t.Fatalf("source = %+v", cfg.Run.Source)
+	}
+	if err := cfg.ValidateExecution("job"); err != nil {
+		t.Fatalf("validate job execution: %v", err)
+	}
+	pinned, err := cfg.Run.Source.PinDigest("sha256:" + strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("PinDigest: %v", err)
+	}
+	if pinned != "example.azurecr.io/rl-src@sha256:"+strings.Repeat("a", 64) {
+		t.Fatalf("pinned = %q", pinned)
+	}
+	if _, err := cfg.Run.Source.PinDigest("sha256:short"); err == nil {
+		t.Fatal("expected invalid digest rejection")
+	}
+
+	explicit, err := parse([]byte(`name: source-dir-explicit
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: src
+    image: example.azurecr.io/rl-src
+    path: /opt/rl
+`), "tau.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit.Run.Source.Path != "/opt/rl" {
+		t.Fatalf("explicit path = %q, want /opt/rl", explicit.Run.Source.Path)
+	}
+}
+
+func TestSourceDirFailsClosed(t *testing.T) {
+	digest := strings.Repeat("f", 64)
+	tests := []struct {
+		name string
+		src  Source
+		want string
+	}{
+		{
+			name: "digest pinned image with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src@sha256:" + digest},
+			want: "must not include an @sha256 digest",
+		},
+		{
+			name: "tagged and digested image with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev@sha256:" + digest},
+			want: "must not include an @sha256 digest",
+		},
+		{
+			name: "missing image with dir",
+			src:  Source{Dir: "./src"},
+			want: "valid OCI image reference without an @sha256 digest",
+		},
+		{
+			name: "implicit registry with dir",
+			src:  Source{Dir: "./src", Image: "rl-src:dev"},
+			want: "valid OCI image reference without an @sha256 digest",
+		},
+		{
+			name: "whitespace only dir",
+			src:  Source{Dir: "   ", Image: "example.azurecr.io/rl-src:dev"},
+			want: "run.source.dir",
+		},
+		{
+			name: "surrounding whitespace dir",
+			src:  Source{Dir: " ./src ", Image: "example.azurecr.io/rl-src:dev"},
+			want: "run.source.dir",
+		},
+		{
+			name: "relative source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "workspace"},
+			want: "clean absolute path",
+		},
+		{
+			name: "hidden staging path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/tau-source/app"},
+			want: "hidden by Tau's staging volume",
+		},
+		{
+			name: "whitespace in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/workspace\nRUN id"},
+			want: "whitespace",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Entrypoint: "train.py", Run: Run{Source: &tt.src}}
+			err := cfg.ValidateDirect()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ValidateDirect error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestSourceFailsClosed(t *testing.T) {
 	digest := strings.Repeat("e", 64)
 	validSource := &Source{
@@ -1110,6 +1220,7 @@ func TestConfigFieldPathsIncludeStructSliceChildren(t *testing.T) {
 		paths[path] = true
 	}
 	for _, want := range []string{
+		"run.source.dir",
 		"run.source.image",
 		"run.source.path",
 		"storage.image_assets.name",
@@ -1424,11 +1535,12 @@ func TestConfigHashCoversBehaviorFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variants := []Config{base, base, base, base}
+	variants := []Config{base, base, base, base, base}
 	variants[0].Compute.CPURequest = "2"
 	variants[1].Runtime.Env = map[string]string{"EPOCHS": "2"}
 	variants[2].Storage.Output = "/data/other"
-	variants[3].Runtime.ShmSize = "64Gi"
+	variants[3].Run.Source = &Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: DefaultSourcePath}
+	variants[4].Runtime.ShmSize = "64Gi"
 	for i, variant := range variants {
 		hash, err := variant.Hash()
 		if err != nil {
