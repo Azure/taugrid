@@ -29,6 +29,8 @@ type resolvedRunJobOptions struct {
 	runProfile
 
 	workingDir              string
+	projectWorkingDir       string
+	workingDirExcludes      []string
 	source                  *runconfig.Source
 	volumeSpecs             []string
 	mountSpecs              []string
@@ -121,6 +123,8 @@ func resolveRunJobOptions(o unresolvedRunOptions) resolvedRunJobOptions {
 		resolvedDirectRunOptions: resolveDirectRunOptions(o),
 		runProfile:               o.runProfile,
 		workingDir:               o.workingDir.jobContainerPath(),
+		projectWorkingDir:        o.workingDir.localProjectPath(),
+		workingDirExcludes:       slices.Clone(o.workingDir.excludes),
 		source:                   o.source,
 		volumeSpecs:              slices.Clone(o.volumeSpecs),
 		mountSpecs:               slices.Clone(o.mountSpecs),
@@ -142,7 +146,7 @@ func resolveRunRayJobOptions(o unresolvedRunOptions) resolvedRunRayJobOptions {
 		resolvedDirectRunOptions: resolveDirectRunOptions(o),
 		runRayJobResources:       o.runRayJobResources,
 		runRayJobTuning:          o.runRayJobTuning,
-		workingDir:               o.workingDir.rayProjectPath(),
+		workingDir:               o.workingDir.localProjectPath(),
 		workingDirExcludes:       slices.Clone(o.workingDir.excludes),
 		runtimePip:               slices.Clone(o.runtimePip),
 		ttlSecondsAfterFinished:  ttlSecondsAfterFinished,

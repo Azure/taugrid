@@ -130,6 +130,7 @@ const (
 	AnnotationPayloadDigest         = "tau.azure.com/payload-digest"
 	AnnotationManifestPayloadDigest = "tau.azure.com/manifest-payload-digest"
 	AnnotationScriptPayloadDigest   = "tau.azure.com/script-payload-digest"
+	AnnotationSourcePayloadDigest   = "tau.azure.com/source-payload-digest"
 )
 
 const (

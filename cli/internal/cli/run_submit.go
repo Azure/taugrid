@@ -341,6 +341,8 @@ func runSubmissionGVR(resource string) (schema.GroupVersionResource, error) {
 		return schema.GroupVersionResource{Group: "ray.io", Version: "v1", Resource: "rayjobs"}, nil
 	case "service", "services":
 		return schema.GroupVersionResource{Version: "v1", Resource: "services"}, nil
+	case "configmap", "configmaps":
+		return schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, nil
 	case "secret", "secrets":
 		return schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, nil
 	case "secretproviderclass", "secretproviderclasses", secretProviderClassResource:

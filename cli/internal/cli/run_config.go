@@ -155,9 +155,15 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	}
 	o.engine = engine
 	entrypoint := firstNonEmpty(c.Run.Entrypoint, c.Run.Script, c.Entrypoint, c.Script)
+	isDirectJobWorkingDir := strings.TrimSpace(c.Run.WorkingDir) != "" &&
+		c.Workflow.File == "" &&
+		!c.LooksLikeManagedWorkflow() &&
+		(engine == runconfig.EngineJob || (engine == "" && c.DefaultsToDirectJob()))
 	if c.Run.Source != nil {
 		source := *c.Run.Source
 		o.source = &source
+		o.script = strings.TrimSpace(entrypoint)
+	} else if isDirectJobWorkingDir {
 		o.script = strings.TrimSpace(entrypoint)
 	} else {
 		o.script = configRelativePath(baseDir, entrypoint)
@@ -358,18 +364,18 @@ func runConfigExperimentMetadata(e runconfig.Experiment) runExperimentMetadata {
 }
 
 func resolveConfigWorkingDirectory(c runconfig.Config, baseDir string) (dispatchWorkingDir, error) {
-	rayProjectDir := strings.TrimSpace(c.Run.WorkingDir)
+	projectDir := strings.TrimSpace(c.Run.WorkingDir)
 	jobContainerDir := strings.TrimSpace(c.Runtime.WorkingDir)
-	if rayProjectDir != "" && jobContainerDir != "" {
+	if projectDir != "" && jobContainerDir != "" {
 		return dispatchWorkingDir{}, fmt.Errorf(
-			"runtime.working_dir and run.working_dir cannot be used together; runtime.working_dir sets a Job container path while run.working_dir ships a local project through Ray",
+			"runtime.working_dir and run.working_dir cannot be used together; runtime.working_dir sets a Job container path while run.working_dir ships a local project directory",
 		)
 	}
 	if jobContainerDir != "" {
 		return jobContainerWorkingDirectory(c.Runtime.WorkingDir), nil
 	}
-	if rayProjectDir != "" {
-		return rayProjectWorkingDirectory(
+	if projectDir != "" {
+		return localProjectWorkingDirectory(
 			configRelativePath(baseDir, c.Run.WorkingDir),
 			c.Run.WorkingDirExcludes,
 		), nil

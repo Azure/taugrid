@@ -49,7 +49,7 @@ var fieldCatalog = map[string]FieldInfo{
 	"run.source.image":               {Status: statusDirectOnly, Description: "Source OCI image pinned by an exact sha256 digest."},
 	"run.source.path":                {Status: statusDirectOnly, Description: "Clean absolute source directory inside the pinned image. Tau copies it into /tau/source."},
 	"run.ttl_seconds_after_finished": {Status: statusDirectOnly, Description: "Direct Job or RayJob retention in seconds after completion or failure (1-2147483647). Jobs default to 28800, or 600 with a hot-volume claim; RayJobs default to 15."},
-	"run.working_dir":                {Status: statusSupported, Description: "Project directory shipped with the run so sibling modules and local packages import on workers; resolved relative to the config file."},
+	"run.working_dir":                {Status: statusSupported, Description: "Local project directory packaged and shipped with the run for direct Job or RayJob execution; resolved relative to the config file."},
 	"run.working_dir_excludes":       {Status: statusSupported, Description: "Extra glob patterns excluded from the shipped project directory."},
 	"run.image":                      {Status: statusSupported, Description: "Nested container image override when runtime.image is not set."},
 	"run.main_script":                {Status: statusSupported, Description: "Main script passed to workflow rendering when workflow.file is used."},
@@ -67,7 +67,7 @@ var fieldCatalog = map[string]FieldInfo{
 
 	"runtime":               {Status: statusSupported, Description: "Container runtime settings for direct run configs."},
 	"runtime.image":         {Status: statusSupported, Description: "Container image override."},
-	"runtime.working_dir":   {Status: statusDirectOnly, Description: "Clean absolute initial working directory inside the main container. Direct Jobs only; maps to Kubernetes container.workingDir and does not ship local files.", Notes: "This is distinct from RayJob-only run.working_dir, which is a host-relative project directory packaged into Ray runtime_env."},
+	"runtime.working_dir":   {Status: statusDirectOnly, Description: "Clean absolute initial working directory inside the main container. Direct Jobs only; maps to Kubernetes container.workingDir and does not ship local files.", Notes: "This is distinct from run.working_dir, which ships a local project directory into the workload (mounted at /tau/source for direct Jobs or packaged into Ray runtime_env for RayJobs)."},
 	"runtime.pip":           {Status: statusSupported, Description: "Python packages installed through Ray runtime_env for RayJob dispatch."},
 	"runtime.env":           {Status: statusSupported, Description: "Literal non-secret environment variables."},
 	"runtime.env_secret":    {Status: statusSupported, Description: "Secret-backed environment variables as a map from env var name to SECRET_NAME:KEY. Client dry-run redacts the referenced Secret name and key while showing that a secret dependency exists."},

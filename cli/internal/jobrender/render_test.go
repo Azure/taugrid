@@ -4,6 +4,8 @@
 package jobrender
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
 	"github.com/Azure/taugrid/core/envspec"
+	"github.com/Azure/taugrid/core/fileutil"
 	"github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
 	runtopology "github.com/Azure/taugrid/core/topology"
@@ -350,6 +353,222 @@ func TestRender_SourceRejectsStorageCollision(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "overlaps storage mount") {
 		t.Fatalf("collision error = %v", err)
+	}
+}
+
+func TestRender_SourceArchiveRendersConfigMapAndUnpackInitContainer(t *testing.T) {
+	archive := []byte("fake-tar-gz-payload-bytes")
+	out, err := Render(trainProfile(), Options{
+		Name:          "breakout-rl",
+		Namespace:     "tau-default",
+		ScriptPath:    "ocean/breakout/run.sh",
+		SourceArchive: archive,
+		ScriptArgs:    []string{"--steps", "1000"},
+		Annotations: map[string]string{
+			workloadmeta.AnnotationSubmissionID: "sub-123",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "TAU_SCRIPT_B64") {
+		t.Fatalf("source archive must not embed TAU_SCRIPT_B64:\n%s", out)
+	}
+
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML docs (ConfigMap + Job), got %d:\n%s", len(docs), out)
+	}
+	cm := docs[0]
+	if cm["kind"] != "ConfigMap" {
+		t.Fatalf("first doc kind = %v, want ConfigMap", cm["kind"])
+	}
+	cmMeta := cm["metadata"].(map[string]any)
+	if cmMeta["name"] != "breakout-rl-source" || cmMeta["namespace"] != "tau-default" {
+		t.Fatalf("ConfigMap metadata = %v", cmMeta)
+	}
+	cmAnnotations := cmMeta["annotations"].(map[string]any)
+	if cmAnnotations[workloadmeta.AnnotationSubmissionID] != "sub-123" {
+		t.Fatalf("ConfigMap submission annotation = %v", cmAnnotations)
+	}
+	binaryData := cm["binaryData"].(map[string]any)
+	decoded, err := base64.StdEncoding.DecodeString(binaryData[SourceArchiveKey].(string))
+	if err != nil {
+		t.Fatalf("decode binaryData: %v", err)
+	}
+	if !bytes.Equal(decoded, archive) {
+		t.Fatalf("decoded binaryData = %q, want %q", decoded, archive)
+	}
+
+	job := docs[1]
+	if job["kind"] != "Job" {
+		t.Fatalf("second doc kind = %v, want Job", job["kind"])
+	}
+	jobAnnotations := job["metadata"].(map[string]any)["annotations"].(map[string]any)
+	if got, want := jobAnnotations[workloadmeta.AnnotationSourcePayloadDigest], fileutil.SHA256Hex(archive); got != want {
+		t.Fatalf("source payload digest = %v, want %s", got, want)
+	}
+	pod := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	inits := pod["initContainers"].([]any)
+	if len(inits) != 1 {
+		t.Fatalf("initContainers = %v", inits)
+	}
+	unpack := inits[0].(map[string]any)
+	if unpack["name"] != "tau-source-unpack" || unpack["image"] != trainProfile().Runtime.Image {
+		t.Fatalf("unpack initContainer = %v", unpack)
+	}
+	if got := fmt.Sprint(unpack["args"]); !strings.Contains(got, "tar -xzf /tau/source-archive/source.tar.gz -C /tau/source") ||
+		!strings.Contains(got, `chmod a+x "/tau/source/$1"`) ||
+		!strings.Contains(got, "ocean/breakout/run.sh") {
+		t.Fatalf("unpack args = %v", unpack["args"])
+	}
+	main := pod["containers"].([]any)[0].(map[string]any)
+	if main["workingDir"] != runconfig.SourceMountPath {
+		t.Fatalf("main workingDir = %v, want %s", main["workingDir"], runconfig.SourceMountPath)
+	}
+	if got := fmt.Sprint(main["command"]); !strings.Contains(got, "exec /tau/source/ocean/breakout/run.sh --steps 1000") {
+		t.Fatalf("main command = %v", main["command"])
+	}
+}
+
+func TestRender_SourceArchivePythonEntrypointAndRestrictedSecurity(t *testing.T) {
+	out, err := Render(trainProfile(), Options{
+		Name:          "py-working-dir",
+		Namespace:     "tau-default",
+		ScriptPath:    "train/run.py",
+		SourceArchive: []byte("py-archive"),
+		SecurityMode:  runconfig.SecurityModeRestricted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 docs, got %d", len(docs))
+	}
+	pod := docs[1]["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	unpack := pod["initContainers"].([]any)[0].(map[string]any)
+	if got := fmt.Sprint(unpack["args"]); strings.Contains(got, "chmod a+x") {
+		t.Fatalf("python entrypoint should not need chmod a+x: %v", unpack["args"])
+	}
+	unpackSC := unpack["securityContext"].(map[string]any)
+	if unpackSC["runAsNonRoot"] != true || unpackSC["allowPrivilegeEscalation"] != false {
+		t.Fatalf("unpack initContainer did not receive restricted securityContext: %v", unpackSC)
+	}
+	main := pod["containers"].([]any)[0].(map[string]any)
+	if got := fmt.Sprint(main["command"]); !strings.Contains(got, "exec python3 /tau/source/train/run.py") {
+		t.Fatalf("main command = %v", main["command"])
+	}
+}
+
+func TestRender_SourceArchiveMultiNodeEmitsThreeDocs(t *testing.T) {
+	p := trainProfile()
+	p.Resources.GPU.Count = 8
+	out, err := Render(p, Options{
+		Name:             "mn-working-dir",
+		Namespace:        "tau-default",
+		ScriptPath:       "train.py",
+		SourceArchive:    []byte("mn-archive"),
+		Launcher:         "torchrun",
+		Nodes:            2,
+		ProcessesPerNode: 8,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := parseMultiDocYAML(t, out)
+	if len(docs) != 3 {
+		t.Fatalf("expected 3 docs (ConfigMap + Service + Job), got %d:\n%s", len(docs), out)
+	}
+	if docs[0]["kind"] != "ConfigMap" || docs[1]["kind"] != "Service" || docs[2]["kind"] != "Job" {
+		t.Fatalf("unexpected doc kinds: %v %v %v", docs[0]["kind"], docs[1]["kind"], docs[2]["kind"])
+	}
+}
+
+func TestRender_SourceArchiveValidationErrors(t *testing.T) {
+	oversize := make([]byte, MaxSourceArchiveBytes+1)
+	tests := []struct {
+		name string
+		opts Options
+		want string
+	}{
+		{
+			name: "oversize archive",
+			opts: Options{
+				Name:          "too-big",
+				Namespace:     "tau-default",
+				ScriptPath:    "train.py",
+				SourceArchive: oversize,
+			},
+			want: "run.working_dir_excludes",
+		},
+		{
+			name: "conflicts with run.source",
+			opts: Options{
+				Name:          "conflict-src",
+				Namespace:     "tau-default",
+				ScriptPath:    "train.py",
+				SourceArchive: []byte("x"),
+				Source: &runconfig.Source{
+					Image: "example.azurecr.io/src@sha256:" + strings.Repeat("a", 64),
+					Path:  "/workspace",
+				},
+			},
+			want: "run.source and run.working_dir cannot be used together",
+		},
+		{
+			name: "conflicts with runtime.working_dir",
+			opts: Options{
+				Name:          "conflict-wd",
+				Namespace:     "tau-default",
+				ScriptPath:    "train.py",
+				SourceArchive: []byte("x"),
+				WorkingDir:    "/workspace",
+			},
+			want: "runtime.working_dir and run.working_dir cannot be used together",
+		},
+		{
+			name: "rejects escaping entrypoint",
+			opts: Options{
+				Name:          "bad-entry",
+				Namespace:     "tau-default",
+				ScriptPath:    "../escape.py",
+				SourceArchive: []byte("x"),
+			},
+			want: "clean relative path",
+		},
+		{
+			name: "rejects storage collision on source mount",
+			opts: Options{
+				Name:          "collision-mount",
+				Namespace:     "tau-default",
+				ScriptPath:    "train.py",
+				SourceArchive: []byte("x"),
+				Volumes:       []Volume{{Name: "extra", PVC: "data"}},
+				VolumeMounts:  []VolumeMount{{Name: "extra", MountPath: "/tau/source/sub"}},
+			},
+			want: "overlaps storage mount",
+		},
+		{
+			name: "rejects storage collision on archive volume name",
+			opts: Options{
+				Name:          "collision-vol",
+				Namespace:     "tau-default",
+				ScriptPath:    "train.py",
+				SourceArchive: []byte("x"),
+				Volumes:       []Volume{{Name: "tau-source-archive", PVC: "data"}},
+				VolumeMounts:  []VolumeMount{{Name: "tau-source-archive", MountPath: "/opt/extra"}},
+			},
+			want: "already used by storage",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Render(trainProfile(), tt.opts)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Render error = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }
 

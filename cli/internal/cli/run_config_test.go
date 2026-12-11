@@ -2235,6 +2235,54 @@ policy:
 	}
 }
 
+func TestRunConfigDryRunSyncsLocalWorkingDirForDirectJob(t *testing.T) {
+	root := t.TempDir()
+	writeProjectFile(t, root, "ocean/breakout/breakout.cu", "__global__ void step() {}\n")
+	writeProjectFile(t, root, "config/breakout.ini", "lr = 0.0003\n")
+	writeProjectFile(t, root, "ocean/breakout/run.sh", "#!/bin/sh\necho breakout\n")
+	writeProjectFile(t, root, "checkpoints/ignored.pt", "big")
+	config := writeProjectFile(t, root, "tau/breakout.yaml", `name: breakout-rl
+engine: job
+entrypoint: ocean/breakout/run.sh
+run:
+  working_dir: ..
+  working_dir_excludes:
+    - checkpoints
+runtime:
+  image: example.azurecr.io/pufferlib:latest
+  security:
+    mode: restricted
+compute:
+  gpus: 0
+policy:
+  namespace: tau-default
+  queue: research-training
+`)
+
+	rendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+	for _, want := range []string{
+		"kind: ConfigMap",
+		"name: breakout-rl-source",
+		"source.tar.gz:",
+		"kind: Job",
+		"tau.azure.com/source-payload-digest:",
+		"name: tau-source-unpack",
+		"tar -xzf /tau/source-archive/source.tar.gz -C /tau/source",
+		`chmod a+x "/tau/source/$1"`,
+		"mountPath: /tau/source",
+		"workingDir: /tau/source",
+		"exec /tau/source/ocean/breakout/run.sh",
+		"runAsNonRoot: true",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("working_dir dry-run missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "TAU_SCRIPT_B64") {
+		t.Fatalf("working_dir dry-run must not embed TAU_SCRIPT_B64:\n%s", rendered)
+	}
+}
+
 func TestRunConfigAcceptsRayTuneLauncher(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "tune.py")

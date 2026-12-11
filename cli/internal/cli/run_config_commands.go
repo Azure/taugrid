@@ -125,7 +125,7 @@ func checkEntrypointImports(o unresolvedRunOptions) error {
 	if o.source != nil {
 		return nil
 	}
-	if strings.TrimSpace(o.workingDir.rayProjectPath()) != "" {
+	if strings.TrimSpace(o.workingDir.localProjectPath()) != "" {
 		return nil
 	}
 	script := o.script

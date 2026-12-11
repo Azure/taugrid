@@ -24,6 +24,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/cli/internal/storageprobe"
 	"github.com/Azure/taugrid/core/envspec"
+	"github.com/Azure/taugrid/core/fileutil"
 	"github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/topology"
@@ -34,6 +35,11 @@ const (
 	c10dPort = 29500
 
 	HeadlessSuffix = "-headless"
+	SourceSuffix   = "-source"
+
+	SourceArchiveKey       = "source.tar.gz"
+	SourceArchiveMountPath = "/tau/source-archive"
+	MaxSourceArchiveBytes  = 768 << 10
 
 	HotVolumeTTLSecondsAfterFinished int64 = 600
 )
@@ -53,8 +59,9 @@ type Options struct {
 	CPULimit      string
 	MemoryLimit   string
 
-	ScriptPath string
-	Source     *runconfig.Source
+	ScriptPath    string
+	Source        *runconfig.Source
+	SourceArchive []byte
 
 	WorkingDir string
 
@@ -209,7 +216,7 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 	if err := validateImageAssetStorageCollisions(storagePlan, o.ImageAssets); err != nil {
 		return nil, err
 	}
-	if err := validateSourceStorageCollisions(storagePlan, o.Source); err != nil {
+	if err := validateSourceStorageCollisions(storagePlan, o.Source, len(o.SourceArchive) > 0); err != nil {
 		return nil, err
 	}
 	if storagePlan.HasDurableData {
@@ -305,11 +312,15 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if o.Nodes > 1 {
-		svc := buildHeadlessService(o)
-		return marshalMultiDoc(svc, job)
+	var docs []any
+	if len(o.SourceArchive) > 0 {
+		docs = append(docs, buildSourceConfigMap(o))
 	}
-	return marshal(job)
+	if o.Nodes > 1 {
+		docs = append(docs, buildHeadlessService(o))
+	}
+	docs = append(docs, job)
+	return marshalMultiDoc(docs...)
 }
 
 func (o Options) validate() error {
@@ -336,6 +347,25 @@ func (o Options) validate() error {
 	}
 	if o.Source != nil && o.WorkingDir != "" {
 		return fmt.Errorf("runtime.working_dir and run.source cannot be used together; run.source fixes the container working directory at %s", runconfig.SourceMountPath)
+	}
+	if len(o.SourceArchive) > 0 {
+		if o.Source != nil {
+			return fmt.Errorf("run.source and run.working_dir cannot be used together")
+		}
+		if o.WorkingDir != "" {
+			return fmt.Errorf("runtime.working_dir and run.working_dir cannot be used together; run.working_dir fixes the container working directory at %s", runconfig.SourceMountPath)
+		}
+		if len(o.SourceArchive) > MaxSourceArchiveBytes {
+			return fmt.Errorf(
+				"run.working_dir archive is %d bytes, exceeding the %d bytes (%d KiB) ConfigMap limit; exclude unneeded files with run.working_dir_excludes or publish an OCI image with run.source",
+				len(o.SourceArchive),
+				MaxSourceArchiveBytes,
+				MaxSourceArchiveBytes>>10,
+			)
+		}
+		if err := runconfig.ValidateWorkingDirEntrypoint(o.ScriptPath); err != nil {
+			return err
+		}
 	}
 	if o.TTLSecondsAfterFinished < 0 {
 		return errors.New("Options.TTLSecondsAfterFinished must be >= 0")
@@ -460,7 +490,7 @@ func resolveCommand(o Options) ([]string, map[string]string, error) {
 		}
 		return o.Command, nil, nil
 	}
-	if o.Source != nil {
+	if o.Source != nil || len(o.SourceArchive) > 0 {
 		return resolveSourceCommand(o)
 	}
 	if o.ScriptPath != "" {
@@ -854,6 +884,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	}
 	applyImageAssets(pod, container, o.ImageAssets)
 	applySource(pod, container, o.Source, o.ScriptPath)
+	applySourceArchive(pod, container, o, image, p.Runtime.ImagePullPolicy)
 
 	containers := []any{container}
 	if o.MetricsOffload.Enabled() {
@@ -965,10 +996,13 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	}
 	hasExecution := o.Launcher == "torchrun"
 	checkpointArtifact := strings.TrimSpace(o.CheckpointArtifact)
-	if len(o.Annotations) > 0 || len(topologyPlan.Annotations) > 0 || len(gpu.Annotations()) > 0 || hasExecution || checkpointArtifact != "" {
+	if len(o.Annotations) > 0 || len(topologyPlan.Annotations) > 0 || len(gpu.Annotations()) > 0 || hasExecution || checkpointArtifact != "" || len(o.SourceArchive) > 0 {
 		annotations := map[string]any{}
 		if checkpointArtifact != "" {
 			annotations[workloadmeta.AnnotationCheckpointArtifact] = checkpointArtifact
+		}
+		if len(o.SourceArchive) > 0 {
+			annotations[workloadmeta.AnnotationSourcePayloadDigest] = fileutil.SHA256Hex(o.SourceArchive)
 		}
 		for k, v := range o.Annotations {
 			if k != "" && v != "" {
@@ -1076,16 +1110,87 @@ func applySource(pod, container map[string]any, source *runconfig.Source, entryp
 	container["workingDir"] = runconfig.SourceMountPath
 }
 
-func validateSourceStorageCollisions(plan storagePlan, source *runconfig.Source) error {
-	if source == nil {
+func applySourceArchive(pod, container map[string]any, o Options, image, imagePullPolicy string) {
+	if len(o.SourceArchive) == 0 {
+		return
+	}
+	initContainers, _ := pod["initContainers"].([]any)
+	volumes, _ := pod["volumes"].([]any)
+	mounts, _ := container["volumeMounts"].([]any)
+
+	isPython := o.Launcher == "python" || o.Launcher == "torchrun" || strings.EqualFold(filepath.Ext(o.ScriptPath), ".py")
+	args := []string{
+		"-c",
+		fmt.Sprintf("tar -xzf %s/%s -C %s && chmod -R a+rwX %s", SourceArchiveMountPath, SourceArchiveKey, runconfig.SourceMountPath, runconfig.SourceMountPath),
+	}
+	if !isPython {
+		args = []string{
+			"-c",
+			fmt.Sprintf(`tar -xzf %s/%s -C %s && chmod -R a+rwX %s && chmod a+x "%s/$1"`, SourceArchiveMountPath, SourceArchiveKey, runconfig.SourceMountPath, runconfig.SourceMountPath, runconfig.SourceMountPath),
+			"tau-source-unpack",
+			o.ScriptPath,
+		}
+	}
+	unpackInit := map[string]any{
+		"name":    "tau-source-unpack",
+		"image":   image,
+		"command": []string{"/bin/sh"},
+		"args":    args,
+		"volumeMounts": []any{
+			map[string]any{
+				"name":      "tau-source-archive",
+				"mountPath": SourceArchiveMountPath,
+				"readOnly":  true,
+			},
+			map[string]any{
+				"name":      "tau-source",
+				"mountPath": runconfig.SourceMountPath,
+			},
+		},
+	}
+	if imagePullPolicy != "" {
+		unpackInit["imagePullPolicy"] = imagePullPolicy
+	}
+	initContainers = append(initContainers, unpackInit)
+	volumes = append(volumes,
+		map[string]any{
+			"name":     "tau-source",
+			"emptyDir": map[string]any{},
+		},
+		map[string]any{
+			"name": "tau-source-archive",
+			"configMap": map[string]any{
+				"name": o.Name + SourceSuffix,
+			},
+		},
+	)
+	mounts = append(mounts, map[string]any{
+		"name":      "tau-source",
+		"mountPath": runconfig.SourceMountPath,
+	})
+	pod["initContainers"] = initContainers
+	pod["volumes"] = volumes
+	container["volumeMounts"] = mounts
+	container["workingDir"] = runconfig.SourceMountPath
+}
+
+func validateSourceStorageCollisions(plan storagePlan, source *runconfig.Source, hasSourceArchive bool) error {
+	if source == nil && !hasSourceArchive {
 		return nil
 	}
+	field := "run.source"
+	if hasSourceArchive {
+		field = "run.working_dir"
+	}
 	if plan.hasVolumeName("tau-source") {
-		return fmt.Errorf("run.source generates volume name %q already used by storage", "tau-source")
+		return fmt.Errorf("%s generates volume name %q already used by storage", field, "tau-source")
+	}
+	if hasSourceArchive && plan.hasVolumeName("tau-source-archive") {
+		return fmt.Errorf("%s generates volume name %q already used by storage", field, "tau-source-archive")
 	}
 	for _, mount := range plan.VolumeMounts {
 		if mountPathsOverlap(runconfig.SourceMountPath, mount.MountPath) {
-			return fmt.Errorf("run.source mount path %q overlaps storage mount %q", runconfig.SourceMountPath, mount.MountPath)
+			return fmt.Errorf("%s mount path %q overlaps storage mount %q", field, runconfig.SourceMountPath, mount.MountPath)
 		}
 	}
 	return nil
@@ -1720,10 +1825,6 @@ func renderExtraFlags(flags map[string]string) string {
 	return b.String()
 }
 
-func marshal(obj any) ([]byte, error) {
-	return marshalMultiDoc(obj)
-}
-
 func marshalMultiDoc(objects ...any) ([]byte, error) {
 	var buf strings.Builder
 	enc := yaml.NewEncoder(&buf)
@@ -1737,6 +1838,29 @@ func marshalMultiDoc(objects ...any) ([]byte, error) {
 		return nil, err
 	}
 	return []byte(buf.String()), nil
+}
+
+func buildSourceConfigMap(o Options) map[string]any {
+	metadata := map[string]any{
+		"name":      o.Name + SourceSuffix,
+		"namespace": o.Namespace,
+		"labels": map[string]any{
+			workloadmeta.LabelManagedBy: workloadmeta.ManagedByValue,
+		},
+	}
+	if submissionID := o.Annotations[workloadmeta.AnnotationSubmissionID]; submissionID != "" {
+		metadata["annotations"] = map[string]any{
+			workloadmeta.AnnotationSubmissionID: submissionID,
+		}
+	}
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   metadata,
+		"binaryData": map[string]any{
+			SourceArchiveKey: base64.StdEncoding.EncodeToString(o.SourceArchive),
+		},
+	}
 }
 
 func buildHeadlessService(o Options) map[string]any {

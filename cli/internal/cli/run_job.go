@@ -6,10 +6,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	"github.com/Azure/taugrid/cli/internal/projectzip"
 	"github.com/Azure/taugrid/cli/internal/secretpreflight"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/experiment"
@@ -26,6 +29,7 @@ import (
 	"github.com/Azure/taugrid/core/runconfig"
 	runtopology "github.com/Azure/taugrid/core/topology"
 	"github.com/Azure/taugrid/core/workloadmeta"
+	"gopkg.in/yaml.v3"
 )
 
 type runJobRequest struct {
@@ -34,8 +38,9 @@ type runJobRequest struct {
 }
 
 const (
-	directMetricsReadyFile = "/var/run/tau/metrics-ready"
-	directMetricsDoneFile  = "/var/run/tau/metrics-done"
+	directMetricsReadyFile        = "/var/run/tau/metrics-ready"
+	directMetricsDoneFile         = "/var/run/tau/metrics-done"
+	maxJobSourceArchiveInputBytes = 16 << 20
 )
 
 func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest, error) {
@@ -45,12 +50,18 @@ func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest,
 	if err := validateRunJobStorageConfig(options); err != nil {
 		return runJobRequest{}, err
 	}
-	if strings.TrimSpace(options.workingDir.rayProjectPath()) != "" {
-		return runJobRequest{}, fmt.Errorf(
-			"run.working_dir is not supported with engine: job.\n" +
-				"It is delivered through Ray's runtime_env, so it applies to engine: rayjob only.\n" +
-				"Either switch to engine: rayjob to ship the project directory, or remove run.working_dir " +
-				"and keep the run to a single self-contained entrypoint.")
+	if projectDir := strings.TrimSpace(options.workingDir.localProjectPath()); projectDir != "" {
+		if options.source != nil {
+			return runJobRequest{}, fmt.Errorf("run.source and run.working_dir cannot be used together")
+		}
+		if strings.TrimSpace(options.script) == "" {
+			return runJobRequest{}, fmt.Errorf("run.working_dir requires entrypoint")
+		}
+		if !filepath.IsAbs(options.script) {
+			if err := runconfig.ValidateWorkingDirEntrypoint(options.script); err != nil {
+				return runJobRequest{}, err
+			}
+		}
 	}
 	if options.output == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
 		options.output = defaultRunOutputPath(name)
@@ -82,7 +93,15 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if o.dryRun != "" && o.dryRun != "client" && o.dryRun != "server" {
 		return fmt.Errorf("--dry-run must be one of: client, server")
 	}
-	if o.script != "" && o.source == nil {
+	var sourceArchive []byte
+	scriptPath := o.script
+	if strings.TrimSpace(o.projectWorkingDir) != "" {
+		var err error
+		sourceArchive, scriptPath, err = buildJobSourceArchive(o)
+		if err != nil {
+			return err
+		}
+	} else if o.script != "" && o.source == nil {
 		if _, err := os.Stat(o.script); err != nil {
 			return fmt.Errorf("run.entrypoint: %w", err)
 		}
@@ -203,8 +222,9 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		GPUNodePool:             o.directJobProfile != nil,
 		ServiceAccountName:      o.serviceAccountName,
 		AzureWorkloadIdentity:   o.azureWorkloadIdentity,
-		ScriptPath:              o.script,
+		ScriptPath:              scriptPath,
 		Source:                  o.source,
+		SourceArchive:           sourceArchive,
 		WorkingDir:              o.workingDir,
 		Launcher:                o.launcher,
 		ProcessesPerNode:        o.processesPerNode,
@@ -303,7 +323,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		}
 	}
 
-	payloadKey, payloadDigest, err := directJobPayloadAnnotation(o.script, o.source)
+	payloadKey, payloadDigest, err := directJobPayloadAnnotation(scriptPath, o.source, sourceArchive)
 	if err != nil {
 		return err
 	}
@@ -324,7 +344,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		o.configHash,
 	)
 	capture = addRunWorkspaceMetadata(capture, o.workspace, o.workspaceResultScope)
-	capture = addLaunchMetadata(capture, opts.GPUClass, resolvedProfileName, o.script, o.launcher, max(1, o.nodes), gpuCountFromProfile(p))
+	capture = addLaunchMetadata(capture, opts.GPUClass, resolvedProfileName, scriptPath, o.launcher, max(1, o.nodes), gpuCountFromProfile(p))
 	capture = addLaunchGPUResources(capture, "device-plugin", "")
 	opts.MetricsOffload.Tags = addStableMetricsLaunchTag(opts.MetricsOffload.Tags, capture)
 	opts.Labels, opts.Annotations = experiment.MergeMetadata(opts.Labels, opts.Annotations, capture)
@@ -391,8 +411,8 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if runner == nil {
 		runner = kube.New(kubeContext)
 	}
-	if o.nodes > 1 && o.dryRun == "" {
-		if err := createMultiNodeRunJobManifest(ctx, newKubernetesRunSubmissionRunner(runner), manifest, ns, request.Name, o.submissionID, stdout); err != nil {
+	if (o.nodes > 1 || len(sourceArchive) > 0) && o.dryRun == "" {
+		if err := createRunJobManifestWithCompanions(ctx, newKubernetesRunSubmissionRunner(runner), manifest, ns, request.Name, o.submissionID, stdout); err != nil {
 			return err
 		}
 	} else {
@@ -888,72 +908,218 @@ func buildPrimaryPVCOutputAnnotations(name, output, pvc string) (map[string]stri
 	return buildRunJobOutputAnnotations(name, output, pvc, nil, nil)
 }
 
-func patchRunJobHeadlessServiceOwnerRef(ctx context.Context, runner kubeRawRunner, namespace, jobName string) error {
-	serviceName := jobName + jobrender.HeadlessSuffix
+func buildJobSourceArchive(o resolvedRunJobOptions) ([]byte, string, error) {
+	dir := strings.TrimSpace(o.projectWorkingDir)
+	if dir == "" {
+		return nil, o.script, nil
+	}
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("run.working_dir: %w", err)
+	}
+	var relEntrypoint string
+	var entryAbs string
+	if filepath.IsAbs(o.script) {
+		entryAbs, err = filepath.Abs(o.script)
+		if err != nil {
+			return nil, "", fmt.Errorf("run.entrypoint: %w", err)
+		}
+		rel, err := filepath.Rel(root, entryAbs)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "../") {
+			return nil, "", fmt.Errorf("run.entrypoint %s must live inside run.working_dir %s", o.script, dir)
+		}
+		relEntrypoint = filepath.ToSlash(rel)
+	} else {
+		if err := runconfig.ValidateWorkingDirEntrypoint(o.script); err != nil {
+			return nil, "", err
+		}
+		relEntrypoint = filepath.ToSlash(strings.TrimSpace(o.script))
+		entryAbs = filepath.Join(root, filepath.FromSlash(relEntrypoint))
+	}
+	entryInfo, err := os.Stat(entryAbs)
+	if err != nil {
+		return nil, "", fmt.Errorf("run.entrypoint: %w", err)
+	}
+	if !entryInfo.Mode().IsRegular() {
+		return nil, "", fmt.Errorf("run.entrypoint %s must be a regular file inside run.working_dir %s", relEntrypoint, dir)
+	}
+
+	archive, files, err := projectzip.BuildTarGz(projectzip.Options{
+		Dir:      root,
+		Excludes: o.workingDirExcludes,
+		MaxBytes: maxJobSourceArchiveInputBytes,
+	})
+	if err != nil {
+		if len(files) > 0 {
+			return nil, "", fmt.Errorf(
+				"run.working_dir: %w\n\nLargest files:%s\n\nExclude unneeded files with run.working_dir_excludes, keep large data on a PVC, or publish an OCI image with run.source.",
+				err, projectzip.DescribeLargest(files, 5),
+			)
+		}
+		return nil, "", fmt.Errorf("run.working_dir: %w", err)
+	}
+	included := false
+	for _, f := range files {
+		if f.Name == relEntrypoint {
+			included = true
+			break
+		}
+	}
+	if !included {
+		return nil, "", fmt.Errorf("run.entrypoint %s was excluded from run.working_dir %s; adjust run.working_dir_excludes", relEntrypoint, dir)
+	}
+	if len(archive) > jobrender.MaxSourceArchiveBytes {
+		return nil, "", fmt.Errorf(
+			"run.working_dir %s packages to %d bytes, which exceeds the ConfigMap limit of %d bytes (%d KiB).\n\nLargest files:%s\n\nExclude unneeded files with run.working_dir_excludes, keep large inputs on a PVC, or publish a digest-pinned OCI image with run.source.",
+			dir, len(archive), jobrender.MaxSourceArchiveBytes, jobrender.MaxSourceArchiveBytes>>10,
+			projectzip.DescribeLargest(files, 5),
+		)
+	}
+	return archive, relEntrypoint, nil
+}
+
+type renderedJobCompanion struct {
+	Resource string
+	Name     string
+	Manifest []byte
+}
+
+func splitRunJobManifest(manifest []byte, jobName string) ([]byte, []renderedJobCompanion, error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(manifest))
+	var jobDocument []byte
+	var companions []renderedJobCompanion
+	for {
+		var doc map[string]any
+		err := decoder.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("decode rendered job manifest: %w", err)
+		}
+		if len(doc) == 0 {
+			continue
+		}
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(doc); err != nil {
+			return nil, nil, fmt.Errorf("encode rendered job document: %w", err)
+		}
+		if err := enc.Close(); err != nil {
+			return nil, nil, fmt.Errorf("finalize rendered job document: %w", err)
+		}
+		kind, _ := doc["kind"].(string)
+		meta, _ := doc["metadata"].(map[string]any)
+		name, _ := meta["name"].(string)
+		switch kind {
+		case "Job":
+			if name != jobName {
+				return nil, nil, fmt.Errorf("rendered Job name %q does not match expected %q", name, jobName)
+			}
+			jobDocument = buf.Bytes()
+		case "Service":
+			companions = append(companions, renderedJobCompanion{
+				Resource: "service",
+				Name:     name,
+				Manifest: buf.Bytes(),
+			})
+		case "ConfigMap":
+			companions = append(companions, renderedJobCompanion{
+				Resource: "configmap",
+				Name:     name,
+				Manifest: buf.Bytes(),
+			})
+		default:
+			return nil, nil, fmt.Errorf("unexpected rendered companion kind %q", kind)
+		}
+	}
+	if len(jobDocument) == 0 {
+		return nil, nil, fmt.Errorf("rendered manifest does not contain Job/%s", jobName)
+	}
+	if len(companions) == 0 {
+		return nil, nil, fmt.Errorf("multi-resource manifest missing companion documents")
+	}
+	return jobDocument, companions, nil
+}
+
+func getRunJobUID(ctx context.Context, runner kubeRawRunner, namespace, jobName string) (string, error) {
 	uidOut, err := runner.Raw(ctx, []string{
 		"get", "job", jobName, "-n", namespace,
 		"-o", "jsonpath={.metadata.uid}",
 	}, nil)
 	if err != nil {
-		return fmt.Errorf("get Job uid: %w", err)
+		return "", fmt.Errorf("get Job uid: %w", err)
 	}
 	uid := strings.TrimSpace(uidOut)
 	if uid == "" {
-		return fmt.Errorf("empty uid for Job/%s", jobName)
+		return "", fmt.Errorf("empty uid for Job/%s", jobName)
 	}
+	return uid, nil
+}
+
+func patchRunJobCompanionOwnerRefWithUID(ctx context.Context, runner kubeRawRunner, namespace, resource, companionName, jobName, uid string) error {
 	patch := fmt.Sprintf(`{"metadata":{"ownerReferences":[{"apiVersion":"batch/v1","kind":"Job","name":%q,"uid":%q,"controller":true,"blockOwnerDeletion":true}]}}`,
 		jobName, uid)
-	_, err = runner.Raw(ctx, []string{
-		"patch", "service", serviceName, "-n", namespace,
+	_, err := runner.Raw(ctx, []string{
+		"patch", resource, companionName, "-n", namespace,
 		"--type=merge", "-p", patch,
 	}, nil)
 	if err != nil {
-		return fmt.Errorf("patch service %s: %w", serviceName, err)
+		return fmt.Errorf("patch %s %s: %w", resource, companionName, err)
 	}
 	return nil
 }
 
-func createMultiNodeRunJobManifest(ctx context.Context, runner runSubmissionCleanupRunner, manifest []byte, namespace, name, submissionID string, stdout io.Writer) error {
-	serviceName := name + jobrender.HeadlessSuffix
-	separator := []byte("\n---\n")
-	index := bytes.Index(manifest, separator)
-	if index < 0 {
-		return fmt.Errorf("multi-node manifest missing YAML document separator")
+func patchRunJobCompanionOwnerRef(ctx context.Context, runner kubeRawRunner, namespace, resource, companionName, jobName string) error {
+	uid, err := getRunJobUID(ctx, runner, namespace, jobName)
+	if err != nil {
+		return err
 	}
-	serviceDocument := manifest[:index+1]
-	jobDocument := manifest[index+len(separator):]
-	jobResult, err := submitRunWorkload(ctx, runner, runSubmission{
+	return patchRunJobCompanionOwnerRefWithUID(ctx, runner, namespace, resource, companionName, jobName, uid)
+}
+
+func createRunJobManifestWithCompanions(ctx context.Context, runner runSubmissionCleanupRunner, manifest []byte, namespace, name, submissionID string, stdout io.Writer) error {
+	jobDocument, companions, err := splitRunJobManifest(manifest, name)
+	if err != nil {
+		return err
+	}
+	jobSubmission := runSubmission{
 		Resource:     "job",
 		Name:         name,
 		Namespace:    namespace,
 		SubmissionID: submissionID,
 		Manifest:     jobDocument,
-	})
+	}
+	jobResult, err := submitRunWorkload(ctx, runner, jobSubmission)
 	fmt.Fprint(stdout, jobResult.Output)
 	if err != nil {
 		return fmt.Errorf("create job: %w", err)
 	}
-	serviceResult, err := submitRunWorkload(ctx, runner, runSubmission{
-		Resource:     "service",
-		Name:         serviceName,
-		Namespace:    namespace,
-		SubmissionID: submissionID,
-		Manifest:     serviceDocument,
-	})
-	fmt.Fprint(stdout, serviceResult.Output)
-	if err != nil {
-		return withRunSubmissionCleanup(fmt.Errorf("create headless service: %w", err), runner, runSubmission{
-			Resource:     "job",
-			Name:         name,
+	rollback := []runSubmission{jobSubmission}
+	for _, companion := range companions {
+		sub := runSubmission{
+			Resource:     companion.Resource,
+			Name:         companion.Name,
 			Namespace:    namespace,
 			SubmissionID: submissionID,
-		})
+			Manifest:     companion.Manifest,
+		}
+		res, err := submitRunWorkload(ctx, runner, sub)
+		fmt.Fprint(stdout, res.Output)
+		if err != nil {
+			return withRunSubmissionCleanup(fmt.Errorf("create %s %s: %w", companion.Resource, companion.Name, err), runner, rollback...)
+		}
+		rollback = append([]runSubmission{sub}, rollback...)
 	}
-	if err := patchRunJobHeadlessServiceOwnerRef(ctx, runner, namespace, name); err != nil {
-		return withRunSubmissionCleanup(fmt.Errorf("headless service ownerRef patch failed: %w", err), runner,
-			runSubmission{Resource: "service", Name: serviceName, Namespace: namespace, SubmissionID: submissionID},
-			runSubmission{Resource: "job", Name: name, Namespace: namespace, SubmissionID: submissionID},
-		)
+	uid, err := getRunJobUID(ctx, runner, namespace, name)
+	if err != nil {
+		return withRunSubmissionCleanup(fmt.Errorf("companion ownerRef lookup failed: %w", err), runner, rollback...)
+	}
+	for _, companion := range companions {
+		if err := patchRunJobCompanionOwnerRefWithUID(ctx, runner, namespace, companion.Resource, companion.Name, name, uid); err != nil {
+			return withRunSubmissionCleanup(fmt.Errorf("%s ownerRef patch failed: %w", companion.Resource, err), runner, rollback...)
+		}
 	}
 	return nil
 }

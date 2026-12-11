@@ -4,13 +4,18 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Azure/taugrid/core/kube"
+	"github.com/Azure/taugrid/core/workloadmeta"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func ownerRefArgsLog(t *testing.T, uid string) (*kube.Runner, string) {
@@ -146,4 +151,171 @@ func TestRunSubmissionGVRResolvesSecretProviderClass(t *testing.T) {
 			t.Errorf("runSubmissionGVR(%q) = %+v", resource, gvr)
 		}
 	}
+}
+
+func TestPatchRunJobSourceConfigMapOwnerRef(t *testing.T) {
+	runner, log := ownerRefArgsLog(t, "uid-job-cm-1")
+
+	if err := patchRunJobCompanionOwnerRef(context.Background(), runner, "tau-default", "configmap", "breakout-rl-source", "breakout-rl"); err != nil {
+		t.Fatalf("patchRunJobCompanionOwnerRef: %v", err)
+	}
+
+	lines := readArgsLog(t, log)
+	if len(lines) != 2 {
+		t.Fatalf("expected UID lookup then patch, got %d invocations: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "get job breakout-rl -n tau-default") {
+		t.Fatalf("UID lookup args = %q", lines[0])
+	}
+	for _, want := range []string{
+		"patch configmap breakout-rl-source -n tau-default",
+		`"apiVersion":"batch/v1"`,
+		`"kind":"Job"`,
+		`"name":"breakout-rl"`,
+		`"uid":"uid-job-cm-1"`,
+		`"controller":true`,
+		`"blockOwnerDeletion":true`,
+	} {
+		if !strings.Contains(lines[1], want) {
+			t.Fatalf("patch missing %s: %q", want, lines[1])
+		}
+	}
+}
+
+func TestCreateRunJobManifestWithCompanionsCreatesAndPatchesOwnerRefs(t *testing.T) {
+	manifest := []byte(fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: breakout-rl-source
+  namespace: tau-default
+  annotations:
+    %s: sub-1
+binaryData:
+  source.tar.gz: ZGF0YQ==
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: breakout-rl-headless
+  namespace: tau-default
+  annotations:
+    %s: sub-1
+spec:
+  clusterIP: None
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: breakout-rl
+  namespace: tau-default
+  annotations:
+    %s: sub-1
+spec:
+  suspend: true
+`, workloadmeta.AnnotationSubmissionID, workloadmeta.AnnotationSubmissionID, workloadmeta.AnnotationSubmissionID))
+
+	var calls []string
+	runner := cleanupSubmissionRunner{
+		submissionRunnerFunc: func(_ context.Context, args []string, stdin []byte) (string, error) {
+			if args[0] == "create" {
+				calls = append(calls, "create:"+firstLineKind(stdin))
+				return "created\n", nil
+			}
+			if args[0] == "get" {
+				calls = append(calls, strings.Join(args, " "))
+				return "uid-job-42", nil
+			}
+			if args[0] == "patch" {
+				calls = append(calls, strings.Join(args[:4], " ")+" "+args[len(args)-1])
+				return "patched\n", nil
+			}
+			return "", fmt.Errorf("unexpected args: %v", args)
+		},
+		deleteWithUID: func(context.Context, runSubmission, types.UID) error {
+			t.Fatal("unexpected rollback deletion")
+			return nil
+		},
+	}
+
+	var stdout bytes.Buffer
+	if err := createRunJobManifestWithCompanions(context.Background(), runner, manifest, "tau-default", "breakout-rl", "sub-1", &stdout); err != nil {
+		t.Fatalf("createRunJobManifestWithCompanions: %v", err)
+	}
+
+	if len(calls) != 6 {
+		t.Fatalf("expected 6 calls (3 creates + 1 uid get + 2 patches), got %d: %v", len(calls), calls)
+	}
+	if calls[0] != "create:Job" || calls[1] != "create:ConfigMap" || calls[2] != "create:Service" {
+		t.Fatalf("create order = %v", calls[:3])
+	}
+	if !strings.Contains(calls[4], "patch configmap breakout-rl-source") || !strings.Contains(calls[4], `"uid":"uid-job-42"`) {
+		t.Fatalf("configmap ownerRef patch = %q", calls[4])
+	}
+	if !strings.Contains(calls[5], "patch service breakout-rl-headless") || !strings.Contains(calls[5], `"uid":"uid-job-42"`) {
+		t.Fatalf("service ownerRef patch = %q", calls[5])
+	}
+}
+
+func TestCreateRunJobManifestWithCompanionsRollsBackOnOwnerRefFailure(t *testing.T) {
+	manifest := []byte(fmt.Sprintf(`apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: breakout-rl-source
+  namespace: tau-default
+  annotations:
+    %s: sub-rollback
+binaryData:
+  source.tar.gz: ZGF0YQ==
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: breakout-rl
+  namespace: tau-default
+  annotations:
+    %s: sub-rollback
+spec:
+  suspend: true
+`, workloadmeta.AnnotationSubmissionID, workloadmeta.AnnotationSubmissionID))
+
+	var deleted []string
+	runner := cleanupSubmissionRunner{
+		submissionRunnerFunc: func(_ context.Context, args []string, _ []byte) (string, error) {
+			switch args[0] {
+			case "create":
+				return "created\n", nil
+			case "get":
+				if strings.Contains(strings.Join(args, " "), "jsonpath=") {
+					return "uid-job-rb", nil
+				}
+				return existingSubmissionJSON("sub-rollback", ""), nil
+			case "patch":
+				return "", errors.New("patch forbidden")
+			default:
+				return "", fmt.Errorf("unexpected args: %v", args)
+			}
+		},
+		deleteWithUID: func(_ context.Context, submission runSubmission, _ types.UID) error {
+			deleted = append(deleted, submission.Resource+"/"+submission.Name)
+			return nil
+		},
+	}
+
+	var stdout bytes.Buffer
+	err := createRunJobManifestWithCompanions(context.Background(), runner, manifest, "tau-default", "breakout-rl", "sub-rollback", &stdout)
+	if err == nil || !strings.Contains(err.Error(), "patch forbidden") {
+		t.Fatalf("expected patch error, got: %v", err)
+	}
+	if got, want := strings.Join(deleted, ","), "configmap/breakout-rl-source,job/breakout-rl"; got != want {
+		t.Fatalf("rollback deletions = %q, want %q", got, want)
+	}
+}
+
+func firstLineKind(manifest []byte) string {
+	for _, line := range strings.Split(string(manifest), "\n") {
+		if strings.HasPrefix(line, "kind:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "kind:"))
+		}
+	}
+	return ""
 }

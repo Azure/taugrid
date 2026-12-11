@@ -325,7 +325,7 @@ runtime:
 			want:   "run.source cannot be used together",
 		},
 		{
-			name: "Ray project shipping conflict",
+			name: "local project working_dir conflict",
 			cfg: Config{
 				Runtime: Runtime{WorkingDir: "/workspace/slime"},
 				Run:     Run{WorkingDir: "."},
@@ -339,6 +339,119 @@ runtime:
 			err := tt.cfg.ValidateExecution(tt.engine)
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("ValidateExecution error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunWorkingDirForDirectJob(t *testing.T) {
+	cfg, err := parse([]byte(`name: breakout-rl
+engine: job
+entrypoint: ocean/breakout/run.sh
+run:
+  working_dir: .
+  working_dir_excludes:
+    - checkpoints
+    - "*.pt"
+`), "tau.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Run.WorkingDir != "." {
+		t.Fatalf("run.working_dir = %q, want .", cfg.Run.WorkingDir)
+	}
+	if len(cfg.Run.WorkingDirExcludes) != 2 || cfg.Run.WorkingDirExcludes[0] != "checkpoints" {
+		t.Fatalf("run.working_dir_excludes = %v", cfg.Run.WorkingDirExcludes)
+	}
+	if err := cfg.ValidateExecution(EngineJob); err != nil {
+		t.Fatalf("ValidateExecution(job) unexpected error: %v", err)
+	}
+	if err := cfg.ValidateExecution(""); err != nil {
+		t.Fatalf("ValidateExecution(inferred job) unexpected error: %v", err)
+	}
+
+	validSource := &Source{
+		Image: "example.azurecr.io/research-source@sha256:" + strings.Repeat("a", 64),
+		Path:  "/workspace",
+	}
+	tests := []struct {
+		name   string
+		cfg    Config
+		engine string
+		want   string
+	}{
+		{
+			name:   "missing entrypoint",
+			cfg:    Config{Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "run.working_dir requires entrypoint",
+		},
+		{
+			name:   "absolute entrypoint",
+			cfg:    Config{Entrypoint: "/workspace/train.py", Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "parent escape entrypoint",
+			cfg:    Config{Entrypoint: "../train.py", Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "parent directory entrypoint",
+			cfg:    Config{Entrypoint: "..", Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "dot entrypoint",
+			cfg:    Config{Entrypoint: ".", Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "unclean entrypoint",
+			cfg:    Config{Entrypoint: "ocean/../train.py", Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "backslash entrypoint",
+			cfg:    Config{Entrypoint: `ocean\train.py`, Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "clean relative path inside run.working_dir",
+		},
+		{
+			name:   "source conflict",
+			cfg:    Config{Entrypoint: "train.py", Run: Run{Source: validSource, WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "run.source and run.working_dir cannot be used together",
+		},
+		{
+			name:   "runtime working_dir conflict",
+			cfg:    Config{Entrypoint: "train.py", Runtime: Runtime{WorkingDir: "/workspace"}, Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "runtime.working_dir and run.working_dir cannot be used together",
+		},
+		{
+			name:   "workflow file conflict",
+			cfg:    Config{Entrypoint: "train.py", Workflow: Workflow{File: "workflow.yaml"}, Run: Run{WorkingDir: "."}},
+			engine: EngineJob,
+			want:   "workflow.file",
+		},
+		{
+			name:   "inferred direct job rejects parent escape",
+			cfg:    Config{Entrypoint: "../train.py", Run: Run{WorkingDir: "."}},
+			engine: "",
+			want:   "clean relative path inside run.working_dir",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.cfg.ValidateExecution(tt.engine)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ValidateExecution(%q) error = %v, want %q", tt.engine, err, tt.want)
 			}
 		})
 	}

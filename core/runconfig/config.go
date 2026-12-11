@@ -604,12 +604,20 @@ func (s *Source) ValidateEntrypoint(entrypoint string) error {
 	if s == nil {
 		return nil
 	}
+	return validateRelativeEntrypoint("run.source", entrypoint)
+}
+
+func ValidateWorkingDirEntrypoint(entrypoint string) error {
+	return validateRelativeEntrypoint("run.working_dir", entrypoint)
+}
+
+func validateRelativeEntrypoint(field, entrypoint string) error {
 	entrypoint = strings.TrimSpace(entrypoint)
 	if entrypoint == "" {
-		return fmt.Errorf("run.source requires entrypoint")
+		return fmt.Errorf("%s requires entrypoint", field)
 	}
 	if path.IsAbs(entrypoint) || entrypoint == "." || entrypoint == ".." || path.Clean(entrypoint) != entrypoint || strings.HasPrefix(entrypoint, "../") || strings.Contains(entrypoint, `\`) {
-		return fmt.Errorf("entrypoint %q must be a clean relative path inside run.source", entrypoint)
+		return fmt.Errorf("entrypoint %q must be a clean relative path inside %s", entrypoint, field)
 	}
 	return nil
 }
@@ -978,6 +986,26 @@ func NormalizeEngine(engine string) (string, error) {
 	return normalized, nil
 }
 
+func (c Config) DefaultsToDirectJob() bool {
+	workloadKind := strings.ToLower(strings.TrimSpace(firstNonEmpty(c.Workflow.WorkloadKind, c.Run.WorkloadKind, c.Compute.WorkloadKind)))
+	switch workloadKind {
+	case "ray", "rayjob", "ray-train", "ray_train":
+		return false
+	case "job":
+		return true
+	}
+	if c.Compute.Workers != nil && *c.Compute.Workers > 1 {
+		return false
+	}
+	if c.Compute.GPUsPerWorker != nil {
+		return false
+	}
+	if len(c.Runtime.Pip) > 0 {
+		return false
+	}
+	return true
+}
+
 func (c Config) ValidateExecution(engine string) error {
 	var err error
 	engine, err = NormalizeEngine(engine)
@@ -1018,7 +1046,7 @@ func (c Config) ValidateExecution(engine string) error {
 			return fmt.Errorf("runtime.working_dir and run.source cannot be used together; run.source fixes the container working directory at %s", SourceMountPath)
 		}
 		if strings.TrimSpace(c.Run.WorkingDir) != "" {
-			return fmt.Errorf("runtime.working_dir and run.working_dir cannot be used together; runtime.working_dir sets a Job container path while run.working_dir ships a local project through Ray")
+			return fmt.Errorf("runtime.working_dir and run.working_dir cannot be used together; runtime.working_dir sets a Job container path while run.working_dir ships a local project directory")
 		}
 	}
 	if c.Run.Source != nil {
@@ -1034,6 +1062,17 @@ func (c Config) ValidateExecution(engine string) error {
 		entrypoint := firstNonEmpty(c.Run.Entrypoint, c.Run.Script, c.Entrypoint, c.Script)
 		if err := c.Run.Source.ValidateEntrypoint(entrypoint); err != nil {
 			return err
+		}
+	}
+	if strings.TrimSpace(c.Run.WorkingDir) != "" {
+		if c.Workflow.File != "" || c.LooksLikeManagedWorkflow() {
+			return fmt.Errorf("run.working_dir requires direct Job or RayJob dispatch and cannot be used with workflow.file")
+		}
+		if engine == EngineJob || (engine == "" && c.DefaultsToDirectJob()) {
+			entrypoint := firstNonEmpty(c.Run.Entrypoint, c.Run.Script, c.Entrypoint, c.Script)
+			if err := ValidateWorkingDirEntrypoint(entrypoint); err != nil {
+				return err
+			}
 		}
 	}
 	if len(c.Storage.ImageAssets) > 0 {

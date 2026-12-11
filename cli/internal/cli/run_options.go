@@ -76,7 +76,7 @@ type workingDirKind uint8
 
 const (
 	workingDirUnset workingDirKind = iota
-	workingDirRayProject
+	workingDirLocalProject
 	workingDirJobContainer
 )
 
@@ -86,9 +86,9 @@ type dispatchWorkingDir struct {
 	excludes []string
 }
 
-func rayProjectWorkingDirectory(path string, excludes []string) dispatchWorkingDir {
+func localProjectWorkingDirectory(path string, excludes []string) dispatchWorkingDir {
 	return dispatchWorkingDir{
-		kind:     workingDirRayProject,
+		kind:     workingDirLocalProject,
 		path:     path,
 		excludes: append([]string{}, excludes...),
 	}
@@ -98,8 +98,8 @@ func jobContainerWorkingDirectory(path string) dispatchWorkingDir {
 	return dispatchWorkingDir{kind: workingDirJobContainer, path: path}
 }
 
-func (w dispatchWorkingDir) rayProjectPath() string {
-	if w.kind != workingDirRayProject {
+func (w dispatchWorkingDir) localProjectPath() string {
+	if w.kind != workingDirLocalProject {
 		return ""
 	}
 	return w.path

@@ -4,8 +4,11 @@
 package projectzip
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,5 +163,91 @@ func TestBuildRejectsNonDirectory(t *testing.T) {
 	write(t, root, "train.py", "")
 	if _, _, err := Build(Options{Dir: filepath.Join(root, "train.py")}); err == nil {
 		t.Fatal("want error when pointed at a file")
+	}
+}
+
+func tarGzEntries(t *testing.T, archive []byte) (map[string]string, map[string]int64) {
+	t.Helper()
+	gr, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatalf("open gzip: %v", err)
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	contents := map[string]string{}
+	modes := map[string]int64{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar header: %v", err)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
+		}
+		contents[hdr.Name] = string(body)
+		modes[hdr.Name] = hdr.Mode
+	}
+	return contents, modes
+}
+
+func TestBuildTarGzIncludesFilesSkipsExcludesAndPreservesExecutableMode(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "ocean/breakout/breakout.cu", "__global__ void step() {}\n")
+	write(t, root, "config/breakout.ini", "lr = 0.001\n")
+	write(t, root, "scripts/run.sh", "#!/bin/sh\necho ok\n")
+	if err := os.Chmod(filepath.Join(root, "scripts", "run.sh"), 0o755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	write(t, root, ".git/config", "ignored")
+	write(t, root, ".venv/bin/python", "ignored")
+	write(t, root, "__pycache__/a.pyc", "ignored")
+	write(t, root, "stale.pyc", "ignored")
+	write(t, root, "node_modules/pkg/index.js", "ignored")
+	write(t, root, "checkpoints/step.pt", "ignored")
+
+	archive, _, err := BuildTarGz(Options{Dir: root, Excludes: []string{"checkpoints"}})
+	if err != nil {
+		t.Fatalf("BuildTarGz: %v", err)
+	}
+	got, modes := tarGzEntries(t, archive)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 archived files, got %v", got)
+	}
+	if got["ocean/breakout/breakout.cu"] != "__global__ void step() {}\n" {
+		t.Fatalf("unexpected cuda source: %q", got["ocean/breakout/breakout.cu"])
+	}
+	if got["config/breakout.ini"] != "lr = 0.001\n" {
+		t.Fatalf("unexpected config: %q", got["config/breakout.ini"])
+	}
+	if modes["scripts/run.sh"] != 0o755 {
+		t.Fatalf("scripts/run.sh mode = %o, want 755", modes["scripts/run.sh"])
+	}
+	if modes["config/breakout.ini"] != 0o644 {
+		t.Fatalf("config/breakout.ini mode = %o, want 644", modes["config/breakout.ini"])
+	}
+}
+
+func TestBuildTarGzIsDeterministic(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "train.py", "print(1)\n")
+	write(t, root, "ocean/breakout/breakout.cu", "int x = 1;\n")
+
+	first, _, err := BuildTarGz(Options{Dir: root})
+	if err != nil {
+		t.Fatalf("BuildTarGz: %v", err)
+	}
+	if err := os.Chtimes(filepath.Join(root, "train.py"), fixedModTime, fixedModTime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	second, _, err := BuildTarGz(Options{Dir: root})
+	if err != nil {
+		t.Fatalf("BuildTarGz: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("tar.gz archives must be byte-identical across runs")
 	}
 }

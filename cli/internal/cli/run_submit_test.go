@@ -407,12 +407,12 @@ func TestWithRunSubmissionCleanupReportsRollbackFailure(t *testing.T) {
 }
 
 func TestRunSubmissionGVRsSupportEveryCleanupResource(t *testing.T) {
-	for _, resource := range []string{"job", "jobs.batch", "rayjob.ray.io", "service", "secret"} {
+	for _, resource := range []string{"job", "jobs.batch", "rayjob.ray.io", "service", "configmap", "configmaps", "secret"} {
 		if _, err := runSubmissionGVR(resource); err != nil {
 			t.Fatalf("runSubmissionGVR(%q): %v", resource, err)
 		}
 	}
-	if _, err := runSubmissionGVR("configmap"); err == nil {
+	if _, err := runSubmissionGVR("pod"); err == nil {
 		t.Fatal("unsupported cleanup resource should fail")
 	}
 }

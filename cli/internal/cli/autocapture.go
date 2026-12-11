@@ -122,7 +122,10 @@ func addStableMetricsLaunchTag(tags map[string]string, metadata experiment.Metad
 	return addLaunchTag(tags, stable)
 }
 
-func directJobPayloadAnnotation(scriptPath string, source *runconfig.Source) (string, string, error) {
+func directJobPayloadAnnotation(scriptPath string, source *runconfig.Source, sourceArchive []byte) (string, string, error) {
+	if len(sourceArchive) > 0 {
+		return workloadmeta.AnnotationSourcePayloadDigest, experiment.HashBytes(sourceArchive), nil
+	}
 	if source != nil {
 		identity := strings.Join([]string{source.Image, source.Path, scriptPath}, "\n")
 		return workloadmeta.AnnotationPayloadDigest, experiment.HashBytes([]byte(identity)), nil
