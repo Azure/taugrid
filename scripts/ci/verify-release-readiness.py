@@ -301,7 +301,12 @@ class Registry:
         ]
         if len(layers) != 1:
             raise ReleaseError(f"expected exactly one Helm chart layer: {name}")
-        verify_chart(self.blob(repository, layers[0]["digest"]), name, release)
+        verify_chart(
+            self.blob(repository, layers[0]["digest"]),
+            name,
+            release,
+            allow_unannotated_independent=True,
+        )
 
 
 def check_ready(registry, release, identity_check):

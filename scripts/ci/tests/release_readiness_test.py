@@ -613,6 +613,96 @@ dependencies:
             finally:
                 os.chdir(previous)
 
+    def test_unannotated_independent_chart_requires_exact_source_content(self):
+        with tempfile.TemporaryDirectory() as work:
+            previous = os.getcwd()
+            try:
+                os.chdir(work)
+                subprocess.run(["git", "init", "--quiet"], check=True)
+                for name, chart in release()["charts"].items():
+                    directory = Path("charts") / name
+                    directory.mkdir(parents=True)
+                    (directory / "Chart.yaml").write_text(
+                        "\n".join(
+                            (
+                                f"name: {name}",
+                                f"version: {chart['version']}",
+                                'appVersion: "1.2.3"',
+                                "",
+                            )
+                        )
+                    )
+                    (directory / "values.yaml").write_text(f"chart: {name}\n")
+                subprocess.run(["git", "add", "charts"], check=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--quiet",
+                        "-m",
+                        "fixture",
+                    ],
+                    check=True,
+                )
+                commit = artifacts.git("rev-parse", "HEAD")
+                source = artifacts.metadata(commit, "1.2.3")
+
+                def build_archive(chart_name, files):
+                    output = io.BytesIO()
+                    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                        for rel, content in files.items():
+                            entry = tarfile.TarInfo(f"{chart_name}/{rel}")
+                            entry.size = len(content)
+                            archive.addfile(entry, io.BytesIO(content))
+                    return output.getvalue()
+
+                valid_files = {
+                    "Chart.yaml": (Path("charts/gpu-monitoring/Chart.yaml")).read_bytes(),
+                    "values.yaml": (Path("charts/gpu-monitoring/values.yaml")).read_bytes(),
+                }
+                artifacts.verify_chart(
+                    build_archive("gpu-monitoring", valid_files),
+                    "gpu-monitoring",
+                    source,
+                    allow_unannotated_independent=True,
+                )
+
+                tampered = dict(valid_files, **{"values.yaml": b"chart: tampered\n"})
+                with self.assertRaisesRegex(artifacts.ReleaseError, "content mismatch"):
+                    artifacts.verify_chart(
+                        build_archive("gpu-monitoring", tampered),
+                        "gpu-monitoring",
+                        source,
+                        allow_unannotated_independent=True,
+                    )
+
+                extra = dict(valid_files, **{"extra.yaml": b"x: 1\n"})
+                with self.assertRaisesRegex(artifacts.ReleaseError, "content mismatch"):
+                    artifacts.verify_chart(
+                        build_archive("gpu-monitoring", extra),
+                        "gpu-monitoring",
+                        source,
+                        allow_unannotated_independent=True,
+                    )
+
+                product_files = {
+                    "Chart.yaml": (Path("charts/taugrid/Chart.yaml")).read_bytes(),
+                    "values.yaml": (Path("charts/taugrid/values.yaml")).read_bytes(),
+                }
+                with self.assertRaisesRegex(artifacts.ReleaseError, "source-tree"):
+                    artifacts.verify_chart(
+                        build_archive("taugrid", product_files),
+                        "taugrid",
+                        source,
+                        allow_unannotated_independent=True,
+                    )
+            finally:
+                os.chdir(previous)
+
 
 class WiringTests(unittest.TestCase):
     def test_check_once_exit_contract(self):

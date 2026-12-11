@@ -188,12 +188,83 @@ def archive_chart(data, name):
         return chart_metadata(archive.extractfile(entries[0]).read(), name)
 
 
-def verify_chart(data, name, release):
+def git_bytes(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def verify_unannotated_independent_chart(data, name, release):
+    commit = release["commit"]
+    prefix = f"{name}/"
+    subcharts_prefix = f"{name}/charts/"
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as compressed:
+        unpacked = compressed.read(64 * 1024 * 1024 + 1)
+    if len(unpacked) > 64 * 1024 * 1024:
+        raise ReleaseError(f"unpacked chart exceeds size limit: {name}")
+    archive_files = {}
+    has_subchart_files = False
+    with tarfile.open(fileobj=io.BytesIO(unpacked), mode="r:") as archive:
+        for entry in archive:
+            if (
+                entry.name.startswith("/")
+                or ".." in Path(entry.name).parts
+                or not entry.name.startswith(prefix)
+            ):
+                raise ReleaseError(f"unsafe archive entry in {name}: {entry.name}")
+            if entry.isdir():
+                continue
+            if not entry.isfile():
+                raise ReleaseError(f"unsupported archive entry in {name}: {entry.name}")
+            if entry.name.startswith(subcharts_prefix):
+                has_subchart_files = True
+                continue
+            rel = entry.name[len(prefix) :]
+            if rel in archive_files:
+                raise ReleaseError(f"duplicate archive entry in {name}: {entry.name}")
+            archive_files[rel] = archive.extractfile(entry).read()
+    if "Chart.yaml" not in archive_files:
+        raise ReleaseError(f"invalid {name}/Chart.yaml in package")
+    archive_meta = chart_metadata(archive_files.pop("Chart.yaml"), name)
+    source_meta = chart_metadata(
+        git_bytes("show", f"{commit}:charts/{name}/Chart.yaml"), name
+    )
+    for field in ("name", "version", "appVersion"):
+        if archive_meta.get(field) != source_meta.get(field):
+            raise ReleaseError(f"chart identity mismatch: {name}")
+    tracked_raw = git_bytes("ls-tree", "-r", "-z", "--name-only", f"{commit}:charts/{name}")
+    tracked = [
+        entry.decode("utf-8")
+        for entry in tracked_raw.split(b"\x00")
+        if entry
+    ]
+    expected_files = [
+        rel
+        for rel in tracked
+        if rel != "Chart.yaml" and not rel.startswith("charts/")
+    ]
+    if has_subchart_files and "Chart.lock" not in expected_files:
+        raise ReleaseError(f"unexpected vendored subcharts in {name}")
+    if set(archive_files) != set(expected_files):
+        raise ReleaseError(f"chart source-tree content mismatch: {name}")
+    for rel in expected_files:
+        source_bytes = git_bytes("show", f"{commit}:charts/{name}/{rel}")
+        if archive_files[rel] != source_bytes:
+            raise ReleaseError(f"chart source-tree content mismatch: {name}")
+
+
+def verify_chart(data, name, release, *, allow_unannotated_independent=False):
     chart = archive_chart(data, name)
     expected = release["charts"][name]
     annotations = chart.get("annotations", {})
     if chart.get("name") != name or str(chart.get("version")) != expected["version"]:
         raise ReleaseError(f"chart identity mismatch: {name}")
+    if (
+        allow_unannotated_independent
+        and name not in PRODUCT_CHARTS
+        and SOURCE_TREE not in annotations
+        and REVISION not in annotations
+    ):
+        verify_unannotated_independent_chart(data, name, release)
+        return
     if annotations.get(SOURCE_TREE) != expected["source_tree"]:
         raise ReleaseError(f"chart source-tree mismatch or missing annotation: {name}")
     if not re.fullmatch(r"[0-9a-f]{40}", str(annotations.get(REVISION, ""))):
