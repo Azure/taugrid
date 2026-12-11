@@ -522,6 +522,261 @@ func TestValidateWorkloadProfileTopologyUsesResolvedClusterQueueGPUContracts(t *
 	}
 }
 
+func TestValidateWorkloadProfileTopologyDeduplicatesResourceFlavorsAcrossClusterQueues(t *testing.T) {
+	h200Node := makeNode("h200-0", "8", true, "eastus2-1")
+	a100Node := makeNode("a100-0", "8", true, "eastus2-2")
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("-n", "taugrid-default", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "name"): "localqueue.kueue.x-k8s.io/jobqueue",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-development", "-o", "name"):              "clusterqueue.kueue.x-k8s.io/tau-ws-development",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-research", "-o", "name"):                 "clusterqueue.kueue.x-k8s.io/tau-ws-research",
+			fakeRawKey("get", "topology.kueue.x-k8s.io", "default-node-topology", "-o", "name"):               "topology.kueue.x-k8s.io/default-node-topology",
+			fakeRawKey("get", "workloadpriorityclass.kueue.x-k8s.io", "taugrid-default", "-o", "name"):        "workloadpriorityclass.kueue.x-k8s.io/taugrid-default",
+			fakeRawKey("get", "priorityclass.scheduling.k8s.io", "taugrid-default", "-o", "name"):             "priorityclass.scheduling.k8s.io/taugrid-default",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-development", "-o", "json"): `{
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"ndm-a100-v4-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"nd-h200-v5-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-research", "-o", "json"): `{
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"nd-h200-v5-tas","resources":[
+						{"name":"nvidia.com/gpu","nominalQuota":"8"},
+						{"name":"gpu.nvidia.com","nominalQuota":"8"}
+					]},
+					{"name":"ndm-a100-v4-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"): `{
+				"metadata":{"name":"nd-h200-v5-tas"},
+				"spec":{"nodeLabels":{"node.kubernetes.io/instance-type":"Standard_ND96isr_H200_v5"}}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"): `{
+				"metadata":{"name":"ndm-a100-v4-tas"},
+				"spec":{"nodeLabels":{"node.kubernetes.io/instance-type":"Standard_ND96amsr_A100_v4"}}
+			}`,
+			fakeRawKey("get", "nodes", "-l", "node.kubernetes.io/instance-type=Standard_ND96isr_H200_v5", "-o", "json"):  makeNodeListJSON(h200Node),
+			fakeRawKey("get", "nodes", "-l", "node.kubernetes.io/instance-type=Standard_ND96amsr_A100_v4", "-o", "json"): makeNodeListJSON(a100Node),
+			fakeRawKey("get", "resourceslices", "-o", "json"):                                                            `{"items":[{"spec":{"driver":"gpu.nvidia.com","nodeName":"h200-0","pool":{"name":"h200-0"},"devices":[{"name":"gpu-0"}]}}]}`,
+		},
+	}
+
+	selection := profile.Selection{
+		Generation:     7,
+		ProfileSetHash: strings.Repeat("b", 64),
+		Profile: profile.ResolvedWorkloadProfile{
+			WorkloadProfile: profile.WorkloadProfile{
+				Name:              "shared-gpu-training",
+				GPUsPerWorker:     8,
+				WorkerCount:       1,
+				Mode:              profile.ModeFixed,
+				Placement:         profile.PlacementUnconstrained,
+				DefaultLocalQueue: "jobqueue",
+				ExecutionTarget:   profile.ExecutionTargetSingleCluster,
+				Priorities: profile.ProfilePriorities{
+					WorkloadPriorityClassName: "taugrid-default",
+					PodPriorityClassName:      "taugrid-default",
+				},
+			},
+			LocalQueues: []profile.ResolvedLocalQueue{{
+				Namespace: "taugrid-default", Name: "jobqueue", ClusterQueue: "tau-ws-development",
+			}},
+			ClusterQueues:           []string{"tau-ws-development", "tau-ws-research"},
+			ResourceFlavors:         []string{"ndm-a100-v4-tas", "nd-h200-v5-tas"},
+			Topologies:              []string{"default-node-topology"},
+			WorkloadPriorityClasses: []string{"taugrid-default"},
+			PodPriorityClasses:      []string{"taugrid-default"},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := validateResolvedWorkloadProfileTopology(context.Background(), &buf, runner, selection, "aks-ai-runtime-flex"); err != nil {
+		t.Fatalf("profile validation failed: %v\n%s", err, buf.String())
+	}
+	output := buf.String()
+	h200Header := "resourceflavor nd-h200-v5-tas:"
+	a100Header := "resourceflavor ndm-a100-v4-tas:"
+	if got := strings.Count(output, h200Header); got != 1 {
+		t.Fatalf("expected %q once, got %d:\n%s", h200Header, got, output)
+	}
+	if got := strings.Count(output, a100Header); got != 1 {
+		t.Fatalf("expected %q once, got %d:\n%s", a100Header, got, output)
+	}
+	if strings.Index(output, h200Header) > strings.Index(output, a100Header) {
+		t.Fatalf("expected sorted flavor order (%q before %q):\n%s", h200Header, a100Header, output)
+	}
+	if !strings.Contains(output, "ok    gpu-resourceslices: 1/1 nodes publish gpu.nvidia.com ResourceSlice devices") {
+		t.Fatalf("expected merged DRA GPU resource validation:\n%s", output)
+	}
+	if !strings.Contains(output, "ok    gpu-allocatable: 1/1 nodes report nvidia.com/gpu > 0") {
+		t.Fatalf("expected merged device-plugin GPU resource validation:\n%s", output)
+	}
+	if !strings.Contains(output, "summary: 15 passed, 0 warnings, 0 errors") {
+		t.Fatalf("unexpected profile summary:\n%s", output)
+	}
+}
+
+func TestValidateReadyWorkloadProfilesTopologyCachesSharedLookups(t *testing.T) {
+	h200Node := makeNode("h200-0", "8", true, "eastus2-1")
+	a100Node := makeNode("a100-0", "8", true, "eastus2-2")
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("-n", "taugrid-default", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "name"): "localqueue.kueue.x-k8s.io/jobqueue",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-development", "-o", "name"):              "clusterqueue.kueue.x-k8s.io/tau-ws-development",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-research", "-o", "name"):                 "clusterqueue.kueue.x-k8s.io/tau-ws-research",
+			fakeRawKey("get", "topology.kueue.x-k8s.io", "default-node-topology", "-o", "name"):               "topology.kueue.x-k8s.io/default-node-topology",
+			fakeRawKey("get", "workloadpriorityclass.kueue.x-k8s.io", "taugrid-default", "-o", "name"):        "workloadpriorityclass.kueue.x-k8s.io/taugrid-default",
+			fakeRawKey("get", "priorityclass.scheduling.k8s.io", "taugrid-default", "-o", "name"):             "priorityclass.scheduling.k8s.io/taugrid-default",
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-development", "-o", "json"): `{
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"nd-h200-v5-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"ndm-a100-v4-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "tau-ws-research", "-o", "json"): `{
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"nd-h200-v5-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"ndm-a100-v4-tas","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "nd-h200-v5-tas", "-o", "json"): `{
+				"metadata":{"name":"nd-h200-v5-tas"},
+				"spec":{"nodeLabels":{"node.kubernetes.io/instance-type":"Standard_ND96isr_H200_v5"}}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "ndm-a100-v4-tas", "-o", "json"): `{
+				"metadata":{"name":"ndm-a100-v4-tas"},
+				"spec":{"nodeLabels":{"node.kubernetes.io/instance-type":"Standard_ND96amsr_A100_v4"}}
+			}`,
+			fakeRawKey("get", "nodes", "-l", "node.kubernetes.io/instance-type=Standard_ND96isr_H200_v5", "-o", "json"):  makeNodeListJSON(h200Node),
+			fakeRawKey("get", "nodes", "-l", "node.kubernetes.io/instance-type=Standard_ND96amsr_A100_v4", "-o", "json"): makeNodeListJSON(a100Node),
+		},
+	}
+
+	makeResolvedProfile := func(name, lane string) profile.ResolvedWorkloadProfile {
+		return profile.ResolvedWorkloadProfile{
+			WorkloadProfile: profile.WorkloadProfile{
+				Name: name,
+				Applicability: profile.ProfileApplicability{
+					Namespaces: []string{"taugrid-default"},
+					Teams:      []string{"research"},
+					Lanes:      []string{lane},
+				},
+				GPUsPerWorker:     8,
+				WorkerCount:       1,
+				Mode:              profile.ModeFixed,
+				Placement:         profile.PlacementUnconstrained,
+				DefaultLocalQueue: "jobqueue",
+				ExecutionTarget:   profile.ExecutionTargetSingleCluster,
+				Priorities: profile.ProfilePriorities{
+					WorkloadPriorityClassName: "taugrid-default",
+					PodPriorityClassName:      "taugrid-default",
+				},
+			},
+			LocalQueues: []profile.ResolvedLocalQueue{{
+				Namespace: "taugrid-default", Name: "jobqueue", ClusterQueue: "tau-ws-development",
+			}},
+			ClusterQueues:           []string{"tau-ws-development", "tau-ws-research"},
+			ResourceFlavors:         []string{"nd-h200-v5-tas", "ndm-a100-v4-tas"},
+			Topologies:              []string{"default-node-topology"},
+			WorkloadPriorityClasses: []string{"taugrid-default"},
+			PodPriorityClasses:      []string{"taugrid-default"},
+		}
+	}
+
+	client := readyClusterProfileClientForProfiles(
+		t,
+		7,
+		false,
+		makeResolvedProfile("dev-training", "dev"),
+		makeResolvedProfile("research-training", "training"),
+	)
+	provider := profile.NewClusterProvider(client)
+
+	var buf bytes.Buffer
+	if err := validateReadyWorkloadProfilesTopology(context.Background(), &buf, runner, provider, "", "aks-ai-runtime-flex"); err != nil {
+		t.Fatalf("multi-profile validation failed: %v\n%s", err, buf.String())
+	}
+
+	output := buf.String()
+	for _, want := range []string{
+		"profile: dev-training",
+		"profile: research-training",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+	if got := strings.Count(output, "resourceflavor nd-h200-v5-tas:"); got != 2 {
+		t.Fatalf("expected nd-h200-v5-tas once per profile (2 total), got %d:\n%s", got, output)
+	}
+	if got := strings.Count(output, "resourceflavor ndm-a100-v4-tas:"); got != 2 {
+		t.Fatalf("expected ndm-a100-v4-tas once per profile (2 total), got %d:\n%s", got, output)
+	}
+
+	counts := make(map[string]int, len(runner.calls))
+	for _, call := range runner.calls {
+		counts[fakeRawKey(call...)]++
+	}
+	for key, count := range counts {
+		if count != 1 {
+			t.Fatalf("expected shared lookup %q to run once, ran %d times", strings.ReplaceAll(key, "\x00", " "), count)
+		}
+	}
+	if len(runner.calls) != len(runner.outputs) {
+		t.Fatalf("expected %d unique underlying Raw calls, got %d: %v", len(runner.outputs), len(runner.calls), runner.calls)
+	}
+}
+
+func TestCachedValidateNodesRunnerOnlyCachesReadOnlyGets(t *testing.T) {
+	base := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("get", "nodes", "-o", "json"):                       `{"items":[]}`,
+			fakeRawKey("-n", "default", "get", "pods", "p1", "-o", "name"): "pod/p1",
+			fakeRawKey("delete", "pod", "p1"):                              "deleted",
+		},
+		errors: map[string]error{
+			fakeRawKey("get", "topology.kueue.x-k8s.io", "missing", "-o", "name"): errors.New("not found"),
+		},
+	}
+	cached := newCachedValidateNodesRunner(base)
+
+	for range 2 {
+		if _, err := cached.Raw(context.Background(), []string{"get", "nodes", "-o", "json"}, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := cached.Raw(context.Background(), []string{"-n", "default", "get", "pods", "p1", "-o", "name"}, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := cached.Raw(context.Background(), []string{"get", "topology.kueue.x-k8s.io", "missing", "-o", "name"}, nil); err == nil {
+			t.Fatal("expected cached error")
+		}
+		if _, err := cached.Raw(context.Background(), []string{"delete", "pod", "p1"}, nil); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := cached.Raw(context.Background(), []string{"get", "nodes", "-o", "json"}, []byte("stdin")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+
+	counts := make(map[string]int)
+	for _, call := range base.calls {
+		counts[fakeRawKey(call...)]++
+	}
+	if counts[fakeRawKey("-n", "default", "get", "pods", "p1", "-o", "name")] != 1 {
+		t.Fatalf("expected namespaced get to be cached, calls=%v", base.calls)
+	}
+	if counts[fakeRawKey("get", "topology.kueue.x-k8s.io", "missing", "-o", "name")] != 1 {
+		t.Fatalf("expected get error to be cached, calls=%v", base.calls)
+	}
+	if counts[fakeRawKey("delete", "pod", "p1")] != 2 {
+		t.Fatalf("expected delete not to be cached, calls=%v", base.calls)
+	}
+	if counts[fakeRawKey("get", "nodes", "-o", "json")] != 3 {
+		t.Fatalf("expected 1 cached empty-stdin get + 2 uncached stdin gets (3 total), got %d", counts[fakeRawKey("get", "nodes", "-o", "json")])
+	}
+}
+
 func TestValidateClusterTopologyOutput(t *testing.T) {
 	runner := &fakeRawRunner{
 		outputs: map[string]string{

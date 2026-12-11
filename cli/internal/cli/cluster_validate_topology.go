@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,7 +103,48 @@ func writeSummary(w io.Writer, passed, warnings, errors int) error {
 	return nil
 }
 
+type cachedRawResult struct {
+	out string
+	err error
+}
+
+type cachedValidateNodesRunner struct {
+	base  validateNodesRunner
+	cache map[string]cachedRawResult
+}
+
+func newCachedValidateNodesRunner(base validateNodesRunner) validateNodesRunner {
+	if _, ok := base.(*cachedValidateNodesRunner); ok {
+		return base
+	}
+	return &cachedValidateNodesRunner{base: base, cache: make(map[string]cachedRawResult)}
+}
+
+func (c *cachedValidateNodesRunner) Raw(ctx context.Context, args []string, stdin []byte) (string, error) {
+	i := 0
+	for ; i < len(args); i++ {
+		if a := args[i]; a == "-n" || a == "--namespace" {
+			i++
+		} else if !strings.HasPrefix(a, "-n=") && !strings.HasPrefix(a, "--namespace=") {
+			break
+		}
+	}
+	if len(stdin) > 0 || i >= len(args) || args[i] != "get" {
+		return c.base.Raw(ctx, args, stdin)
+	}
+	key := strings.Join(args, "\x00")
+	if hit, ok := c.cache[key]; ok {
+		return hit.out, hit.err
+	}
+	out, err := c.base.Raw(ctx, args, stdin)
+	if ctx.Err() == nil {
+		c.cache[key] = cachedRawResult{out: out, err: err}
+	}
+	return out, err
+}
+
 func validateClusterTopology(ctx context.Context, w io.Writer, r validateNodesRunner, ctxName, cqName string) error {
+	r = newCachedValidateNodesRunner(r)
 	cq, err := fetchClusterQueue(ctx, r, cqName)
 	if err != nil {
 		return fmt.Errorf("fetch clusterqueue %s: %w", cqName, err)
@@ -134,6 +177,7 @@ func validateReadyWorkloadProfilesTopology(
 	provider *profile.Provider,
 	profileName, ctxName string,
 ) error {
+	r = newCachedValidateNodesRunner(r)
 	set, err := provider.ProfileSet(ctx)
 	if err != nil {
 		return err
@@ -192,6 +236,7 @@ func validateResolvedWorkloadProfileTopology(
 	selection profile.Selection,
 	ctxName string,
 ) error {
+	r = newCachedValidateNodesRunner(r)
 	p := selection.Profile
 	fmt.Fprintf(w, "cluster: %s\n", dash(ctxName))
 	fmt.Fprintf(w, "profile: %s\n", p.Name)
@@ -213,12 +258,10 @@ func validateResolvedWorkloadProfileTopology(
 		}
 	}
 
-	wantedFlavors := make(map[string]struct{}, len(p.ResourceFlavors))
+	flavorResources := make(map[string]map[string]struct{}, len(p.ResourceFlavors))
 	for _, name := range p.ResourceFlavors {
-		wantedFlavors[name] = struct{}{}
+		flavorResources[name] = nil
 	}
-	foundFlavors := make(map[string]struct{}, len(wantedFlavors))
-	var contracts []topologyFlavorContract
 	for _, clusterQueue := range p.ClusterQueues {
 		cq, err := fetchClusterQueue(ctx, r, clusterQueue)
 		if err != nil {
@@ -230,26 +273,35 @@ func validateResolvedWorkloadProfileTopology(
 			continue
 		}
 		for _, contract := range clusterQueueFlavorContracts(cq) {
-			if _, wanted := wantedFlavors[contract.name]; !wanted {
+			resources, wanted := flavorResources[contract.name]
+			if !wanted {
 				continue
 			}
-			foundFlavors[contract.name] = struct{}{}
-			if len(contract.gpuResources) == 0 {
-				continue
+			if resources == nil {
+				resources = make(map[string]struct{}, len(contract.gpuResources))
+				flavorResources[contract.name] = resources
 			}
-			contracts = append(contracts, contract)
+			for _, res := range contract.gpuResources {
+				resources[res] = struct{}{}
+			}
 		}
 	}
-	for flavor := range wantedFlavors {
-		if _, found := foundFlavors[flavor]; !found {
+	var contracts []topologyFlavorContract
+	for _, flavor := range slices.Sorted(maps.Keys(flavorResources)) {
+		if resources := flavorResources[flavor]; resources == nil {
 			results = append(results, topologyCheckResult{
 				"gpu-contract",
 				checkError,
 				fmt.Sprintf("resourceflavor %s is not referenced by resolved clusterqueues %s", flavor, strings.Join(p.ClusterQueues, ", ")),
 			})
+		} else if len(resources) > 0 {
+			contracts = append(contracts, topologyFlavorContract{
+				name:         flavor,
+				gpuResources: slices.Sorted(maps.Keys(resources)),
+			})
 		}
 	}
-	if len(wantedFlavors) == 0 {
+	if len(flavorResources) == 0 {
 		results = append(results, topologyCheckResult{"gpu-contract", checkError, "profile has no resolved ResourceFlavor"})
 	} else if p.GPUsPerWorker > 0 && len(contracts) == 0 {
 		results = append(results, topologyCheckResult{

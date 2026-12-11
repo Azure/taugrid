@@ -1128,3 +1128,88 @@ func TestRunNameCollisionErrorSuggestsTrailingHyphen(t *testing.T) {
 		t.Fatalf("collision error missing generateName hint: %q", err)
 	}
 }
+
+func writeShmSizeConfig(t *testing.T, engine string, gpus int, shmSize string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString("name: shm-size\nengine: ")
+	b.WriteString(engine)
+	b.WriteString("\nentrypoint: train.py\nruntime:\n  image: example.com/research/train:v1\n")
+	if shmSize != "" {
+		b.WriteString("  shm_size: ")
+		b.WriteString(shmSize)
+		b.WriteByte('\n')
+	}
+	if engine == "job" && gpus > 0 {
+		b.WriteString("compute:\n  gpus: ")
+		b.WriteString(string(rune('0' + gpus)))
+		b.WriteByte('\n')
+	}
+	b.WriteString("policy:\n  namespace: tests\n  queue: team-a\n  disable_default_priorities: true\n")
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
+func TestRunConfigShmSizeDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		engine string
+		kind   string
+	}{
+		{engine: "job", kind: "kind: Job"},
+		{engine: "rayjob", kind: "kind: RayJob"},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			config := writeShmSizeConfig(t, tc.engine, 1, "48Gi")
+			rendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+			for _, want := range []string{tc.kind, "name: dshm", "medium: Memory", "sizeLimit: 48Gi", "mountPath: /dev/shm"} {
+				if !strings.Contains(rendered, want) {
+					t.Fatalf("%s dry-run missing %q:\n%s", tc.engine, want, rendered)
+				}
+			}
+		})
+	}
+}
+
+func TestRunConfigMultiGPUDirectJobDefaultsDevShm(t *testing.T) {
+	config := writeShmSizeConfig(t, "job", 8, "")
+	rendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+	for _, want := range []string{"kind: Job", "name: dshm", "medium: Memory", "sizeLimit: 16Gi", "mountPath: /dev/shm"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("multi-GPU direct Job dry-run missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
+func TestRunConfigShmSizeRejectedForManagedWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(`schema_version: 1
+name: shm-size-managed
+run:
+  entrypoint: train.py
+compute: { gpus: 1 }
+runtime:
+  shm_size: 32Gi
+  pip:
+    - torch==2.4.0
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", config, "--dry-run=client"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
+		t.Fatalf("expected managed workflow shm_size rejection, got %v", err)
+	}
+}
