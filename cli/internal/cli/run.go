@@ -171,6 +171,7 @@ See: tau run explain-config`,
 				connection := activeWorkspace.Connection
 				targetOptions.workspace = firstNonEmpty(activeWorkspace.Placement.Workspace, targetOptions.workspace)
 				targetOptions.kubeContext = firstNonEmpty(activeWorkspace.Context, targetOptions.kubeContext)
+				var discoveredSystemNamespace string
 				if activeWorkspace.Connected {
 					targetOptions, err = applyWorkspaceDefaultsWithConnection(
 						targetOptions,
@@ -187,13 +188,14 @@ See: tau run explain-config`,
 						fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not resolve this cluster's workspace automatically: %v\n", derr)
 					} else {
 						targetOptions.workspace = discovered.Metadata.Name
+						discoveredSystemNamespace = strings.TrimSpace(discovered.Metadata.Namespace)
 					}
 				}
 				if !activeWorkspace.Connected && targetOptions.workspace != "" {
 					workspaceStatus, err := fetchRunWorkspace(
 						cmd,
 						targetOptions.kubeContext,
-						systemNamespaceForConnection(cmd, connection),
+						firstNonEmpty(discoveredSystemNamespace, systemNamespaceForConnection(cmd, connection)),
 						targetOptions.workspace,
 					)
 					if err != nil {

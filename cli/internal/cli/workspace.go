@@ -317,6 +317,13 @@ json for machine-readable output when scripting.`,
 			if err != nil {
 				return err
 			}
+			if len(list.Items) == 0 {
+				if _, discovered, err := discoverSystemWorkspaces(cmd, r, resolvedContext, namespace); err != nil {
+					return err
+				} else if len(discovered.Items) > 0 {
+					list = discovered
+				}
+			}
 			if output == "json" {
 				return writeJSON(cmd.OutOrStdout(), list)
 			}
@@ -569,10 +576,22 @@ func fetchWorkspaceWithKubeconfig(
 ) (tauworkspace.Workspace, error) {
 	r := kube.NewWithKubeconfig(kubeContext, kubeconfigPath)
 	raw, err := r.Raw(cmd.Context(), []string{"-n", namespace, "get", "workspaces.tau.azure.com", name, "-o", "json"}, nil)
-	if err != nil {
-		return tauworkspace.Workspace{}, describeWorkspaceLookupError(err, kubeContext)
+	if err == nil {
+		return tauworkspace.Parse([]byte(raw))
 	}
-	return tauworkspace.Parse([]byte(raw))
+	if text := strings.ToLower(err.Error()); !isMissingTauCRDError(err) && (strings.Contains(text, "notfound") || strings.Contains(text, "not found")) {
+		if discoveredNS, discovered, err := discoverSystemWorkspaces(cmd, r, kubeContext, namespace); err != nil {
+			return tauworkspace.Workspace{}, err
+		} else if discoveredNS != "" {
+			for _, item := range discovered.Items {
+				if item.Metadata.Name == name {
+					return item, nil
+				}
+			}
+			return tauworkspace.Workspace{}, fmt.Errorf("TauWorkspace %q not found in namespace %q", name, discoveredNS)
+		}
+	}
+	return tauworkspace.Workspace{}, describeWorkspaceLookupError(err, kubeContext)
 }
 
 func describeWorkspaceLookupError(err error, kubeContext string) error {
