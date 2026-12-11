@@ -311,6 +311,7 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 		SubmissionID: o.submissionID,
 		Manifest:     rendered,
 		DryRun:       o.dryRun,
+		Replace:      o.replace,
 	})
 	fmt.Fprint(stdout, result.Output)
 	if err != nil {

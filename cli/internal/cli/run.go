@@ -8,7 +8,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -39,6 +41,8 @@ func newRunCmdWithConnectionFactory(connectionFactory runConnectionEnsurerFactor
 		serviceAccountName string
 		projectName        string
 		systemNamespace    string
+		replace            bool
+		uniqueName         bool
 	)
 
 	cmd := &cobra.Command{
@@ -77,6 +81,9 @@ See: tau run explain-config`,
 			defer func() {
 				runErr = onboarding.Explain(runErr)
 			}()
+			if replace && uniqueName {
+				return fmt.Errorf("--replace and --unique-name are mutually exclusive; choose one")
+			}
 			requestedTarget := ""
 			if len(args) == 1 {
 				requestedTarget = args[0]
@@ -102,6 +109,11 @@ See: tau run explain-config`,
 			targetOptions, configName, err := loadRunConfig(resolvedConfigPath)
 			if err != nil {
 				return err
+			}
+			outputExplicit := strings.TrimSpace(targetOptions.output) != ""
+			targetOptions.replace = replace
+			if uniqueName && targetOptions.file != "" {
+				return fmt.Errorf("--unique-name is only supported for direct Job and RayJob runs, not managed workflow.file configs")
 			}
 			configWorkspace := strings.TrimSpace(targetOptions.workspace)
 			name := ""
@@ -219,6 +231,20 @@ See: tau run explain-config`,
 					"client dry-run resolved workload policy but leaves the service account as a placeholder; use --dry-run=server to resolve live submission defaults",
 				)
 			}
+			if uniqueName {
+				engine, err := resolveDirectRunEngine(targetOptions)
+				if err != nil {
+					return err
+				}
+				unique, err := uniqueRunName(name, engine, targetOptions.nodes)
+				if err != nil {
+					return err
+				}
+				if !outputExplicit && targetOptions.workspaceResultScope != "" && name != "" && targetOptions.output == path.Join(targetOptions.workspaceResultScope, name) {
+					targetOptions.output = path.Join(targetOptions.workspaceResultScope, unique)
+				}
+				name = unique
+			}
 			if err := validateRunDispatchOptions(targetOptions); err != nil {
 				return err
 			}
@@ -273,6 +299,8 @@ See: tau run explain-config`,
 	cmd.Flags().StringVar(&kvTenantID, "tenant-id", "", "Azure AD tenant ID for Key Vault workload identity")
 	cmd.Flags().StringVar(&kvClientID, "workload-identity-client-id", "", "Managed identity client ID for Key Vault workload identity")
 	cmd.Flags().StringVar(&serviceAccountName, "service-account", "", "pod ServiceAccount for workload cloud identity (overrides the TauWorkspace default; authorization remains server-side)")
+	cmd.Flags().BoolVar(&replace, "replace", false, "delete an existing finished (Complete/Failed) workload with the same name before submitting")
+	cmd.Flags().BoolVar(&uniqueName, "unique-name", false, "append a short unique suffix to the run name before rendering and submitting")
 	cmd.PersistentFlags().StringVar(&projectName, "project", "", "Tau project name from the repository's tau.projects.yaml")
 	cmd.PersistentFlags().StringVar(&systemNamespace, "system-namespace", defaultSystemNamespace(), systemNamespaceHelp())
 
@@ -379,6 +407,32 @@ func resolveJobRunTarget(o unresolvedRunOptions, name string) (resolvedRunTarget
 		return nil, err
 	}
 	return &job, nil
+}
+
+func uniqueRunName(base string, engine directRunEngine, nodes int) (string, error) {
+	trimmed := strings.TrimSpace(base)
+	if trimmed == "" {
+		return "", fmt.Errorf("--unique-name requires a run name (set name in config or pass positional NAME)")
+	}
+	var randBytes [2]byte
+	if _, err := cryptorand.Read(randBytes[:]); err != nil {
+		return "", fmt.Errorf("generate unique run name suffix: %w", err)
+	}
+	suffix := fmt.Sprintf("-%s-%s", time.Now().UTC().Format("060102150405"), hex.EncodeToString(randBytes[:]))
+	maxLen := runconfig.MaxJobRunNameLength
+	if engine == directRunEngineRayJob {
+		maxLen = runconfig.MaxRayJobRunNameLength
+	} else if nodes > 1 {
+		maxLen = runconfig.MaxMultiNodeJobRunNameLength
+	}
+	if maxPrefix := maxLen - len(suffix); len(trimmed) > maxPrefix {
+		trimmed = trimmed[:maxPrefix]
+	}
+	candidate := strings.TrimRight(trimmed, "-.") + suffix
+	if err := runconfig.ValidateRunName(candidate, string(engine), nodes); err != nil {
+		return "", err
+	}
+	return candidate, nil
 }
 
 func newMetricsSessionID() (string, error) {

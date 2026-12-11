@@ -78,6 +78,7 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			retryDispatch.env = appendRetryEnv(retryDispatch.env, checkpointDir, attempt, opts.maxRetries, reason)
 			retryDispatch.artifactPublicationID = ""
 			retryDispatch.submissionID = ""
+			retryDispatch.replace = false
 			retryDispatch.nameFromConfig = true
 			retryDispatch.deferHotVolumeCapacity = true
 			preparedInput = retryDispatch

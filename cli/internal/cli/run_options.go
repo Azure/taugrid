@@ -22,6 +22,7 @@ type runRouting struct {
 	workspace              string
 	kubeContext            string
 	dryRun                 string
+	replace                bool
 	workspaceResultScope   string
 	submissionID           string
 	configHash             string

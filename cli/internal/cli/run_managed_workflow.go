@@ -474,6 +474,7 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 		SubmissionID: o.submissionID,
 		Manifest:     rendered,
 		DryRun:       dryRun,
+		Replace:      o.replace,
 	}
 	if dryRun != "" {
 		result, err := submitRunWorkload(ctx, submissionRunner, submission)

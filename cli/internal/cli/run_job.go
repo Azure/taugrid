@@ -392,7 +392,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		runner = kube.New(kubeContext)
 	}
 	if o.nodes > 1 && o.dryRun == "" {
-		if err := createMultiNodeRunJobManifest(ctx, newKubernetesRunSubmissionRunner(runner), manifest, ns, request.Name, o.submissionID, stdout); err != nil {
+		if err := createMultiNodeRunJobManifest(ctx, newKubernetesRunSubmissionRunner(runner), manifest, ns, request.Name, o.submissionID, o.replace, stdout); err != nil {
 			return err
 		}
 	} else {
@@ -403,6 +403,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			SubmissionID: o.submissionID,
 			Manifest:     manifest,
 			DryRun:       o.dryRun,
+			Replace:      o.replace,
 		})
 		fmt.Fprint(stdout, result.Output)
 		if err != nil {
@@ -913,7 +914,7 @@ func patchRunJobHeadlessServiceOwnerRef(ctx context.Context, runner kubeRawRunne
 	return nil
 }
 
-func createMultiNodeRunJobManifest(ctx context.Context, runner runSubmissionCleanupRunner, manifest []byte, namespace, name, submissionID string, stdout io.Writer) error {
+func createMultiNodeRunJobManifest(ctx context.Context, runner runSubmissionCleanupRunner, manifest []byte, namespace, name, submissionID string, replace bool, stdout io.Writer) error {
 	serviceName := name + jobrender.HeadlessSuffix
 	separator := []byte("\n---\n")
 	index := bytes.Index(manifest, separator)
@@ -928,6 +929,7 @@ func createMultiNodeRunJobManifest(ctx context.Context, runner runSubmissionClea
 		Namespace:    namespace,
 		SubmissionID: submissionID,
 		Manifest:     jobDocument,
+		Replace:      replace,
 	})
 	fmt.Fprint(stdout, jobResult.Output)
 	if err != nil {

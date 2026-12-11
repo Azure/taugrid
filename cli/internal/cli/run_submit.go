@@ -34,11 +34,13 @@ type runSubmission struct {
 	SubmissionID string
 	Manifest     []byte
 	DryRun       string
+	Replace      bool
 }
 
 type runSubmissionResult struct {
 	Output    string
 	Recovered bool
+	Replaced  bool
 }
 
 type runSubmissionCleanupRunner interface {
@@ -68,10 +70,66 @@ type runNameCollisionError struct {
 func (e *runNameCollisionError) Error() string {
 	return fmt.Sprintf(
 		"%s %s/%s already exists from another submission; refusing to reuse it for this tau run. "+
-			"Choose a distinct config name, cancel the existing workload with `tau run cancel %s -n %s`, "+
+			"Re-run with `--replace` to replace a finished workload or `--unique-name` to append a unique suffix, "+
+			"choose a distinct config name, cancel the existing workload with `tau run cancel %s -n %s`, "+
 			"or use `tau run resume %s --config <path>` when explicitly replacing a failed run",
 		e.Resource, e.Namespace, e.Name, e.Name, e.Namespace, e.Name,
 	)
+}
+
+func replaceTerminalRunWorkload(ctx context.Context, runner kubeRawRunner, s runSubmission) (string, error) {
+	gvr, _ := runSubmissionGVR(s.Resource)
+	kinds := []string{s.Resource}
+	if gvr.Group != "" {
+		kinds = append(kinds, gvr.Resource, gvr.Resource+"."+gvr.Group, strings.TrimSuffix(gvr.Resource, "s")+"."+gvr.Group)
+	}
+	out, err := runner.Raw(ctx, []string{"get", s.Resource, "-n", s.Namespace, "-o", "json", "--", s.Name}, nil)
+	if err != nil {
+		if apierrors.IsNotFound(err) || isExactObjectNotFound(err, s.Name, kinds...) {
+			return "", nil
+		}
+		return "", fmt.Errorf("check existing %s %s/%s before replace: %w", s.Resource, s.Namespace, s.Name, err)
+	}
+	var w struct {
+		Status struct {
+			Active                         int
+			JobStatus, JobDeploymentStatus string
+			Conditions                     []struct{ Type, Status string }
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &w); err != nil {
+		return "", fmt.Errorf("decode existing %s %s/%s status: %w", s.Resource, s.Namespace, s.Name, err)
+	}
+	state := "unsupported resource"
+	switch gvr.Resource {
+	case "jobs":
+		state = "pending"
+		if w.Status.Active > 0 {
+			state = fmt.Sprintf("active=%d", w.Status.Active)
+		}
+		for _, c := range w.Status.Conditions {
+			if strings.EqualFold(c.Status, "True") && (strings.EqualFold(c.Type, "Complete") || strings.EqualFold(c.Type, "Failed")) {
+				state = ""
+				break
+			}
+			if state == "pending" && strings.EqualFold(c.Status, "True") && strings.TrimSpace(c.Type) != "" {
+				state = c.Type
+			}
+		}
+	case "rayjobs":
+		js, ds := strings.ToUpper(strings.TrimSpace(w.Status.JobStatus)), strings.TrimSpace(w.Status.JobDeploymentStatus)
+		state = firstNonEmpty(ds, strings.TrimSpace(w.Status.JobStatus), "pending")
+		if js == "SUCCEEDED" || js == "FAILED" || js == "STOPPED" || strings.EqualFold(ds, "Complete") || strings.EqualFold(ds, "Failed") {
+			state = ""
+		}
+	}
+	if state != "" {
+		return "", fmt.Errorf("cannot replace %s %s/%s because it is still active (%s); cancel it first with `tau run cancel %s -n %s` or re-run with `--unique-name`", s.Resource, s.Namespace, s.Name, state, s.Name, s.Namespace)
+	}
+	if _, err := runner.Raw(ctx, []string{"delete", s.Resource, "-n", s.Namespace, "--cascade=foreground", "--wait=true", "--ignore-not-found", "--", s.Name}, nil); err != nil && !apierrors.IsNotFound(err) && !isExactObjectNotFound(err, s.Name, kinds...) {
+		return "", fmt.Errorf("delete terminal %s %s/%s for replace: %w", s.Resource, s.Namespace, s.Name, err)
+	}
+	return fmt.Sprintf("replaced terminal %s %s/%s\n", s.Resource, s.Namespace, s.Name), nil
 }
 
 func submitRunWorkload(ctx context.Context, runner kubeRawRunner, submission runSubmission) (runSubmissionResult, error) {
@@ -93,12 +151,20 @@ func submitRunWorkload(ctx context.Context, runner kubeRawRunner, submission run
 		return runSubmissionResult{}, fmt.Errorf("submit run workload: submission ID is required")
 	}
 
+	var replacePrefix string
+	if submission.Replace && submission.DryRun == "" {
+		var err error
+		if replacePrefix, err = replaceTerminalRunWorkload(ctx, runner, submission); err != nil {
+			return runSubmissionResult{}, err
+		}
+	}
+
 	args := []string{"create", "-n", submission.Namespace, "-f", "-"}
 	if submission.DryRun != "" {
 		args = append(args, "--dry-run="+submission.DryRun)
 	}
 	out, createErr := runner.Raw(ctx, args, submission.Manifest)
-	result := runSubmissionResult{Output: out}
+	result := runSubmissionResult{Output: replacePrefix + out, Replaced: replacePrefix != ""}
 	if createErr == nil {
 		return result, nil
 	}
