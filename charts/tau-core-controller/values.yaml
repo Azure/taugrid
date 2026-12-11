@@ -6,6 +6,8 @@ image:
   tag: "0.4.10"
   pullPolicy: IfNotPresent
 
+imagePullSecrets: []
+
 # Optional operator-owned quota hierarchy. These resources are deliberately
 # empty by default so upgrades preserve the legacy taugrid-default workspace
 # and externally managed jobqueue until an operator opts into multi-workspace

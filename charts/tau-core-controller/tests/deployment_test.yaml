@@ -51,3 +51,18 @@ tests:
           path: spec.selector.matchLabels
           value:
             app.kubernetes.io/name: tau-core-controller
+
+  - it: omits imagePullSecrets by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: renders imagePullSecrets when configured
+    set:
+      imagePullSecrets:
+        - name: registry-creds
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: registry-creds
