@@ -1084,21 +1084,27 @@ func TestRunConfigValidateRunName(t *testing.T) {
 		{name: "Job double dot", runName: "train..v1", engine: "job", wantErr: true},
 		{name: "uppercase", runName: "Fuzz-R2-B2-033", engine: "job", wantErr: true},
 		{name: "leading hyphen", runName: "-fuzz-r2-b2-034", engine: "job", wantErr: true},
-		{name: "trailing hyphen", runName: "fuzz-r2-b2-034-", engine: "job", wantErr: true},
+		{name: "bare hyphen", runName: "-", engine: "job", wantErr: true},
+		{name: "generateName prefix", runName: "puffer5-breakout-", engine: "job"},
+		{name: "generateName over maximum", runName: strings.Repeat("a", 57) + "-", engine: "job", wantErr: true},
 		{name: "multi-node maximum", runName: strings.Repeat("a", 54), engine: "job", nodes: 2},
 		{name: "multi-node over maximum", runName: strings.Repeat("a", 55), engine: "job", nodes: 2, wantErr: true},
+		{name: "multi-node generateName prefix", runName: "puffer5-breakout-", engine: "job", nodes: 2},
+		{name: "multi-node generateName over maximum", runName: strings.Repeat("a", 48) + "-", engine: "job", nodes: 2, wantErr: true},
 		{name: "multi-node dotted", runName: "train.v1", engine: "job", nodes: 2, wantErr: true},
 		{name: "RayJob maximum", runName: strings.Repeat("a", 47), engine: "rayjob"},
 		{name: "RayJob over maximum", runName: strings.Repeat("a", 48), engine: "rayjob", wantErr: true},
+		{name: "RayJob generateName prefix", runName: "puffer5-ray-", engine: "rayjob"},
+		{name: "RayJob generateName over maximum", runName: strings.Repeat("a", 41) + "-", engine: "rayjob", wantErr: true},
 		{name: "RayJob dotted", runName: "train.v1", engine: "rayjob", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			config := filepath.Join(dir, "tau.yaml")
-			nameField := fmt.Sprintf("name: %s\n", tt.runName)
+			nameField := fmt.Sprintf("name: %q\n", tt.runName)
 			if tt.nested {
-				nameField = fmt.Sprintf("run:\n  name: %s\n", tt.runName)
+				nameField = fmt.Sprintf("run:\n  name: %q\n", tt.runName)
 			}
 			execution := ""
 			if tt.nodes > 0 {

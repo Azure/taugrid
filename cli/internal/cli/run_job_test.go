@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"gopkg.in/yaml.v3"
 )
@@ -981,6 +984,148 @@ func TestClientDryRunPlaceholderWarningNamesOnlySubstitutedFields(t *testing.T) 
 	}
 	if !strings.Contains(got, "namespace") || !strings.Contains(got, "resolved at submit") {
 		t.Fatalf("warning does not explain the unresolved namespace: %q", got)
+	}
+}
+
+func TestRunExpandsGenerateNameForJobAndRayJobWithWorkspaceOutput(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	renderOnce := func(t *testing.T, configPath string) (string, string) {
+		t.Helper()
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", configPath, "--dry-run=client"})
+		baseFetcher := fetchRunWorkspace
+		fetchRunWorkspace = func(c *cobra.Command, kubeContext, systemNamespace, name string) (tauworkspace.Workspace, error) {
+			ws, err := baseFetcher(c, kubeContext, systemNamespace, name)
+			if err != nil {
+				return ws, err
+			}
+			ws.Spec.Defaults.OutputRoot = "/data/projects/ws/runs"
+			return ws, nil
+		}
+		var out, stderr bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&stderr)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("tau run dry-run failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var obj map[string]any
+		if err := yaml.Unmarshal(out.Bytes(), &obj); err != nil {
+			t.Fatalf("decode rendered manifest: %v\n%s", err, out.String())
+		}
+		meta := obj["metadata"].(map[string]any)
+		annotations := meta["annotations"].(map[string]any)
+		resultPath, _ := annotations[workloadmeta.AnnotationResultPath].(string)
+		return meta["name"].(string), resultPath
+	}
+
+	tests := []struct {
+		name     string
+		cfgName  string
+		engine   string
+		compute  string
+		expanded bool
+	}{
+		{
+			name:     "job generateName",
+			cfgName:  "puffer5-breakout-",
+			engine:   "job",
+			compute:  "  gpus: 0\n",
+			expanded: true,
+		},
+		{
+			name:     "rayjob generateName",
+			cfgName:  "puffer5-ray-",
+			engine:   "rayjob",
+			compute:  "  workers: 1\n  gpus_per_worker: 0\n",
+			expanded: true,
+		},
+		{
+			name:     "job deterministic",
+			cfgName:  "puffer5-breakout",
+			engine:   "job",
+			compute:  "  gpus: 0\n",
+			expanded: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := filepath.Join(dir, strings.ReplaceAll(tt.name, " ", "_")+".yaml")
+			raw := fmt.Sprintf("name: %s\nengine: %s\nentrypoint: train.py\nruntime:\n  image: python:3.12\ncompute:\n%sstorage:\n  data_pvc: workspace-data\n", tt.cfgName, tt.engine, tt.compute)
+			if err := os.WriteFile(configPath, []byte(raw), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			firstName, firstOutput := renderOnce(t, configPath)
+			secondName, secondOutput := renderOnce(t, configPath)
+			if !tt.expanded {
+				if firstName != tt.cfgName || secondName != tt.cfgName {
+					t.Fatalf("deterministic names = %q, %q; want %q", firstName, secondName, tt.cfgName)
+				}
+				wantOut := "/data/projects/ws/runs/" + tt.cfgName
+				if firstOutput != wantOut {
+					t.Fatalf("deterministic output = %q, want %q", firstOutput, wantOut)
+				}
+				return
+			}
+			pattern := regexp.MustCompile(`^` + regexp.QuoteMeta(tt.cfgName) + `[0-9a-f]{6}$`)
+			if !pattern.MatchString(firstName) || !pattern.MatchString(secondName) {
+				t.Fatalf("expanded names %q, %q do not match %s", firstName, secondName, pattern)
+			}
+			if firstName == secondName {
+				t.Fatalf("two runs reused the same generated name %q", firstName)
+			}
+			if firstOutput != "/data/projects/ws/runs/"+firstName {
+				t.Fatalf("first workspace output = %q, want /data/projects/ws/runs/%s", firstOutput, firstName)
+			}
+			if secondOutput != "/data/projects/ws/runs/"+secondName {
+				t.Fatalf("second workspace output = %q, want /data/projects/ws/runs/%s", secondOutput, secondName)
+			}
+		})
+	}
+}
+
+func TestRunRetryReusesExpandedGenerateName(t *testing.T) {
+	expanded, err := runconfig.ExpandGenerateName("puffer5-breakout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroGPUs := 0
+	options := defaultRunDispatchOptions()
+	options.engine = "job"
+	options.script = "train.py"
+	options.image = "python:3.12"
+	options.jobGPUs = &zeroGPUs
+
+	initial, err := resolveRunTarget(options, expanded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := resolveRunTarget(options, expanded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialJob := resolvedJobRequestForTest(initial)
+	retryJob := resolvedJobRequestForTest(retry)
+	if initialJob == nil || retryJob == nil {
+		t.Fatalf("expected job requests, got %#v and %#v", initial, retry)
+	}
+	if initialJob.Name != expanded || retryJob.Name != expanded {
+		t.Fatalf("names = %q and %q, want stable expanded name %q", initialJob.Name, retryJob.Name, expanded)
+	}
+}
+
+func TestRunNameCollisionErrorSuggestsTrailingHyphen(t *testing.T) {
+	err := (&runNameCollisionError{
+		Resource:  "job",
+		Name:      "puffer5-breakout",
+		Namespace: "research",
+	}).Error()
+	if !strings.Contains(err, "end `name:` with `-`") {
+		t.Fatalf("collision error missing generateName hint: %q", err)
 	}
 }
 
