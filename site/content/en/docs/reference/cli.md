@@ -36,6 +36,7 @@ validate an already-onboarded cluster:
 
 | Subcommand | Purpose |
 |---|---|
+| `inspect` | Print a read-only summary of the GPU fleet, Kueue queues, unwired GPUs, TauCluster profiles, workspaces, and durable PVCs |
 | `install` | Show the TauGrid plan, run the two-phase Helm install, and wait for control-plane readiness |
 | `uninstall` | Drain the release-owned queue policy while Kueue still runs, then run `helm uninstall` for the TauGrid release (requires `--yes`) |
 | `validate installation` | Re-run the read-only TauGrid control-plane readiness report |
