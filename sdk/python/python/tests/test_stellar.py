@@ -108,6 +108,27 @@ def test_stellar_rejects_artifact_path_collision_before_overwriting(tmp_path):
     assert dest.read_bytes() == b"first"
     assert run.manifest_path.read_bytes() == manifest
 
+def test_stellar_rejects_different_paths_to_same_file(tmp_path):
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    dest = run.log_artifact("model/a", first)
+    alias = run.artifacts_dir / "model-b.bin"
+    try:
+        alias.symlink_to(dest)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks are unavailable")
+    manifest = run.manifest_path.read_bytes()
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("model b", second)
+
+    assert dest.read_bytes() == b"first"
+    assert run.manifest_path.read_bytes() == manifest
+
 def test_stellar_allows_distinct_paths_and_relogging_same_artifact(tmp_path):
     first = tmp_path / "first.bin"
     second = tmp_path / "second.bin"

@@ -339,8 +339,12 @@ class Run:
         self, dest: Path, name: str, step: int | None, source_artifact_id: str | None = None,
     ) -> None:
         normalized_step = int(step) if step is not None else None
+        dest_exists = dest.exists()
         for artifact in self._artifacts:
-            if artifact.path == dest and (
+            same_destination = artifact.path == dest or (
+                dest_exists and artifact.path.exists() and artifact.path.samefile(dest)
+            )
+            if same_destination and (
                 artifact.key != name
                 or artifact.step != normalized_step
                 or artifact.source_artifact_id != source_artifact_id
