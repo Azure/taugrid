@@ -4711,9 +4711,9 @@ runtime:
     - pyyaml
   env:
     - name: TAU_HOT_DIR
-      value: /custom-hot
+      value: /data
     - name: TAU_CHECKPOINTS_DIR
-      value: /custom-hot/checkpoints
+      value: /data/checkpoints
     - name: WANDB_MODE
       value: offline
     - name: HF_TOKEN
@@ -4739,8 +4739,8 @@ runtime:
 	}
 	rj := unmarshalLast(t, out)
 	expected := storage.RuntimeEnv()
-	expected["TAU_HOT_DIR"] = "/custom-hot"
-	expected["TAU_CHECKPOINTS_DIR"] = "/custom-hot/checkpoints"
+	expected["TAU_HOT_DIR"] = "/data"
+	expected["TAU_CHECKPOINTS_DIR"] = "/data/checkpoints"
 	expected["WANDB_MODE"] = "offline"
 
 	for label, container := range map[string]map[string]any{
