@@ -169,11 +169,12 @@ class Run:
         caption = _artifact_caption(value)
         if isinstance(value, Image):
             source = Path(value.path)
-            dest = self._copy_artifact(source, safe)
+            dest = self._copy_artifact(source, safe, name, step)
         elif isinstance(value, Html):
-            dest = self._write_html_artifact(value.content, safe)
+            dest = self._write_html_artifact(value.content, safe, name, step)
         elif isinstance(value, Table):
             dest = self.artifacts_dir / f"{safe}.json"
+            self._check_artifact_destination(dest, name, step)
             rows = [dict(row) for row in value.rows]
             payload: dict[str, Any] = {
                 "columns": list(value.columns) if value.columns else list(rows[0].keys()) if rows else [],
@@ -186,7 +187,7 @@ class Run:
             _write_json(dest, payload)
         else:
             source = Path(value)
-            dest = self._copy_artifact(source, safe)
+            dest = self._copy_artifact(source, safe, name, step)
         artifact = _Artifact(
             key=name,
             kind=kind,
@@ -215,7 +216,7 @@ class Run:
             raise FileNotFoundError(source)
         artifact_name = name or record["name"]
         safe = _safe_name("input-" + artifact_name)
-        dest = self._copy_artifact(source, safe)
+        dest = self._copy_artifact(source, safe, artifact_name, None, record["artifact_id"])
         artifact = _Artifact(
             key=artifact_name,
             kind=record["type"],
@@ -334,19 +335,35 @@ class Run:
             ])
         return parts
 
-    def _copy_artifact(self, source: Path, safe: str) -> Path:
+    def _check_artifact_destination(
+        self, dest: Path, name: str, step: int | None, source_artifact_id: str | None = None,
+    ) -> None:
+        normalized_step = int(step) if step is not None else None
+        for artifact in self._artifacts:
+            if artifact.path == dest and (
+                artifact.key != name
+                or artifact.step != normalized_step
+                or artifact.source_artifact_id != source_artifact_id
+            ):
+                raise ValueError(f"stellar artifact {name!r} would overwrite {artifact.key!r} at {dest}")
+
+    def _copy_artifact(
+        self, source: Path, safe: str, name: str, step: int | None, source_artifact_id: str | None = None,
+    ) -> Path:
         if not source.exists() or not source.is_file():
             raise FileNotFoundError(source)
         suffix = source.suffix or ".artifact"
         dest = self.artifacts_dir / f"{safe}{suffix}"
+        self._check_artifact_destination(dest, name, step, source_artifact_id)
         shutil.copy2(source, dest)
         return dest
 
-    def _write_html_artifact(self, content: str | os.PathLike[str], safe: str) -> Path:
+    def _write_html_artifact(self, content: str | os.PathLike[str], safe: str, name: str, step: int | None) -> Path:
         source = Path(content)
         if source.exists() and source.is_file():
-            return self._copy_artifact(source, safe)
+            return self._copy_artifact(source, safe, name, step)
         dest = self.artifacts_dir / f"{safe}.html"
+        self._check_artifact_destination(dest, name, step)
         dest.write_text(str(content), encoding="utf-8")
         return dest
 
