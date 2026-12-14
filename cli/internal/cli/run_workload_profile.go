@@ -154,6 +154,7 @@ func selectRunWorkloadProfile(
 		Team:          o.team,
 		Lane:          o.lane,
 		GPUsPerWorker: requestedProfileGPUs(o),
+		WorkerCount:   requestedProfileWorkers(o),
 
 		DeferHotVolumeCapacity: o.deferHotVolumeCapacity,
 	})
@@ -433,6 +434,45 @@ func requestedProfileGPUs(o unresolvedRunOptions) *int32 {
 		return jobGPUs()
 	case directRunEngineRayJob:
 		return gpusPerWorker()
+	}
+	return nil
+}
+
+func requestedProfileWorkers(o unresolvedRunOptions) *int32 {
+	workers := func() *int32 {
+		if o.workersExplicit && o.workers > 0 {
+			count := int32(o.workers)
+			return &count
+		}
+		return nil
+	}
+	if o.file != "" {
+		return workers()
+	}
+	engine, err := resolveDirectRunEngine(o)
+	if err != nil {
+		return nil
+	}
+	switch engine {
+	case directRunEngineJob:
+		if o.nodesExplicit {
+			if o.nodes > 0 {
+				nodes := int32(o.nodes)
+				return &nodes
+			}
+			return nil
+		}
+		if o.workers > 1 {
+			return nil
+		}
+		if o.selectedWorkloadProfile == nil && o.nodes > 0 {
+			nodes := int32(o.nodes)
+			return &nodes
+		}
+		singleNode := int32(1)
+		return &singleNode
+	case directRunEngineRayJob:
+		return workers()
 	}
 	return nil
 }

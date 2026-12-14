@@ -355,6 +355,115 @@ func TestProviderImplicitSelectionRequiresUniqueReadyApplicableMatch(t *testing.
 		}
 	})
 
+	t.Run("worker count narrows ambiguous matches to one", func(t *testing.T) {
+		xl := readyProviderProfile("azure.research.large-memory.xl", 7)
+		xl.Applicability.Namespaces = []string{"research"}
+		xl.Applicability.Lanes = []string{"large-memory"}
+		xl.LocalQueues[0].Namespace = "research"
+		xl.GPUsPerWorker = 8
+		xl.WorkerCount = 1
+		xl.Placement = PlacementSameHost
+		twoNode := xl
+		twoNode.Name = "azure.research.large-memory.2node"
+		twoNode.WorkerCount = 2
+		twoNode.Placement = PlacementSameNetworkDomain
+		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{twoNode, xl}, nil))
+		gpus := int32(8)
+		for _, tc := range []struct {
+			workers int32
+			want    string
+		}{
+			{workers: 1, want: "azure.research.large-memory.xl"},
+			{workers: 2, want: "azure.research.large-memory.2node"},
+		} {
+			workers := tc.workers
+			got, err := provider.Select(context.Background(), SelectionRequest{
+				Namespace: "research", Team: "research", Lane: "large-memory",
+				GPUsPerWorker: &gpus, WorkerCount: &workers,
+			})
+			if err != nil {
+				t.Fatalf("Select(workers=%d) error = %v", workers, err)
+			}
+			if got.Profile.Name != tc.want {
+				t.Fatalf("Select(workers=%d) = %q, want %q", workers, got.Profile.Name, tc.want)
+			}
+		}
+		_, err := provider.Select(context.Background(), SelectionRequest{
+			Namespace: "research", Team: "research", Lane: "large-memory", GPUsPerWorker: &gpus,
+		})
+		if err == nil || !strings.Contains(err.Error(), "multiple ready workload profiles") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.2node, azure.research.large-memory.xl") {
+			t.Fatalf("Select(without workerCount) error = %v", err)
+		}
+	})
+
+	t.Run("worker count mismatch names only applicable excluded profiles", func(t *testing.T) {
+		xl := readyProviderProfile("azure.research.large-memory.xl", 7)
+		xl.Applicability.Namespaces = []string{"research"}
+		xl.Applicability.Lanes = []string{"large-memory"}
+		xl.LocalQueues[0].Namespace = "research"
+		xl.GPUsPerWorker = 8
+		xl.WorkerCount = 1
+		xl.Placement = PlacementSameHost
+		twoNode := xl
+		twoNode.Name = "azure.research.large-memory.2node"
+		twoNode.WorkerCount = 2
+		twoNode.Placement = PlacementSameNetworkDomain
+		elsewhere := twoNode
+		elsewhere.Name = "elsewhere"
+		elsewhere.WorkerCount = 4
+		elsewhere.Applicability.Namespaces = []string{"zeta"}
+		elsewhere.LocalQueues = []ResolvedLocalQueue{{Namespace: "zeta", Name: "jobqueue", ClusterQueue: "gpu-cq"}}
+		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{xl, twoNode, elsewhere}, nil))
+		gpus := int32(8)
+		workers := int32(4)
+		_, err := provider.Select(context.Background(), SelectionRequest{
+			Namespace: "research", Team: "research", Lane: "large-memory",
+			GPUsPerWorker: &gpus, WorkerCount: &workers,
+		})
+		if err == nil || !strings.Contains(err.Error(), "no ready workload profile matches") ||
+			!strings.Contains(err.Error(), "gpusPerWorker=8, workerCount=4") ||
+			!strings.Contains(err.Error(), "different worker count") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.2node (workerCount=2)") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.xl (workerCount=1)") ||
+			strings.Contains(err.Error(), "elsewhere") {
+			t.Fatalf("Select() error = %v", err)
+		}
+	})
+
+	t.Run("GPU and worker count mismatch reports both dimensions", func(t *testing.T) {
+		small := readyProviderProfile("small", 7)
+		small.GPUsPerWorker = 1
+		small.WorkerCount = 1
+		twoNode := readyProviderProfile("two-node", 7)
+		twoNode.GPUsPerWorker = 8
+		twoNode.WorkerCount = 2
+		twoNode.Placement = PlacementSameNetworkDomain
+		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{small, twoNode}, nil))
+		gpus := int32(8)
+		workers := int32(4)
+		_, err := provider.Select(context.Background(), SelectionRequest{
+			Namespace: "alpha", Team: "research", Lane: "training",
+			GPUsPerWorker: &gpus, WorkerCount: &workers,
+		})
+		if err == nil || !strings.Contains(err.Error(), "different GPU or worker count") ||
+			!strings.Contains(err.Error(), "small (gpusPerWorker=1, workerCount=1)") ||
+			!strings.Contains(err.Error(), "two-node (workerCount=2)") {
+			t.Fatalf("Select() error = %v", err)
+		}
+	})
+
+	t.Run("named profile ignores worker count", func(t *testing.T) {
+		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{normal}, nil))
+		workers := int32(2)
+		got, err := provider.Select(context.Background(), SelectionRequest{
+			Name: "normal", Namespace: "alpha", Team: "research", Lane: "training", WorkerCount: &workers,
+		})
+		if err != nil || got.Profile.Name != "normal" {
+			t.Fatalf("Select() = %#v, %v", got.Profile.Name, err)
+		}
+	})
+
 	t.Run("ambiguous normal profiles fail", func(t *testing.T) {
 		other := readyProviderProfile("other", 7)
 		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{other, normal}, nil))

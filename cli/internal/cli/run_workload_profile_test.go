@@ -820,6 +820,174 @@ func TestRunSelectionUsesExplicitGPUCountToDisambiguate(t *testing.T) {
 	}
 }
 
+func TestRunSelectionUsesWorkerCountToDisambiguate(t *testing.T) {
+	xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
+	xl.Name = "azure.research.large-memory.xl"
+	xl.Applicability.Namespaces = []string{"research"}
+	xl.Applicability.Teams = []string{"research"}
+	xl.Applicability.Lanes = []string{"large-memory"}
+	xl.Placement = profile.PlacementSameHost
+	xl.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, 11)
+	twoNode.Name = "azure.research.large-memory.2node"
+	twoNode.Applicability.Namespaces = []string{"research"}
+	twoNode.Applicability.Teams = []string{"research"}
+	twoNode.Applicability.Lanes = []string{"large-memory"}
+	twoNode.Placement = profile.PlacementSameNetworkDomain
+	twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	snapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{twoNode, xl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := profile.NewSnapshotProvider(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseOptions := func() unresolvedRunOptions {
+		options := defaultRunDispatchOptions()
+		options.namespace = "research"
+		options.team = "research"
+		options.lane = "large-memory"
+		return options
+	}
+
+	t.Run("direct job defaults to single-node profile when execution.nodes is omitted", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile: %v", err)
+		}
+		if got.profileName != xl.Name || got.nodes != 1 {
+			t.Fatalf("selected = %q (nodes=%d), want %q (nodes=1)", got.profileName, got.nodes, xl.Name)
+		}
+	})
+
+	t.Run("direct job disambiguates by explicit execution.nodes", func(t *testing.T) {
+		for _, tc := range []struct {
+			nodes int
+			want  string
+		}{
+			{nodes: 1, want: xl.Name},
+			{nodes: 2, want: twoNode.Name},
+		} {
+			options := baseOptions()
+			options.engine = runconfig.EngineJob
+			gpus := 8
+			options.jobGPUs = &gpus
+			options.jobGPUsExplicit = true
+			options.nodes = tc.nodes
+			options.nodesExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select with nodes=%d: %v", tc.nodes, err)
+			}
+			if got.profileName != tc.want || got.nodes != tc.nodes {
+				t.Fatalf("select with nodes=%d = %q (nodes=%d), want %q", tc.nodes, got.profileName, got.nodes, tc.want)
+			}
+		}
+	})
+
+	t.Run("direct job reports worker count mismatch for unmatched execution.nodes", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.nodes = 4
+		options.nodesExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err == nil ||
+			!strings.Contains(err.Error(), "workerCount=4") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.2node (workerCount=2)") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.xl (workerCount=1)") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("explicit named profile preserves cardinality conflict error", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		options.profileName = twoNode.Name
+		options.profileNameExplicit = true
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.nodes = 1
+		options.nodesExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err == nil || !strings.Contains(err.Error(), "execution.nodes=1 conflicts with authoritative workload profile") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("direct rayjob disambiguates by explicit compute.workers", func(t *testing.T) {
+		for _, tc := range []struct {
+			workers int
+			want    string
+		}{
+			{workers: 1, want: xl.Name},
+			{workers: 2, want: twoNode.Name},
+		} {
+			options := baseOptions()
+			options.engine = runconfig.EngineRayJob
+			options.gpusPerWorker = 8
+			options.gpusPerWorkerExplicit = true
+			options.workers = tc.workers
+			options.workersExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select rayjob with workers=%d: %v", tc.workers, err)
+			}
+			if got.profileName != tc.want || got.workers != tc.workers {
+				t.Fatalf("select rayjob with workers=%d = %q (workers=%d), want %q", tc.workers, got.profileName, got.workers, tc.want)
+			}
+		}
+
+		ambiguous := baseOptions()
+		ambiguous.engine = runconfig.EngineRayJob
+		ambiguous.gpusPerWorker = 8
+		ambiguous.gpusPerWorkerExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), ambiguous, provider)
+		if err == nil || !strings.Contains(err.Error(), "multiple ready workload profiles") {
+			t.Fatalf("rayjob without explicit workers error = %v", err)
+		}
+	})
+
+	t.Run("managed workflow disambiguates by explicit compute.workers", func(t *testing.T) {
+		for _, tc := range []struct {
+			workers int
+			want    string
+		}{
+			{workers: 1, want: xl.Name},
+			{workers: 2, want: twoNode.Name},
+		} {
+			options := baseOptions()
+			options.file = "workflow.yaml"
+			gpus := 8
+			options.jobGPUs = &gpus
+			options.jobGPUsExplicit = true
+			options.workers = tc.workers
+			options.workersExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select managed workflow with workers=%d: %v", tc.workers, err)
+			}
+			if got.profileName != tc.want || got.workers != tc.workers {
+				t.Fatalf("select managed workflow with workers=%d = %q (workers=%d), want %q", tc.workers, got.profileName, got.workers, tc.want)
+			}
+		}
+	})
+}
+
 func TestRunSelectionAuthorizesReadyProfileForCustomWorkspaceNamespace(t *testing.T) {
 	resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, 11)
 	resolved.Name = "azure.research.training.l"

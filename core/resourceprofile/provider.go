@@ -44,6 +44,7 @@ type SelectionRequest struct {
 	Team          string
 	Lane          string
 	GPUsPerWorker *int32
+	WorkerCount   *int32
 
 	DeferHotVolumeCapacity bool
 }
@@ -168,6 +169,8 @@ func ValidateApplicability(resolved ResolvedWorkloadProfile, request SelectionRe
 func selectUniqueProfile(set ProfileSet, request SelectionRequest) (Selection, error) {
 	var matches, deferredMatches []ResolvedWorkloadProfile
 	var excluded []string
+	excludedByGPUs := false
+	excludedByWorkers := false
 	for _, candidate := range set.Profiles {
 		deferred := false
 		if err := requireProfileReady(candidate, set.Generation); err != nil {
@@ -179,8 +182,12 @@ func selectUniqueProfile(set ProfileSet, request SelectionRequest) (Selection, e
 		if err := authorizeProfile(candidate, request); err != nil {
 			continue
 		}
-		if request.GPUsPerWorker != nil && candidate.GPUsPerWorker != *request.GPUsPerWorker {
-			excluded = append(excluded, fmt.Sprintf("%s (gpusPerWorker=%d)", candidate.Name, candidate.GPUsPerWorker))
+		gpuMismatch := request.GPUsPerWorker != nil && candidate.GPUsPerWorker != *request.GPUsPerWorker
+		workerMismatch := request.WorkerCount != nil && candidate.WorkerCount != *request.WorkerCount
+		if gpuMismatch || workerMismatch {
+			excludedByGPUs = excludedByGPUs || gpuMismatch
+			excludedByWorkers = excludedByWorkers || workerMismatch
+			excluded = append(excluded, formatExcludedProfile(candidate, gpuMismatch, workerMismatch))
 			continue
 		}
 		if deferred {
@@ -203,13 +210,17 @@ func selectUniqueProfile(set ProfileSet, request SelectionRequest) (Selection, e
 	if request.GPUsPerWorker != nil {
 		scope += fmt.Sprintf(", gpusPerWorker=%d", *request.GPUsPerWorker)
 	}
+	if request.WorkerCount != nil {
+		scope += fmt.Sprintf(", workerCount=%d", *request.WorkerCount)
+	}
 	switch len(matches) {
 	case 0:
 		if len(excluded) > 0 {
 			sort.Strings(excluded)
 			return Selection{}, fmt.Errorf(
-				"no ready workload profile matches %s; applicable profiles with a different GPU count: %s; set policy.profile explicitly",
+				"no ready workload profile matches %s; applicable profiles with %s: %s; set policy.profile explicitly",
 				scope,
+				excludedReason(excludedByGPUs, excludedByWorkers),
 				strings.Join(excluded, ", "),
 			)
 		}
@@ -235,6 +246,28 @@ func selectUniqueProfile(set ProfileSet, request SelectionRequest) (Selection, e
 			scope,
 			formatAvailableProfiles(names),
 		)
+	}
+}
+
+func formatExcludedProfile(candidate ResolvedWorkloadProfile, gpuMismatch, workerMismatch bool) string {
+	switch {
+	case gpuMismatch && workerMismatch:
+		return fmt.Sprintf("%s (gpusPerWorker=%d, workerCount=%d)", candidate.Name, candidate.GPUsPerWorker, candidate.WorkerCount)
+	case workerMismatch:
+		return fmt.Sprintf("%s (workerCount=%d)", candidate.Name, candidate.WorkerCount)
+	default:
+		return fmt.Sprintf("%s (gpusPerWorker=%d)", candidate.Name, candidate.GPUsPerWorker)
+	}
+}
+
+func excludedReason(excludedByGPUs, excludedByWorkers bool) string {
+	switch {
+	case excludedByGPUs && excludedByWorkers:
+		return "a different GPU or worker count"
+	case excludedByWorkers:
+		return "a different worker count"
+	default:
+		return "a different GPU count"
 	}
 }
 
