@@ -20,7 +20,7 @@ import (
 const (
 	defaultManagerCleanupTimeout       = 30 * time.Second
 	defaultManagerCleanupInterval      = 2 * time.Second
-	managerCleanupSnapshotWindow       = 2 * time.Second
+	managerCleanupSnapshotWindow       = 10 * time.Second
 	managerCleanupRequiredAbsenceProof = 2
 )
 
@@ -54,7 +54,7 @@ func deleteWorkloadAndWaitForManagerCleanup(ctx context.Context, r kubeRawRunner
 		return err
 	}
 	hooks = normalizeManagerCleanupHooks(hooks)
-	before, beforeErr := fetchManagerCleanupSnapshot(ctx, hooks)
+	before, beforeErr := fetchManagerCleanupStrictSnapshot(ctx, hooks, managerCleanupSnapshotWindowFor(opts.Timeout))
 	if beforeErr != nil && ctx.Err() != nil {
 		return beforeErr
 	}
@@ -124,6 +124,21 @@ func managerCleanupContextError(ctx context.Context, err error) error {
 	return err
 }
 
+func managerCleanupSnapshotWindowFor(timeout time.Duration) time.Duration {
+	window := managerCleanupSnapshotWindow
+	if scaled := timeout / 3; scaled > window {
+		window = scaled
+	}
+	return window
+}
+
+func managerCleanupSnapshotBudget(remaining, maxWindow time.Duration) time.Duration {
+	if maxWindow > 0 && remaining > maxWindow {
+		return maxWindow
+	}
+	return remaining
+}
+
 func fetchManagerCleanupSnapshot(ctx context.Context, hooks managerCleanupHooks) (status.Snapshot, error) {
 	return fetchManagerCleanupStrictSnapshot(ctx, hooks, managerCleanupSnapshotWindow)
 }
@@ -135,17 +150,14 @@ func fetchManagerCleanupStrictSnapshot(ctx context.Context, hooks managerCleanup
 	if budget <= 0 {
 		return status.Snapshot{}, context.DeadlineExceeded
 	}
-	if budget > managerCleanupSnapshotWindow {
-		budget = managerCleanupSnapshotWindow
-	}
 	fetchCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	snap, err := hooks.fetchSnapshot(fetchCtx)
 	return snap, managerCleanupContextError(fetchCtx, err)
 }
 
-func fetchManagerCleanupStrictSnapshotBefore(ctx context.Context, hooks managerCleanupHooks, deadline time.Time) (status.Snapshot, error) {
-	return fetchManagerCleanupStrictSnapshot(ctx, hooks, deadline.Sub(hooks.now()))
+func fetchManagerCleanupStrictSnapshotBefore(ctx context.Context, hooks managerCleanupHooks, deadline time.Time, maxWindow time.Duration) (status.Snapshot, error) {
+	return fetchManagerCleanupStrictSnapshot(ctx, hooks, managerCleanupSnapshotBudget(deadline.Sub(hooks.now()), maxWindow))
 }
 
 func fetchManagerCleanupDiagnosticSnapshot(ctx context.Context, hooks managerCleanupHooks, deadline time.Time, fallback status.Snapshot) (status.Snapshot, error) {
@@ -156,7 +168,7 @@ func fetchManagerCleanupDiagnosticSnapshot(ctx context.Context, hooks managerCle
 		}
 		return status.Snapshot{}, context.DeadlineExceeded
 	}
-	snap, err := fetchManagerCleanupStrictSnapshotBefore(ctx, hooks, deadline)
+	snap, err := fetchManagerCleanupStrictSnapshotBefore(ctx, hooks, deadline, managerCleanupSnapshotWindow)
 	if err != nil && managerCleanupSnapshotKnown(fallback) {
 		return fallback, err
 	}
@@ -178,7 +190,11 @@ func managerCleanupSnapshotError(primary, fallback error) error {
 }
 
 func managerCleanupSnapshotKnown(snap status.Snapshot) bool {
-	return snap.Name != "" || snap.Namespace != "" || snap.JobFound || snap.RayJob.Found || len(snap.Workloads) > 0
+	return snap.Name != "" || snap.Namespace != "" || managerCleanupSnapshotHasEvidence(snap)
+}
+
+func managerCleanupSnapshotHasEvidence(snap status.Snapshot) bool {
+	return snap.JobFound || snap.RayJob.Found || len(snap.Workloads) > 0
 }
 
 func capturedWorkloadNames(snap status.Snapshot) []string {
@@ -314,6 +330,7 @@ func waitForManagerWorkloadsDeleted(ctx context.Context, r kubeRawRunner, ns, ru
 func discoverAndWaitForManagerWorkloadsDeleted(ctx context.Context, r kubeRawRunner, ns, runName string, selectors []string, last status.Snapshot, lastErr error, opts managerCleanupOptions, hooks managerCleanupHooks, deadline time.Time, mode managerCleanupMode) error {
 	absenceProofs := 0
 	rediscoveredNames := make([]string, 0)
+	snapshotWindow := managerCleanupSnapshotWindowFor(opts.Timeout)
 	for {
 		if !hooks.now().Before(deadline) {
 			break
@@ -327,14 +344,22 @@ func discoverAndWaitForManagerWorkloadsDeleted(ctx context.Context, r kubeRawRun
 		}
 		absenceConfirmed := false
 		if len(workloadNames) == 0 {
-			snap, snapErr := fetchManagerCleanupStrictSnapshotBefore(ctx, hooks, deadline)
+			snap, snapErr := fetchManagerCleanupStrictSnapshotBefore(ctx, hooks, deadline, snapshotWindow)
 			if snapErr == nil {
 				last = snap
 				lastErr = nil
+				if mode == managerCleanupModeUnknown {
+					if classified := classifyManagerCleanupMode(snap); classified != managerCleanupModeUnknown {
+						mode = classified
+					}
+				}
+				selectors = appendUniqueSelectors(selectors, managerCleanupSelectors(runName, snap))
 				workloadNames = capturedWorkloadNames(snap)
 				absenceConfirmed = len(workloadNames) == 0
 			} else {
-				last = snap
+				if managerCleanupSnapshotHasEvidence(snap) || !managerCleanupSnapshotKnown(last) {
+					last = snap
+				}
 				lastErr = snapErr
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -368,6 +393,27 @@ func discoverAndWaitForManagerWorkloadsDeleted(ctx context.Context, r kubeRawRun
 
 	latest, snapErr := fetchManagerCleanupDiagnosticSnapshot(ctx, hooks, deadline, last)
 	return managerCleanupUncertainTimeoutError(mode, opts.Timeout, ns, runName, selectors, rediscoveredNames, latest, managerCleanupSnapshotError(snapErr, lastErr))
+}
+
+func appendUniqueSelectors(existing, incoming []string) []string {
+	if len(incoming) == 0 {
+		return existing
+	}
+	seen := make(map[string]bool, len(existing)+len(incoming))
+	for _, selector := range existing {
+		if selector == "" {
+			continue
+		}
+		seen[selector] = true
+	}
+	for _, selector := range incoming {
+		if selector == "" || seen[selector] {
+			continue
+		}
+		seen[selector] = true
+		existing = append(existing, selector)
+	}
+	return existing
 }
 
 func appendUniqueSortedWorkloadNames(existing, names []string) []string {
