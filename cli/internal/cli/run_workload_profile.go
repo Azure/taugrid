@@ -149,12 +149,13 @@ func selectRunWorkloadProfile(
 		profileName = ""
 	}
 	selection, err := provider.Select(ctx, profile.SelectionRequest{
-		Name:          profileName,
-		Namespace:     o.namespace,
-		Team:          o.team,
-		Lane:          o.lane,
-		GPUsPerWorker: requestedProfileGPUs(o),
-		WorkerCount:   requestedProfileWorkers(o),
+		Name:              profileName,
+		Namespace:         o.namespace,
+		Team:              o.team,
+		Lane:              o.lane,
+		GPUsPerWorker:     requestedProfileGPUs(o),
+		WorkerCount:       requestedProfileWorkers(o),
+		PreferWorkerCount: preferredProfileWorkers(o),
 
 		DeferHotVolumeCapacity: o.deferHotVolumeCapacity,
 	})
@@ -469,12 +470,23 @@ func requestedProfileWorkers(o unresolvedRunOptions) *int32 {
 			nodes := int32(o.nodes)
 			return &nodes
 		}
-		singleNode := int32(1)
-		return &singleNode
+		return nil
 	case directRunEngineRayJob:
 		return workers()
 	}
 	return nil
+}
+
+func preferredProfileWorkers(o unresolvedRunOptions) *int32 {
+	if o.file != "" || o.nodesExplicit || o.workers > 1 {
+		return nil
+	}
+	engine, err := resolveDirectRunEngine(o)
+	if err != nil || engine != directRunEngineJob {
+		return nil
+	}
+	singleNode := int32(1)
+	return &singleNode
 }
 
 func jobGPUsWereExplicit(o unresolvedRunOptions) bool {

@@ -39,12 +39,13 @@ type ProfileSet struct {
 }
 
 type SelectionRequest struct {
-	Name          string
-	Namespace     string
-	Team          string
-	Lane          string
-	GPUsPerWorker *int32
-	WorkerCount   *int32
+	Name              string
+	Namespace         string
+	Team              string
+	Lane              string
+	GPUsPerWorker     *int32
+	WorkerCount       *int32
+	PreferWorkerCount *int32
 
 	DeferHotVolumeCapacity bool
 }
@@ -200,6 +201,17 @@ func selectUniqueProfile(set ProfileSet, request SelectionRequest) (Selection, e
 	if len(matches) == 0 && len(deferredMatches) > 0 {
 		matches = deferredMatches
 		deferred = true
+	}
+	if len(matches) > 1 && request.WorkerCount == nil && request.PreferWorkerCount != nil {
+		var preferred []ResolvedWorkloadProfile
+		for _, candidate := range matches {
+			if candidate.WorkerCount == *request.PreferWorkerCount {
+				preferred = append(preferred, candidate)
+			}
+		}
+		if len(preferred) == 1 {
+			matches = preferred
+		}
 	}
 	scope := fmt.Sprintf(
 		"namespace=%q, team=%q, lane=%q",

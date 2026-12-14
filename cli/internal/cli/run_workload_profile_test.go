@@ -871,6 +871,29 @@ func TestRunSelectionUsesWorkerCountToDisambiguate(t *testing.T) {
 		}
 	})
 
+	t.Run("direct job omitting execution.nodes still selects sole multi-node profile", func(t *testing.T) {
+		onlyTwoNodeSnapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{twoNode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		onlyTwoNodeProvider, err := profile.NewSnapshotProvider(onlyTwoNodeSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		got, err := selectRunWorkloadProfile(context.Background(), options, onlyTwoNodeProvider)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile(sole 2-node): %v", err)
+		}
+		if got.profileName != twoNode.Name || got.nodes != 2 {
+			t.Fatalf("selected = %q (nodes=%d), want %q (nodes=2)", got.profileName, got.nodes, twoNode.Name)
+		}
+	})
+
 	t.Run("direct job disambiguates by explicit execution.nodes", func(t *testing.T) {
 		for _, tc := range []struct {
 			nodes int
