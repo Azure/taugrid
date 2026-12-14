@@ -178,6 +178,10 @@ func mergeRunEnvOverrides(cfg runconfig.Config, overrides map[string]string) (ru
 		if err := cfg.Runtime.ValidateReservedEnvKeys(cfg.Execution.AllowNCCLOverride); err != nil {
 			return runconfig.Config{}, err
 		}
+	} else {
+		if err := (runconfig.Runtime{Env: overrides}).ValidateReservedEnvKeys(true); err != nil {
+			return runconfig.Config{}, err
+		}
 	}
 	if err := runconfig.ValidateLiteralEnvPayloads(cfg.Runtime.Env); err != nil {
 		return runconfig.Config{}, err

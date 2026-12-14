@@ -1521,6 +1521,36 @@ policy:
 			t.Fatalf("expected workflow.file env_kv conflict error, got %v", err)
 		}
 	})
+
+	t.Run("managed_reserved_tau_key", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		managedConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(managedConfig, []byte(`schema_version: 1
+name: managed-reserved
+run:
+  entrypoint: train.py
+compute:
+  gpus: 1
+policy:
+  namespace: tests
+  queue: team-a
+runtime:
+  pip:
+    - torch==2.4.0
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", managedConfig, "--dry-run=client", "--env", "TAU_METRICS_HISTORY=/tmp/evil.jsonl"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "Tau-managed") {
+			t.Fatalf("expected Tau-managed reserved key error on managed workflow, got %v", err)
+		}
+	})
 }
 
 func TestRunResumeEnvOverrideMatchesConfigHash(t *testing.T) {
