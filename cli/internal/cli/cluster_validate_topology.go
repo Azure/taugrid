@@ -517,7 +517,7 @@ func validateFlavor(ctx context.Context, r validateNodesRunner, contract topolog
 	}
 
 	instanceType := rf.Spec.NodeLabels["node.kubernetes.io/instance-type"]
-	if sku, ok := ibCapableSKUs[strings.ToLower(instanceType)]; ok {
+	if sku, ok := runtopology.IBCapableSKU(instanceType); ok {
 		if readyCount == gpuTotal {
 			results = append(results, topologyCheckResult{"ib-capable", checkOK,
 				fmt.Sprintf("%s SKU, %d/%d matched nodes are Ready", sku, readyCount, gpuTotal)})
@@ -790,11 +790,4 @@ func nodeIsReady(n topologyNodeDoc) bool {
 		}
 	}
 	return false
-}
-
-var ibCapableSKUs = map[string]string{
-	"standard_nd96isr_h200_v5":  "H200",
-	"standard_nd96isr_h100_v5":  "H100",
-	"standard_nd96amsr_a100_v4": "A100",
-	"standard_nd96isr_gb200_v6": "GB200",
 }

@@ -18,6 +18,7 @@ import (
 
 	tauv1alpha1 "github.com/Azure/taugrid/controllers/tau-core/api/v1alpha1"
 	"github.com/Azure/taugrid/controllers/tau-core/internal/labelkeys"
+	"github.com/Azure/taugrid/core/topology"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -216,31 +217,25 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 ) (nodeReconcileState, error) {
 	generation := cluster.Generation
 	rules := cluster.Spec.Nodes.LabelRules
-	if len(rules) == 0 {
-		return nodeReconcileState{
-			nodesCondition:     condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoNodeLabelRules", "no node topology labels are declared", generation),
-			driftCondition:     condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionFalse, "NoNodeLabelDrift", "no node topology labels are declared", generation),
-			ownershipCondition: condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were found", generation),
-		}, nil
-	}
-
-	if err := validateNodeLabelRules(rules); err != nil {
-		message := err.Error()
-		return nodeReconcileState{
-			nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "InvalidNodeLabelRules", message, generation),
-			driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionUnknown, "InvalidNodeLabelRules", message, generation),
-			ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were evaluated", generation),
-			reconciliationFailed: true,
-		}, nil
-	}
-	if err := validateNodeLabelRuleConflicts(rules); err != nil {
-		message := "conflicting node label rules: " + err.Error()
-		return nodeReconcileState{
-			nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "ConflictingNodeLabelRules", message, generation),
-			driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelRuleConflict", message, generation),
-			ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionTrue, "ConflictingNodeLabelRules", message, generation),
-			reconciliationFailed: true,
-		}, nil
+	if len(rules) > 0 {
+		if err := validateNodeLabelRules(rules); err != nil {
+			message := err.Error()
+			return nodeReconcileState{
+				nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "InvalidNodeLabelRules", message, generation),
+				driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionUnknown, "InvalidNodeLabelRules", message, generation),
+				ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were evaluated", generation),
+				reconciliationFailed: true,
+			}, nil
+		}
+		if err := validateNodeLabelRuleConflicts(rules); err != nil {
+			message := "conflicting node label rules: " + err.Error()
+			return nodeReconcileState{
+				nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "ConflictingNodeLabelRules", message, generation),
+				driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelRuleConflict", message, generation),
+				ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionTrue, "ConflictingNodeLabelRules", message, generation),
+				reconciliationFailed: true,
+			}, nil
+		}
 	}
 
 	var nodes corev1.NodeList
@@ -264,6 +259,9 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		desiredLabels, matched, err := desiredNodeLabels(node, rules)
+		if !matched && err == nil {
+			desiredLabels, matched = topology.ClassifyNodeLabels(node.Labels)
+		}
 		if !matched {
 			continue
 		}

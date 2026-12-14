@@ -106,22 +106,7 @@ func WithoutKueueTopologyAnnotations(annotations map[string]string) map[string]s
 
 var labelValueRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_.]*[a-z0-9])?$`)
 
-var supportedGPUClasses = []string{
-	GPUClassAny,
-	GPUClassA104GB,
-	GPUClassA108GB,
-	GPUClassA1012GB,
-	GPUClassA1024GB,
-	GPUClassA10040GB,
-	GPUClassA10080GB,
-	GPUClassH10080GB,
-	GPUClassH10095GB,
-	GPUClassH200141GB,
-	GPUClassB200180GB,
-	GPUClassGB10,
-	GPUClassGB200192GB,
-	GPUClassGB300288GB,
-}
+var supportedGPUClasses = catalogSupportedGPUClasses()
 
 func SupportedGPUClasses() []string {
 	return append([]string(nil), supportedGPUClasses...)

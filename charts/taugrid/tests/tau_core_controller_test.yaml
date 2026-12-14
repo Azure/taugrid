@@ -38,7 +38,7 @@ tests:
           path: spec.template.spec.containers[0].image
           value: my-registry.example.com/tau-core-controller:v0.1.0
 
-  - it: ships automatic class and series mappings for reviewed AKS GPU SKUs
+  - it: leaves nodeLabelRules empty by default and delegates GPU classification to the controller built-in catalog
     template: charts/tau-core-controller/templates/taucluster.yaml
     asserts:
       - equal:
@@ -46,19 +46,7 @@ tests:
           value: Reconcile
       - lengthEqual:
           path: spec.nodes.labelRules
-          count: 14
-      - equal:
-          path: spec.nodes.labelRules[0].match.vmSizes[0]
-          value: Standard_NV6ads_A10_v5
-      - equal:
-          path: spec.nodes.labelRules[0].labels["kueue.azure.com/gpu-series"]
-          value: nvads-a10-v5
-      - equal:
-          path: spec.nodes.labelRules[0].labels["tau.azure.com/gpu-class"]
-          value: a10-4gb
-      - equal:
-          path: spec.nodes.labelRules[13].labels["tau.azure.com/gpu-class"]
-          value: gb300-288gb
+          count: 0
       - equal:
           path: spec.queues.ownership
           value: External

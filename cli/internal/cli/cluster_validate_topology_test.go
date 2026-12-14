@@ -87,12 +87,12 @@ func TestIBCapableSKUs(t *testing.T) {
 			name = "empty"
 		}
 		t.Run(name, func(t *testing.T) {
-			sku, ok := ibCapableSKUs[strings.ToLower(tt.instanceType)]
+			sku, ok := runtopology.IBCapableSKU(tt.instanceType)
 			if ok != tt.wantOK {
-				t.Fatalf("ibCapableSKUs[%q]: got ok=%v, want %v", tt.instanceType, ok, tt.wantOK)
+				t.Fatalf("IBCapableSKU(%q): got ok=%v, want %v", tt.instanceType, ok, tt.wantOK)
 			}
 			if ok && sku != tt.wantSKU {
-				t.Fatalf("ibCapableSKUs[%q] = %q, want %q", tt.instanceType, sku, tt.wantSKU)
+				t.Fatalf("IBCapableSKU(%q) = %q, want %q", tt.instanceType, sku, tt.wantSKU)
 			}
 		})
 	}
