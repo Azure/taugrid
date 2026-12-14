@@ -174,7 +174,6 @@ class Run:
             dest = self._write_html_artifact(value.content, safe, name, step)
         elif isinstance(value, Table):
             dest = self.artifacts_dir / f"{safe}.json"
-            self._check_artifact_destination(dest, name, step)
             rows = [dict(row) for row in value.rows]
             payload: dict[str, Any] = {
                 "columns": list(value.columns) if value.columns else list(rows[0].keys()) if rows else [],
@@ -184,7 +183,9 @@ class Run:
                 payload["caption"] = value.caption
             if step is not None:
                 payload["step"] = int(step)
-            _write_json(dest, payload)
+            prepared_json = _json_text(payload)
+            self._check_artifact_destination(dest, name, step)
+            dest.write_text(prepared_json, encoding="utf-8")
         else:
             source = Path(value)
             dest = self._copy_artifact(source, safe, name, step)
@@ -551,7 +552,10 @@ def _required(name: str, value: str | None) -> str:
     return value
 
 def _write_json(path: Path, payload: Any) -> None:
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    path.write_text(_json_text(payload), encoding="utf-8")
+
+def _json_text(payload: Any) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
 
 def _json_line(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, allow_nan=False) + "\n"

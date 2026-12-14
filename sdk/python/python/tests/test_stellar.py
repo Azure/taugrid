@@ -160,6 +160,20 @@ def test_stellar_rejects_html_and_table_path_collisions(tmp_path):
     assert json.loads(table.read_text())["rows"] == [{"value": "first"}]
     assert len(json.loads(run.manifest_path.read_text())["artifacts"]) == 2
 
+def test_stellar_rejects_table_collision_logged_during_row_iteration(tmp_path):
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    def rows():
+        run.log_artifact("eval report", stellar.Table([{"value": "inner"}]), step=4)
+        yield {"value": "outer"}
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("eval/report", stellar.Table(rows()), step=4)
+
+    dest = run.artifacts_dir / "eval-report-step-4.json"
+    assert json.loads(dest.read_text())["rows"] == [{"value": "inner"}]
+    assert [artifact["key"] for artifact in json.loads(run.manifest_path.read_text())["artifacts"]] == ["eval report"]
+
 def test_stellar_finish_sync_invokes_tau_contract(tmp_path):
     recorder = tmp_path / "argv.jsonl"
     fake = tmp_path / "tau"
