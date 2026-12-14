@@ -298,6 +298,9 @@ func AssignmentDiscoveryForBoundary(
 	}
 	parentDiscovery, parentAssignment, parentPath, parentAssignErr := AssignmentDiscovery(configDir, parentScope)
 	if parentAssignErr != nil {
+		if errors.Is(parentAssignErr, ErrAssignmentNotFound) {
+			return Discovery{}, Assignment{}, scope, path, err
+		}
 		return Discovery{}, Assignment{}, parentScope, parentPath, parentAssignErr
 	}
 	return parentDiscovery, parentAssignment, parentScope, parentPath, nil
