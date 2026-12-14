@@ -443,6 +443,18 @@ func Discover(start string) (Discovery, error) {
 		}
 		lexicalCurrent = lexicalParent
 	}
+	if lexicalParent, _, ok, parentErr := nonGitDescriptorDirParent(boundary); parentErr != nil {
+		return Discovery{}, parentErr
+	} else if ok {
+		path := filepath.Join(lexicalParent, filepath.FromSlash(DescriptorRelativePath))
+		_, readErr := os.Stat(path)
+		switch {
+		case readErr == nil:
+			return LoadFile(path, lexicalParent)
+		case !os.IsNotExist(readErr):
+			return Discovery{}, fmt.Errorf("inspect workspace connection descriptor %s: %w", path, readErr)
+		}
+	}
 	return Discovery{}, fmt.Errorf(
 		"%w: expected %s between %s and repository boundary %s",
 		ErrDescriptorNotFound,
@@ -450,4 +462,33 @@ func Discover(start string) (Discovery, error) {
 		boundary.LexicalStartDir,
 		boundary.LexicalRoot,
 	)
+}
+
+func nonGitDescriptorDirParent(boundary repository.Boundary) (string, string, bool, error) {
+	if boundary.Git {
+		return "", "", false, nil
+	}
+	descriptorDir := filepath.Dir(filepath.FromSlash(DescriptorRelativePath))
+	if filepath.Base(boundary.LexicalStartDir) != descriptorDir {
+		return "", "", false, nil
+	}
+	lexicalParent := filepath.Dir(boundary.LexicalStartDir)
+	if lexicalParent == boundary.LexicalStartDir {
+		return "", "", false, nil
+	}
+	absoluteParent, realParent, parentInfo, err := repository.ExistingPath(lexicalParent)
+	if err != nil {
+		return "", "", false, fmt.Errorf("resolve Tau project parent directory %s: %w", lexicalParent, err)
+	}
+	if !parentInfo.IsDir() {
+		return "", "", false, nil
+	}
+	contained, err := repository.PathContains(realParent, boundary.StartDir)
+	if err != nil {
+		return "", "", false, fmt.Errorf("compare Tau project parent directory %s to %s: %w", realParent, boundary.StartDir, err)
+	}
+	if !contained {
+		return "", "", false, nil
+	}
+	return absoluteParent, realParent, true, nil
 }

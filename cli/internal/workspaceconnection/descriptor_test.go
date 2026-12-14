@@ -197,6 +197,167 @@ func TestDiscoverNoGitDoesNotWalkParents(t *testing.T) {
 	}
 }
 
+func TestDiscoverNoGitFromTauDirectoryMatchesProjectRoot(t *testing.T) {
+	root := t.TempDir()
+	descriptorPath := filepath.Join(root, DescriptorRelativePath)
+	if err := os.MkdirAll(filepath.Dir(descriptorPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(descriptorPath, []byte(validDescriptorYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "tau", "pong.yaml")
+	if err := os.WriteFile(configPath, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootDiscovery, err := Discover(root)
+	if err != nil {
+		t.Fatalf("Discover(root): %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		start string
+	}{
+		{name: "tau directory", start: filepath.Join(root, "tau")},
+		{name: "config inside tau directory", start: configPath},
+		{name: "descriptor file itself", start: descriptorPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Discover(tc.start)
+			if err != nil {
+				t.Fatalf("Discover(%s): %v", tc.start, err)
+			}
+			if got.Path != rootDiscovery.Path ||
+				got.RealPath != rootDiscovery.RealPath ||
+				got.RepositoryRoot != rootDiscovery.RepositoryRoot ||
+				got.RealRepositoryRoot != rootDiscovery.RealRepositoryRoot ||
+				got.Digest != rootDiscovery.Digest {
+				t.Fatalf("discovery = %#v, want %#v", got, rootDiscovery)
+			}
+			if ConnectionKeyForDiscovery(got) != ConnectionKeyForDiscovery(rootDiscovery) {
+				t.Fatalf(
+					"connection key = %q, want %q",
+					ConnectionKeyForDiscovery(got),
+					ConnectionKeyForDiscovery(rootDiscovery),
+				)
+			}
+		})
+	}
+}
+
+func TestDiscoverNoGitDoesNotWalkPastTauDirectory(t *testing.T) {
+	root := t.TempDir()
+	descriptorPath := filepath.Join(root, DescriptorRelativePath)
+	if err := os.MkdirAll(filepath.Dir(descriptorPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(descriptorPath, []byte(validDescriptorYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "tau", "sub")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedConfig := filepath.Join(nested, "pong.yaml")
+	if err := os.WriteFile(nestedConfig, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Discover(nestedConfig); !errors.Is(err, ErrDescriptorNotFound) {
+		t.Fatalf("no-Git discovery walked past nested tau subdirectory: %v", err)
+	}
+}
+
+func TestDiscoverStopsAtGitRootWhenGitRepoNamedTau(t *testing.T) {
+	parent := t.TempDir()
+	tauRepo := filepath.Join(parent, "tau")
+	initDescriptorGitRepo(t, tauRepo)
+	descriptorPath := filepath.Join(tauRepo, "workspace.connection.yaml")
+	if err := os.WriteFile(descriptorPath, []byte(validDescriptorYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(tauRepo, "pong.yaml")
+	if err := os.WriteFile(configPath, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Discover(configPath); !errors.Is(err, ErrDescriptorNotFound) {
+		t.Fatalf("Git repository named tau crossed its Git root: %v", err)
+	}
+}
+
+func TestDiscoverNoGitTauDirectorySymlinkContainment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires elevated privileges on Windows")
+	}
+
+	t.Run("escaping descriptor symlink fails closed", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		outsideDescriptor := filepath.Join(outside, "workspace.connection.yaml")
+		if err := os.WriteFile(outsideDescriptor, []byte(validDescriptorYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tauDir := filepath.Join(root, "tau")
+		if err := os.MkdirAll(tauDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDescriptor, filepath.Join(tauDir, "workspace.connection.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		configPath := filepath.Join(tauDir, "pong.yaml")
+		if err := os.WriteFile(configPath, []byte("name: pong\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Discover(configPath); err == nil || !strings.Contains(err.Error(), "escapes repository root") {
+			t.Fatalf("escaping descriptor symlink error = %v, want escapes repository root", err)
+		}
+	})
+
+	t.Run("escaping config symlink does not adopt parent descriptor", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		outsideConfig := filepath.Join(outside, "pong.yaml")
+		if err := os.WriteFile(outsideConfig, []byte("name: pong\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tauDir := filepath.Join(root, "tau")
+		if err := os.MkdirAll(tauDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tauDir, "workspace.connection.yaml"), []byte(validDescriptorYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		linkConfig := filepath.Join(tauDir, "pong.yaml")
+		if err := os.Symlink(outsideConfig, linkConfig); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Discover(linkConfig); !errors.Is(err, ErrDescriptorNotFound) {
+			t.Fatalf("escaping config symlink adopted parent descriptor: %v", err)
+		}
+	})
+
+	t.Run("escaping tau directory symlink does not adopt parent as root", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		outsideTau := filepath.Join(outside, "tau")
+		if err := os.MkdirAll(outsideTau, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideTau, "workspace.connection.yaml"), []byte(validDescriptorYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideTau, "pong.yaml"), []byte("name: pong\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideTau, filepath.Join(root, "tau")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Discover(filepath.Join(root, "tau", "pong.yaml")); !errors.Is(err, ErrDescriptorNotFound) {
+			t.Fatalf("escaping tau symlink adopted parent as root: %v", err)
+		}
+	})
+}
+
 func TestDiscoverFromSymlinkedDirectoryStaysWithinGitRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink setup requires elevated privileges on Windows")

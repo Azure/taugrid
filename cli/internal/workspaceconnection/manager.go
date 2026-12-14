@@ -249,13 +249,7 @@ func (m Manager) Ensure(ctx context.Context, startDir string) (ActiveConnection,
 		if configErr != nil {
 			return ActiveConnection{}, configErr
 		}
-		scope := AssignmentScope{
-			RepositoryRoot:     boundary.LexicalRoot,
-			RealRepositoryRoot: boundary.Root,
-			ProjectRoot:        boundary.LexicalRoot,
-			RealProjectRoot:    boundary.Root,
-		}
-		assigned, _, _, assignmentErr := AssignmentDiscovery(configDir, scope)
+		assigned, _, _, _, assignmentErr := AssignmentDiscoveryForBoundary(configDir, boundary)
 		if assignmentErr != nil {
 			if errors.Is(assignmentErr, ErrAssignmentNotFound) {
 				return ActiveConnection{}, err

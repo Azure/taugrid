@@ -19,6 +19,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Azure/taugrid/cli/internal/projectcatalog"
+	repositoryfs "github.com/Azure/taugrid/cli/internal/repository"
 	"github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/kube"
@@ -26,6 +27,7 @@ import (
 
 type workspaceConnectionTarget struct {
 	Project   string
+	Boundary  repositoryfs.Boundary
 	Scope     workspaceconnection.AssignmentScope
 	CheckedIn *workspaceconnection.Discovery
 }
@@ -66,6 +68,7 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 			)
 		}
 		target := workspaceConnectionTarget{
+			Boundary: repository.Boundary,
 			Scope: workspaceconnection.AssignmentScope{
 				RepositoryRoot:     repository.Boundary.LexicalRoot,
 				RealRepositoryRoot: repository.Boundary.Root,
@@ -75,6 +78,12 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 		}
 		if discovery, discoverErr := workspaceconnection.Discover(start); discoverErr == nil {
 			target.CheckedIn = &discovery
+			target.Scope = workspaceconnection.AssignmentScope{
+				RepositoryRoot:     discovery.RepositoryRoot,
+				RealRepositoryRoot: discovery.RealRepositoryRoot,
+				ProjectRoot:        discovery.RepositoryRoot,
+				RealProjectRoot:    discovery.RealRepositoryRoot,
+			}
 		} else if !errors.Is(discoverErr, workspaceconnection.ErrDescriptorNotFound) {
 			return workspaceConnectionTarget{}, discoverErr
 		}
@@ -124,7 +133,16 @@ func effectiveWorkspaceConnection(start, projectName string) (workspaceConnectio
 	if err != nil {
 		return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", err
 	}
-	discovery, _, _, err := workspaceconnection.AssignmentDiscovery(configDir, target.Scope)
+	var discovery workspaceconnection.Discovery
+	if target.Project == "" && target.Boundary.LexicalRoot != "" {
+		var scope workspaceconnection.AssignmentScope
+		discovery, _, scope, _, err = workspaceconnection.AssignmentDiscoveryForBoundary(configDir, target.Boundary)
+		if err == nil {
+			target.Scope = scope
+		}
+	} else {
+		discovery, _, _, err = workspaceconnection.AssignmentDiscovery(configDir, target.Scope)
+	}
 	if err != nil {
 		if errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
 			projectFlag := ""

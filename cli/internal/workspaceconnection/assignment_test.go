@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/Azure/taugrid/cli/internal/repository"
 )
 
 func TestAssignmentRoundTripAndIsolation(t *testing.T) {
@@ -114,6 +116,83 @@ func TestAssignmentRejectsProjectOutsideRepository(t *testing.T) {
 	}
 	if _, err := AssignmentPath(t.TempDir(), scope); err == nil {
 		t.Fatal("expected containment error")
+	}
+}
+
+func TestAssignmentDiscoveryForBoundaryNoGitFromTauDirectory(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauDir := filepath.Join(root, "tau")
+	if err := os.MkdirAll(tauDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(tauDir, "pong.yaml")
+	if err := os.WriteFile(configPath, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedTau := filepath.Join(tauDir, "sub")
+	if err := os.MkdirAll(nestedTau, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	configDir := t.TempDir()
+	rootScope := AssignmentScope{
+		RepositoryRoot:     root,
+		RealRepositoryRoot: realRoot,
+		ProjectRoot:        root,
+		RealProjectRoot:    realRoot,
+	}
+	if _, _, err := SaveAssignment(
+		configDir,
+		rootScope,
+		assignmentTestDescriptor("research", "aks-flex"),
+		"workspace-uid",
+		"cached",
+		false,
+		time.Now(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rootBoundary, err := repository.Resolve(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDiscovery, _, _, _, err := AssignmentDiscoveryForBoundary(configDir, rootBoundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tauBoundary, err := repository.Resolve(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauDiscovery, _, tauScope, _, err := AssignmentDiscoveryForBoundary(configDir, tauBoundary)
+	if err != nil {
+		t.Fatalf("AssignmentDiscoveryForBoundary(%s): %v", configPath, err)
+	}
+	if tauScope != rootScope ||
+		tauDiscovery.RepositoryRoot != root ||
+		tauDiscovery.RealRepositoryRoot != realRoot ||
+		ConnectionKeyForDiscovery(tauDiscovery) != ConnectionKeyForDiscovery(rootDiscovery) {
+		t.Fatalf("tau assignment discovery = %#v scope = %#v, want root %#v", tauDiscovery, tauScope, rootDiscovery)
+	}
+
+	for _, otherDir := range []string{srcDir, nestedTau} {
+		otherBoundary, err := repository.Resolve(otherDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := AssignmentDiscoveryForBoundary(configDir, otherBoundary); !errors.Is(err, ErrAssignmentNotFound) {
+			t.Fatalf("AssignmentDiscoveryForBoundary(%s) error = %v, want ErrAssignmentNotFound", otherDir, err)
+		}
 	}
 }
 

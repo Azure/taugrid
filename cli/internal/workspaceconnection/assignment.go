@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/cli/internal/repository"
 	"github.com/Azure/taugrid/core/fileutil"
 )
 
@@ -266,4 +267,38 @@ func AssignmentDiscovery(configDir string, scope AssignmentScope) (Discovery, As
 		Descriptor:         assignment.Descriptor,
 		Digest:             digest,
 	}, assignment, path, nil
+}
+
+func AssignmentDiscoveryForBoundary(
+	configDir string,
+	boundary repository.Boundary,
+) (Discovery, Assignment, AssignmentScope, string, error) {
+	scope := AssignmentScope{
+		RepositoryRoot:     boundary.LexicalRoot,
+		RealRepositoryRoot: boundary.Root,
+		ProjectRoot:        boundary.LexicalRoot,
+		RealProjectRoot:    boundary.Root,
+	}
+	discovery, assignment, path, err := AssignmentDiscovery(configDir, scope)
+	if err == nil || !errors.Is(err, ErrAssignmentNotFound) {
+		return discovery, assignment, scope, path, err
+	}
+	lexicalParent, realParent, ok, parentErr := nonGitDescriptorDirParent(boundary)
+	if parentErr != nil {
+		return Discovery{}, Assignment{}, AssignmentScope{}, "", parentErr
+	}
+	if !ok {
+		return Discovery{}, Assignment{}, scope, path, err
+	}
+	parentScope := AssignmentScope{
+		RepositoryRoot:     lexicalParent,
+		RealRepositoryRoot: realParent,
+		ProjectRoot:        lexicalParent,
+		RealProjectRoot:    realParent,
+	}
+	parentDiscovery, parentAssignment, parentPath, parentAssignErr := AssignmentDiscovery(configDir, parentScope)
+	if parentAssignErr != nil {
+		return Discovery{}, Assignment{}, parentScope, parentPath, parentAssignErr
+	}
+	return parentDiscovery, parentAssignment, parentScope, parentPath, nil
 }
