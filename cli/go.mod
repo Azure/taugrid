@@ -3,7 +3,7 @@ module github.com/Azure/taugrid/cli
 go 1.27.2
 
 require (
-	github.com/Azure/azure-kusto-go/azkustodata v1.2.3
+	github.com/Azure/azure-kusto-go/azkustodata v1.2.4
 	github.com/Azure/azure-kusto-go/azkustoingest v1.2.3
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
