@@ -189,7 +189,7 @@ See: tau run explain-config`,
 						targetOptions.workspace = discovered.Metadata.Name
 					}
 				}
-				if !activeWorkspace.Connected && targetOptions.workspace != "" && targetOptions.dryRun != "client" {
+				if !activeWorkspace.Connected && targetOptions.workspace != "" {
 					workspaceStatus, err := fetchRunWorkspace(
 						cmd,
 						targetOptions.kubeContext,
@@ -296,6 +296,9 @@ func resolveManagedRunTarget(o unresolvedRunOptions, name string) (resolvedRunTa
 	}
 	if o.hotSize != "" {
 		return nil, fmt.Errorf("storage.hot_size is not supported for managed workflow configs")
+	}
+	if o.shmSize != "" {
+		return nil, fmt.Errorf("runtime.shm_size is not supported for managed workflow configs")
 	}
 	if name != "" && !o.nameFromConfig {
 		return nil, fmt.Errorf("managed workflow configs take the run name from the config file; remove positional NAME")

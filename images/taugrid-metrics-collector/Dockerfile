@@ -1,9 +1,9 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1-azurelinux3.0@sha256:71c0e7b946323c79103aa8348538b960637bfec33c13981ae5ccc71de0fa50a3 AS builder
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:f78c35d2542775f880e697932f195e3ce4689bbb5e35562e2901b903532b11e2 AS builder
 
-ENV GOTOOLCHAIN=go1.27.4 \
+ENV GOTOOLCHAIN=go1.27.5 \
     MS_GOTOOLCHAIN_ALLOW_NON_LOCAL=1
 
 ARG TARGETOS

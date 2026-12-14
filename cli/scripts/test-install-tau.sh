@@ -29,6 +29,10 @@ EOF
 cat > "$mock_bin/curl" <<'EOF'
 #!/bin/sh
 set -eu
+if [ -e "$MOCK_RELEASE_DIR/network-forbidden" ]; then
+  touch "$MOCK_RELEASE_DIR/network-attempted"
+  exit 1
+fi
 output=""
 url=""
 while [ "$#" -gt 0 ]; do
@@ -54,6 +58,10 @@ EOF
 cat > "$mock_bin/gh" <<'EOF'
 #!/bin/sh
 set -eu
+if [ -e "$MOCK_RELEASE_DIR/network-forbidden" ]; then
+  touch "$MOCK_RELEASE_DIR/network-attempted"
+  exit 1
+fi
 case "${1:-} ${2:-}" in
   "auth status")
     test "${MOCK_GH_AUTH:-0}" = "1"
@@ -133,12 +141,32 @@ run_stamped_case() {
   test "$("$install_dir/tau" version --short)" = "v1.2.3"
 }
 
-write_binary "tau-linux-amd64"
+write_binary "tau-darwin-amd64"
 write_binary "tau-darwin-arm64"
+write_binary "tau-linux-amd64"
+write_binary "tau-linux-arm64"
 write_checksums
 
-run_stamped_case "Linux" "x86_64" "tau-linux-amd64" "1"
+run_stamped_case "Darwin" "x86_64" "tau-darwin-amd64" "1"
 run_stamped_case "Darwin" "arm64" "tau-darwin-arm64" "0"
+run_stamped_case "Linux" "x86_64" "tau-linux-amd64" "1"
+run_stamped_case "Linux" "aarch64" "tau-linux-arm64" "0"
+
+touch "$release_dir/network-forbidden"
+unsupported_install_dir="$tmp_dir/install-FreeBSD-x86_64"
+if MOCK_RELEASE_DIR="$release_dir" \
+  MOCK_UNAME_M="x86_64" \
+  MOCK_UNAME_S="FreeBSD" \
+  PATH="$mock_bin:$PATH" \
+  TAU_INSTALL_DIR="$unsupported_install_dir" \
+  "$stamped_installer" >"$tmp_dir/unsupported.log" 2>&1; then
+  echo "installer accepted unsupported operating system" >&2
+  exit 1
+fi
+grep -Fq "unsupported operating system 'FreeBSD'" "$tmp_dir/unsupported.log"
+test ! -e "$unsupported_install_dir"
+test ! -e "$release_dir/network-attempted"
+rm "$release_dir/network-forbidden"
 
 latest_install_dir="$tmp_dir/install-latest"
 MOCK_GH_AUTH="1" \

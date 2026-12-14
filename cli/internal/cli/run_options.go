@@ -53,6 +53,7 @@ type runPlacement struct {
 	priorityTier              string
 	workloadPriorityClass     string
 	podPriorityClass          string
+	podPreemptionPolicy       string
 	nodeSelectors             []string
 	clearNodeSelector         bool
 	disableDefaultPriorities  bool
@@ -113,6 +114,7 @@ func (w dispatchWorkingDir) jobContainerPath() string {
 
 type runContainerRuntime struct {
 	image                 string
+	shmSize               string
 	env                   []string
 	envSecrets            []string
 	securityMode          string

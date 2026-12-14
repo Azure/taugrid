@@ -192,6 +192,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.workloadProfileSnapshot = configRelativePath(baseDir, c.Policy.WorkloadProfileSnapshot)
 	o.workloadPriorityClass = c.Policy.WorkloadPriorityClass
 	o.podPriorityClass = c.Policy.PodPriorityClass
+	o.podPreemptionPolicy = c.Policy.PodPreemptionPolicy
 	o.nodeSelectors = mapToKeyValueList(c.Policy.NodeSelector)
 	o.clearNodeSelector = c.Policy.ClearNodeSelector
 	o.explicitPolicyFields = map[string]bool{
@@ -254,6 +255,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.workerCPULimit = c.Compute.WorkerCPULimit
 	o.workerMemoryLimit = c.Compute.WorkerMemLimit
 	o.runtimePip = append([]string{}, c.Runtime.Pip...)
+	o.shmSize = c.Runtime.ShmSize
 	o.env = mapToKeyValueList(c.Runtime.Env)
 	o.envSecrets = mapToKeyValueList(c.Runtime.EnvSecret)
 	o.envKV = mapToKeyValueList(c.Runtime.EnvKV)

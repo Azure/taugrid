@@ -19,6 +19,7 @@ import (
 	"github.com/Azure/taugrid/core/experiment"
 	"github.com/Azure/taugrid/core/exptelemetry"
 	offloadcontract "github.com/Azure/taugrid/core/metricsoffload"
+	"github.com/Azure/taugrid/core/topology"
 	"github.com/distribution/reference"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -61,6 +62,7 @@ type managedConfigProjection struct {
 	Runtime       struct {
 		Image      string            `yaml:"image"`
 		WorkingDir string            `yaml:"working_dir"`
+		ShmSize    string            `yaml:"shm_size"`
 		Pip        []string          `yaml:"pip"`
 		EnvKV      map[string]string `yaml:"env_kv"`
 	} `yaml:"runtime"`
@@ -111,6 +113,7 @@ type Workflow struct {
 type Runtime struct {
 	Image      string            `yaml:"image"`
 	WorkingDir string            `yaml:"working_dir"`
+	ShmSize    string            `yaml:"shm_size"`
 	Pip        []string          `yaml:"pip"`
 	Env        map[string]string `yaml:"env"`
 	EnvSecret  map[string]string `yaml:"env_secret"`
@@ -123,7 +126,10 @@ type RDMA struct {
 	Enabled bool `yaml:"enabled"`
 }
 
-const DefaultRDMAShmSize = "32Gi"
+const (
+	DefaultShmSize     = "16Gi"
+	DefaultRDMAShmSize = "32Gi"
+)
 
 var qualifiedNameSegmentRE = regexp.MustCompile(`^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`)
 
@@ -280,6 +286,7 @@ type Policy struct {
 	WorkloadProfileSnapshot  string            `yaml:"workload_profile_snapshot"`
 	WorkloadPriorityClass    string            `yaml:"workload_priority_class"`
 	PodPriorityClass         string            `yaml:"pod_priority_class"`
+	PodPreemptionPolicy      string            `yaml:"pod_preemption_policy"`
 	NodeSelector             map[string]string `yaml:"node_selector"`
 	ClearNodeSelector        bool              `yaml:"clear_node_selector"`
 	DisableDefaultPriorities *bool             `yaml:"disable_default_priorities"`
@@ -484,6 +491,7 @@ func (p managedConfigProjection) config() Config {
 		Runtime: Runtime{
 			Image:      p.Runtime.Image,
 			WorkingDir: p.Runtime.WorkingDir,
+			ShmSize:    p.Runtime.ShmSize,
 			Pip:        p.Runtime.Pip,
 			EnvKV:      p.Runtime.EnvKV,
 		},
@@ -506,6 +514,9 @@ func (p managedConfigProjection) config() Config {
 }
 
 func (c Config) ValidateDirect() error {
+	if err := topology.ValidatePodPreemptionPolicy(c.Policy.PodPreemptionPolicy); err != nil {
+		return err
+	}
 	if c.Compute.GPUs != nil && *c.Compute.GPUs < 0 {
 		return fmt.Errorf("compute.gpus must be >= 0")
 	}
@@ -516,6 +527,9 @@ func (c Config) ValidateDirect() error {
 		return err
 	}
 	if err := ValidateContainerWorkingDir(c.Runtime.WorkingDir); err != nil {
+		return err
+	}
+	if err := ValidateShmSize(c.Runtime.ShmSize); err != nil {
 		return err
 	}
 	if err := c.Run.Source.Validate(); err != nil {
@@ -552,6 +566,20 @@ func ValidateContainerWorkingDir(value string) error {
 	}
 	if strings.TrimSpace(value) != value || !path.IsAbs(value) || path.Clean(value) != value || strings.Contains(value, `\`) {
 		return fmt.Errorf("runtime.working_dir %q must be a clean absolute container path", value)
+	}
+	return nil
+}
+
+func ValidateShmSize(value string) error {
+	if value == "" {
+		return nil
+	}
+	quantity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return fmt.Errorf("runtime.shm_size %q is not a valid Kubernetes resource quantity", value)
+	}
+	if quantity.Sign() <= 0 {
+		return fmt.Errorf("runtime.shm_size must be > 0, got %q", value)
 	}
 	return nil
 }
@@ -979,8 +1007,20 @@ func (c Config) ValidateExecution(engine string) error {
 	if err != nil {
 		return err
 	}
+	if err := topology.ValidatePodPreemptionPolicy(c.Policy.PodPreemptionPolicy); err != nil {
+		return err
+	}
+	if c.Policy.PodPreemptionPolicy != "" && (c.Workflow.File != "" || c.LooksLikeManagedWorkflow()) {
+		return fmt.Errorf("policy.pod_preemption_policy requires direct Job or RayJob dispatch")
+	}
 	if err := ValidateContainerWorkingDir(c.Runtime.WorkingDir); err != nil {
 		return err
+	}
+	if err := ValidateShmSize(c.Runtime.ShmSize); err != nil {
+		return err
+	}
+	if c.Runtime.ShmSize != "" && (c.Workflow.File != "" || c.LooksLikeManagedWorkflow()) {
+		return fmt.Errorf("runtime.shm_size requires direct Job or RayJob dispatch and cannot be used with workflow.file")
 	}
 	if c.Run.TTLSecondsAfterFinished != nil {
 		if *c.Run.TTLSecondsAfterFinished <= 0 {
@@ -993,10 +1033,7 @@ func (c Config) ValidateExecution(engine string) error {
 			)
 		}
 		if c.Workflow.File != "" || c.LooksLikeManagedWorkflow() {
-			return fmt.Errorf("run.ttl_seconds_after_finished requires direct Job dispatch and cannot be used with workflow.file")
-		}
-		if engine != "job" {
-			return fmt.Errorf("run.ttl_seconds_after_finished requires engine: job")
+			return fmt.Errorf("run.ttl_seconds_after_finished requires direct Job or RayJob dispatch and cannot be used with workflow.file")
 		}
 	}
 	if strings.TrimSpace(c.Runtime.WorkingDir) != "" {

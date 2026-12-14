@@ -5,7 +5,7 @@
 param(
     [string] $Version = "@TAU_VERSION@",
     [string] $Repository = "Azure/taugrid",
-    [string] $InstallDir = (Join-Path $env:LOCALAPPDATA "TauGrid\bin")
+    [string] $InstallDir = $(if ($IsWindows) { Join-Path $env:LOCALAPPDATA "TauGrid\bin" })
 )
 
 $ErrorActionPreference = "Stop"

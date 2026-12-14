@@ -14,7 +14,6 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/Azure/azure-sdk-for-go/sdk/azidentity/cache"
 )
 
 const (
@@ -43,7 +42,7 @@ func (f UserCredentialFactory) Credential(ctx context.Context, tenantID string) 
 		mode = AuthModeInteractive
 	}
 	var tokenCache azidentity.Cache
-	if persistentCache, err := cache.New(&cache.Options{Name: "tau-aks-user"}); err == nil {
+	if persistentCache, err := newPersistentTokenCache("tau-aks-user"); err == nil {
 		tokenCache = persistentCache
 	}
 	if _, err := exec.LookPath("az"); err == nil {
