@@ -1687,6 +1687,9 @@ func TestManagerCleanupSnapshotWindowFor_ScalesWithLongerTimeout(t *testing.T) {
 	if got := managerCleanupSnapshotWindowFor(30 * time.Second); got != managerCleanupSnapshotWindow {
 		t.Fatalf("managerCleanupSnapshotWindowFor(30s) = %s, want %s", got, managerCleanupSnapshotWindow)
 	}
+	if got := managerCleanupSnapshotWindowFor(5 * time.Second); got != 5*time.Second {
+		t.Fatalf("managerCleanupSnapshotWindowFor(5s) = %s, want 5s", got)
+	}
 	if got := managerCleanupSnapshotWindowFor(10 * time.Second); got != managerCleanupSnapshotWindow {
 		t.Fatalf("managerCleanupSnapshotWindowFor(10s) = %s, want %s", got, managerCleanupSnapshotWindow)
 	}

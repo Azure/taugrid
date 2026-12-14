@@ -126,6 +126,9 @@ func managerCleanupContextError(ctx context.Context, err error) error {
 
 func managerCleanupSnapshotWindowFor(timeout time.Duration) time.Duration {
 	window := managerCleanupSnapshotWindow
+	if timeout > 0 && timeout < window {
+		return timeout
+	}
 	if scaled := timeout / 3; scaled > window {
 		window = scaled
 	}
