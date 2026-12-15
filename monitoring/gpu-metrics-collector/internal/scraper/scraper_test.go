@@ -58,6 +58,7 @@ func TestParseLabels_EscapedQuotes(t *testing.T) {
 }
 
 func TestParseLine_NoLabels(t *testing.T) {
+	t.Parallel()
 
 	m, err := parseLine("up 1")
 	if err != nil {
@@ -65,5 +66,49 @@ func TestParseLine_NoLabels(t *testing.T) {
 	}
 	if m.Name != "up" || m.Value != 1 {
 		t.Errorf("unexpected metric: %+v", m)
+	}
+}
+
+func TestParseLabels_QuotedBracesAndCommas(t *testing.T) {
+	t.Parallel()
+
+	input := "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{gpu=\"0\"} 7\nexporter_info{message=\"a}b\",detail=\"x,y\\nz\\\\\\\"}\"} 1\n"
+	metrics, err := parseExposition(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(metrics) != 2 {
+		t.Fatalf("expected 2 metrics, got %d", len(metrics))
+	}
+	if metrics[0].Name != "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL" || metrics[0].Labels["gpu"] != "0" || metrics[0].Value != 7 {
+		t.Errorf("unexpected first metric: %+v", metrics[0])
+	}
+	if metrics[1].Name != "exporter_info" || metrics[1].Value != 1 {
+		t.Errorf("unexpected second metric: %+v", metrics[1])
+	}
+	if metrics[1].Labels["message"] != "a}b" {
+		t.Errorf("unexpected message label: %q", metrics[1].Labels["message"])
+	}
+	if metrics[1].Labels["detail"] != "x,y\nz\\\"}" {
+		t.Errorf("unexpected detail label: %q", metrics[1].Labels["detail"])
+	}
+}
+
+func TestParseLine_RejectsMalformedLabels(t *testing.T) {
+	t.Parallel()
+
+	cases := []string{
+		`probe{broken} 1`,
+		`probe{gpu="0",broken} 1`,
+		`probe{gpu=0} 1`,
+		`probe{gpu="0" mode="x"} 1`,
+		`probe{gpu="unterminated} 1`,
+		`probe{1bad="0"} 1`,
+		`probe{gpu="0"} 1 1700000000000 extra`,
+	}
+	for _, line := range cases {
+		if _, err := parseLine(line); err == nil {
+			t.Errorf("expected parseLine(%q) to fail", line)
+		}
 	}
 }

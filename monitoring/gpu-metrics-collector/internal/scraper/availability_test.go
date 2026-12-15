@@ -53,6 +53,40 @@ func TestScrapeReportsSuccessfulTarget(t *testing.T) {
 	}
 }
 
+func TestScrapeAcceptsQuotedBraceInLabelValue(t *testing.T) {
+	t.Parallel()
+
+	body := "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{gpu=\"0\"} 7\nexporter_info{message=\"a}b\"} 1\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	s := New([]ScrapeTarget{{
+		Name:                  "dcgm-exporter",
+		URL:                   srv.URL + "/metrics",
+		Required:              true,
+		AvailabilityCondition: "DcgmExporterUnavailable",
+	}})
+	res, err := s.Scrape(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := statusFor(t, res, "dcgm-exporter")
+	if !got.OK {
+		t.Fatalf("expected OK status for valid quoted-brace exposition, got err %q", got.Err)
+	}
+	if len(res.Metrics) != 2 {
+		t.Fatalf("expected 2 metrics, got %d", len(res.Metrics))
+	}
+	if res.Metrics[0].Name != "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL" || res.Metrics[0].Value != 7 {
+		t.Errorf("unexpected first metric: %+v", res.Metrics[0])
+	}
+	if res.Metrics[1].Name != "exporter_info" || res.Metrics[1].Labels["message"] != "a}b" || res.Metrics[1].Value != 1 {
+		t.Errorf("unexpected second metric: %+v", res.Metrics[1])
+	}
+}
+
 func TestScrapeRejectsRequiredTargetWithoutValidMetrics(t *testing.T) {
 	t.Parallel()
 
@@ -83,6 +117,24 @@ func TestScrapeRejectsRequiredTargetWithoutValidMetrics(t *testing.T) {
 				"dcgm-exporter",
 				"line 4",
 				"parsing value",
+			},
+		},
+		{
+			name: "malformed label pair",
+			body: "probe{broken} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"invalid label pair",
+			},
+		},
+		{
+			name: "unquoted label value",
+			body: "probe{gpu=0} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"value must be quoted",
 			},
 		},
 	}

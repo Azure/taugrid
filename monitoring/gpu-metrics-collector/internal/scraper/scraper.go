@@ -210,23 +210,27 @@ func parseExposition(r io.Reader) ([]Metric, error) {
 func parseLine(line string) (Metric, error) {
 	var m Metric
 
-	labelStart := strings.IndexByte(line, '{')
-	labelEnd := strings.IndexByte(line, '}')
+	nameEnd := 0
+	for nameEnd < len(line) && line[nameEnd] != '{' && line[nameEnd] != ' ' && line[nameEnd] != '\t' {
+		nameEnd++
+	}
+	name := line[:nameEnd]
+	if !isValidMetricName(name) {
+		return m, fmt.Errorf("invalid metric name %q", name)
+	}
+	m.Name = name
 
-	if labelStart >= 0 && labelEnd > labelStart {
-		m.Name = line[:labelStart]
-		m.Labels = parseLabels(line[labelStart+1 : labelEnd])
-		line = strings.TrimSpace(line[labelEnd+1:])
-	} else {
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			return m, fmt.Errorf("invalid line")
+	rest := strings.TrimLeft(line[nameEnd:], " \t")
+	if strings.HasPrefix(rest, "{") {
+		labels, afterLabels, err := parseLabelBlock(rest)
+		if err != nil {
+			return m, err
 		}
-		m.Name = parts[0]
-		line = strings.Join(parts[1:], " ")
+		m.Labels = labels
+		rest = strings.TrimLeft(afterLabels, " \t")
 	}
 
-	parts := strings.Fields(line)
+	parts := strings.Fields(rest)
 	if len(parts) == 0 {
 		return m, fmt.Errorf("missing value")
 	}
@@ -236,7 +240,10 @@ func parseLine(line string) (Metric, error) {
 		return m, fmt.Errorf("parsing value: %w", err)
 	}
 	m.Value = val
-	if len(parts) > 1 {
+	if len(parts) > 2 {
+		return m, fmt.Errorf("unexpected trailing tokens")
+	}
+	if len(parts) == 2 {
 		millis, err := strconv.ParseInt(parts[1], 10, 64)
 		if err != nil {
 			return m, fmt.Errorf("parsing timestamp: %w", err)
@@ -247,25 +254,134 @@ func parseLine(line string) (Metric, error) {
 	return m, nil
 }
 
-func parseLabels(s string) map[string]string {
-	labels := make(map[string]string)
-	for _, pair := range strings.Split(s, ",") {
-		pair = strings.TrimSpace(pair)
-		eq := strings.IndexByte(pair, '=')
-		if eq < 0 {
-			continue
-		}
-		key := pair[:eq]
-		val := unquoteLabel(pair[eq+1:])
-		labels[key] = val
+func isValidMetricName(s string) bool {
+	if len(s) == 0 {
+		return false
 	}
-	return labels
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' && c != ':' {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '_' && c != ':' {
+			return false
+		}
+	}
+	return true
 }
 
-func unquoteLabel(s string) string {
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = s[1 : len(s)-1]
-		s = strings.NewReplacer(`\"`, `"`, `\\`, `\`, `\n`, "\n").Replace(s)
+func isValidLabelName(s string) bool {
+	if len(s) == 0 {
+		return false
 	}
-	return s
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseLabelBlock(s string) (map[string]string, string, error) {
+	if len(s) == 0 || s[0] != '{' {
+		return nil, "", fmt.Errorf("expected '{' to start label block")
+	}
+
+	labels := make(map[string]string)
+	i := 1
+	skipSpace := func() {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+
+	for {
+		skipSpace()
+		if i >= len(s) {
+			return nil, "", fmt.Errorf("unterminated label block")
+		}
+		if s[i] == '}' {
+			return labels, s[i+1:], nil
+		}
+
+		keyStart := i
+		for i < len(s) && s[i] != '=' && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' {
+			i++
+		}
+		key := s[keyStart:i]
+		if !isValidLabelName(key) {
+			return nil, "", fmt.Errorf("invalid label name %q", key)
+		}
+
+		skipSpace()
+		if i >= len(s) || s[i] != '=' {
+			return nil, "", fmt.Errorf("invalid label pair %q: missing '='", key)
+		}
+		i++ // consume '='
+
+		skipSpace()
+		if i >= len(s) || s[i] != '"' {
+			return nil, "", fmt.Errorf("invalid label %q: value must be quoted", key)
+		}
+		i++ // consume opening '"'
+
+		var val strings.Builder
+		closed := false
+		for i < len(s) {
+			c := s[i]
+			if c == '\\' {
+				i++
+				if i >= len(s) {
+					return nil, "", fmt.Errorf("invalid label %q: unterminated escape", key)
+				}
+				switch s[i] {
+				case '\\':
+					val.WriteByte('\\')
+				case '"':
+					val.WriteByte('"')
+				case 'n':
+					val.WriteByte('\n')
+				default:
+					return nil, "", fmt.Errorf("invalid label %q: invalid escape \\%c", key, s[i])
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				i++ // consume closing '"'
+				closed = true
+				break
+			}
+			val.WriteByte(c)
+			i++
+		}
+		if !closed {
+			return nil, "", fmt.Errorf("invalid label %q: unterminated quoted value", key)
+		}
+
+		labels[key] = val.String()
+
+		skipSpace()
+		if i >= len(s) {
+			return nil, "", fmt.Errorf("unterminated label block")
+		}
+		switch s[i] {
+		case ',':
+			i++
+		case '}':
+			return labels, s[i+1:], nil
+		default:
+			return nil, "", fmt.Errorf("invalid label block: expected ',' or '}'")
+		}
+	}
 }
