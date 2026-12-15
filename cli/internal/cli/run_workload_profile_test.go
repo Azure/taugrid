@@ -1693,3 +1693,146 @@ func TestSnapshotProfileStillRequiresExplicitTeamAndLaneScope(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticRetryReinfersChangedNamedProfileSingletonScopeWithoutOverridingExplicitOrWorkspaceScope(t *testing.T) {
+	originalClient := newClusterProfileClient
+	t.Cleanup(func() { newClusterProfileClient = originalClient })
+
+	t.Run("reinfers sole allowed lane after profile lane changes", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"research"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedLaunch.team != "research" || resolvedLaunch.lane != "large-memory" || !resolvedLaunch.laneInferred || resolvedLaunch.teamInferred {
+			t.Fatalf("initial scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedLaunch.team, resolvedLaunch.teamInferred, resolvedLaunch.lane, resolvedLaunch.laneInferred)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		retryDispatch := resolvedLaunch
+		resolvedRetry, err := resolveClusterRunWorkloadProfile(context.Background(), retryDispatch)
+		if err != nil {
+			t.Fatalf("retry resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedRetry.team != "research" || resolvedRetry.lane != "high-memory" || !resolvedRetry.laneInferred || resolvedRetry.teamInferred {
+			t.Fatalf("retry scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedRetry.team, resolvedRetry.teamInferred, resolvedRetry.lane, resolvedRetry.laneInferred)
+		}
+	})
+
+	t.Run("does not override explicit policy.lane on retry", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"research"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.lane = "large-memory"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedLaunch.laneInferred {
+			t.Fatalf("explicit lane was marked inferred: %#v", resolvedLaunch)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize lane "large-memory"`) {
+			t.Fatalf("expected explicit lane rejection on retry, got %v", err)
+		}
+	})
+
+	t.Run("does not override workspace team on retry", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"other"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize team "research"`) {
+			t.Fatalf("expected workspace team rejection on retry, got %v", err)
+		}
+	})
+
+	t.Run("reinfers sole team without workspace team and fails closed when lane becomes ambiguous", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updatedSingle := testLargeMemoryResolvedProfile([]string{"ai-research"}, []string{"high-memory"}, "development")
+		updatedAmbiguous := testLargeMemoryResolvedProfile([]string{"ai-research"}, []string{"large-memory", "high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updatedSingle), nil
+		}
+		resolvedRetry, err := resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err != nil {
+			t.Fatalf("retry with updated singleton team and lane failed: %v", err)
+		}
+		if resolvedRetry.team != "ai-research" || resolvedRetry.lane != "high-memory" || !resolvedRetry.teamInferred || !resolvedRetry.laneInferred {
+			t.Fatalf("retry scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedRetry.team, resolvedRetry.teamInferred, resolvedRetry.lane, resolvedRetry.laneInferred)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 13, false, updatedAmbiguous), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedRetry)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize lane ""`) {
+			t.Fatalf("expected ambiguous lane failure on retry, got %v", err)
+		}
+	})
+}

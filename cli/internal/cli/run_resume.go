@@ -55,10 +55,10 @@ For MultiKueue jobs, tau deletes the manager-cluster Job/RayJob and waits for
 the manager-side Workload finalizer proof before resubmitting. It never calls
 worker clusters directly during resume.
 
-Resume restores the TauWorkspace recorded on the failed workload when the
-config names none or when an explicit launch override replaced policy.workspace
-outside a project catalog, then applies that workspace's current routing and
-team through the namespace check.
+Resume restores the TauWorkspace recorded on the failed workload when permitted
+by the repository's project assignment and workspace connection, then applies
+that workspace's current routing and team through the namespace and identity
+checks.
 
 Requirements:
   - The workload must exist and be in a failed state.
@@ -121,13 +121,15 @@ Requirements:
 }
 
 type resumeRouting struct {
-	ConfigPath    string
-	ConfigName    string
-	KubeContext   string
-	Namespace     string
-	Connection    workspaceconnection.ActiveConnection
-	Catalog       bool
-	TargetOptions unresolvedRunOptions
+	ConfigPath        string
+	ConfigName        string
+	KubeContext       string
+	Namespace         string
+	NamespaceExplicit bool
+	Connection        workspaceconnection.ActiveConnection
+	ProjectWorkspace  string
+	BoundWorkspace    string
+	TargetOptions     unresolvedRunOptions
 }
 
 func resolveResumeRouting(
@@ -137,6 +139,7 @@ func resolveResumeRouting(
 	ensurer runConnectionEnsurer,
 ) (resumeRouting, func(), error) {
 	kubeContext = strings.TrimSpace(kubeContext)
+	explicitNamespaceSet := namespaceExplicit && strings.TrimSpace(namespace) != ""
 	resolution, err := resolveRunRequest(cwd, projectName, configPath, "")
 	if err != nil {
 		return resumeRouting{}, nil, err
@@ -159,11 +162,12 @@ func resolveResumeRouting(
 			return resumeRouting{}, nil, err
 		}
 		return resumeRouting{
-			ConfigPath:    resolution.Input.ConfigPath,
-			ConfigName:    configName,
-			KubeContext:   kubeContext,
-			Namespace:     resolvedNamespace,
-			TargetOptions: targetOptions,
+			ConfigPath:        resolution.Input.ConfigPath,
+			ConfigName:        configName,
+			KubeContext:       kubeContext,
+			Namespace:         resolvedNamespace,
+			NamespaceExplicit: explicitNamespaceSet,
+			TargetOptions:     targetOptions,
 		}, func() {}, nil
 	}
 	resolvedOptions := targetOptions
@@ -200,25 +204,30 @@ func resolveResumeRouting(
 		}
 	}
 	resolvedContext := firstNonEmpty(resolvedOptions.kubeContext, kubeContext)
-	if strings.TrimSpace(connection.SystemNamespace) == "" {
-		if discovery := descriptorFor(resolution.Connection); discovery != nil {
+	discovery := descriptorFor(resolution.Connection)
+	descriptorWorkspace := ""
+	if discovery != nil {
+		descriptorWorkspace = strings.TrimSpace(discovery.Descriptor.Workspace)
+		if strings.TrimSpace(connection.SystemNamespace) == "" {
 			if descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName); descriptorContext == "" || descriptorContext == resolvedContext {
-				connection.SystemNamespace = strings.TrimSpace(discovery.Descriptor.Cluster.SystemNamespace)
+				connection.SystemNamespace = discovery.Descriptor.ResolvedSystemNamespace()
 			}
 		}
 	}
+	projectWorkspace := strings.TrimSpace(resolution.Connection.Workspace)
+	boundWorkspace := workspaceForSource(resolution.Connection, firstNonEmpty(connection.Workspace, descriptorWorkspace))
 	resolvedNamespace := namespace
 	restore, err := useKubeconfig(connection.KubeconfigPath)
 	if err != nil {
 		return resumeRouting{}, nil, err
 	}
-	if workspaceName := strings.TrimSpace(resolution.Connection.Workspace); workspaceName != "" {
+	if projectWorkspace != "" {
 		placement, placementErr := fetchReadyWorkspacePlacement(
 			cmd,
 			resolvedContext,
 			systemNamespaceForConnection(cmd, connection),
-			workspaceName,
-			connectionForWorkspaceSelection(connection, workspaceName),
+			projectWorkspace,
+			connectionForWorkspaceSelection(connection, projectWorkspace),
 		)
 		if placementErr != nil {
 			restore()
@@ -244,14 +253,19 @@ func resolveResumeRouting(
 		restore()
 		return resumeRouting{}, nil, err
 	}
+	if projectWorkspace != "" && strings.TrimSpace(connection.Workspace) != "" {
+		connection = connectionForWorkspaceSelection(connection, projectWorkspace)
+	}
 	return resumeRouting{
-		ConfigPath:    resolution.Input.ConfigPath,
-		ConfigName:    configName,
-		KubeContext:   resolvedContext,
-		Namespace:     resolvedNamespace,
-		Connection:    connection,
-		Catalog:       resolution.Connection.Catalog,
-		TargetOptions: resolvedOptions,
+		ConfigPath:        resolution.Input.ConfigPath,
+		ConfigName:        configName,
+		KubeContext:       resolvedContext,
+		Namespace:         resolvedNamespace,
+		NamespaceExplicit: explicitNamespaceSet,
+		Connection:        connection,
+		ProjectWorkspace:  projectWorkspace,
+		BoundWorkspace:    boundWorkspace,
+		TargetOptions:     resolvedOptions,
 	}, restore, nil
 }
 
@@ -327,13 +341,14 @@ func isRayJobRunning(snap status.Snapshot) bool {
 }
 
 type resumeCommandHooks struct {
-	fetchStatus         func(context.Context, string, string, string) (status.Snapshot, error)
-	fetchWorkspace      func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error)
-	validateTarget      func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
-	validatePermissions func(context.Context, string, string, string, status.Snapshot) error
-	deleteOld           func(context.Context, string, string, string, io.Writer) error
-	executeTarget       func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
-	resolveProfile      func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
+	fetchStatus           func(context.Context, string, string, string) (status.Snapshot, error)
+	fetchWorkspace        func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error)
+	verifyCompatibleQueue func(context.Context, string, string, string, string) (string, error)
+	validateTarget        func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
+	validatePermissions   func(context.Context, string, string, string, status.Snapshot) error
+	deleteOld             func(context.Context, string, string, string, io.Writer) error
+	executeTarget         func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
+	resolveProfile        func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
 }
 
 func (h resumeCommandHooks) fetch(
@@ -354,6 +369,24 @@ func (h resumeCommandHooks) workspace(
 		return h.fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 	}
 	return fetchWorkspace(cmd, kubeContext, systemNamespace, name)
+}
+
+func (h resumeCommandHooks) verifyQueue(
+	ctx context.Context,
+	kubeContext, kubeconfigPath, namespace, queue string,
+) (string, error) {
+	if h.verifyCompatibleQueue != nil {
+		return h.verifyCompatibleQueue(ctx, kubeContext, kubeconfigPath, namespace, queue)
+	}
+	return (workspaceconnection.KubectlVerifier{}).VerifyCompatibleQueue(
+		ctx,
+		workspaceconnection.Descriptor{
+			Cluster: workspaceconnection.ClusterDescriptor{ContextName: kubeContext},
+		},
+		kubeconfigPath,
+		namespace,
+		queue,
+	)
 }
 
 func (h resumeCommandHooks) delete(
@@ -508,7 +541,10 @@ func runResumeCommand(
 	targetOptions.env = append(filtered, "TAU_RESUME_FROM="+plan.CheckpointDir)
 	targetOptions.nameFromConfig = true
 
-	targetOptions.workspace = effectiveResumeWorkspace(routing, targetOptions.workspace, snap)
+	targetOptions.workspace, err = effectiveResumeWorkspace(routing, targetOptions.workspace, snap)
+	if err != nil {
+		return err
+	}
 	if targetOptions.workspace != "" {
 		currentWorkspace, err := hooks.workspace(
 			cmd,
@@ -519,11 +555,37 @@ func runResumeCommand(
 		if err != nil {
 			return fmt.Errorf("refreshing TauWorkspace %q before resume: %w", targetOptions.workspace, err)
 		}
+		workspaceConnection, err := revalidateResumeWorkspaceConnection(
+			cmd.Context(),
+			routing,
+			currentWorkspace,
+			targetOptions,
+			snap,
+			hooks,
+		)
+		if err != nil {
+			return fmt.Errorf("revalidating TauWorkspace %q queue routing before resume: %w", targetOptions.workspace, err)
+		}
+		placement, err := resolveWorkspacePlacement(currentWorkspace, workspaceConnection)
+		if err != nil {
+			return fmt.Errorf("applying current TauWorkspace routing before resume: %w", err)
+		}
+		if routing.Namespace != "" && routing.Namespace != placement.Namespace {
+			return fmt.Errorf(
+				"failed workload is in namespace %q but TauWorkspace %q now targets namespace %q; refusing to delete it",
+				routing.Namespace,
+				targetOptions.workspace,
+				placement.Namespace,
+			)
+		}
+		if routing.NamespaceExplicit && strings.TrimSpace(routing.Namespace) != "" {
+			targetOptions.namespace = strings.TrimSpace(routing.Namespace)
+		}
 		targetOptions, err = applyWorkspaceDefaultsWithConnection(
 			targetOptions,
 			currentWorkspace,
 			name,
-			resumeWorkspaceConnection(routing.Connection, targetOptions.workspace),
+			workspaceConnection,
 		)
 		if err != nil {
 			return fmt.Errorf("applying current TauWorkspace routing before resume: %w", err)
@@ -633,30 +695,123 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 	return nil
 }
 
+func boundResumeWorkspace(routing resumeRouting) string {
+	return firstNonEmpty(
+		routing.ProjectWorkspace,
+		routing.BoundWorkspace,
+		routing.Connection.Workspace,
+	)
+}
+
 func effectiveResumeWorkspace(
 	routing resumeRouting,
 	configured string,
 	snapshot status.Snapshot,
-) string {
+) (string, error) {
 	configured = strings.TrimSpace(configured)
 	recorded := strings.TrimSpace(snapshot.Labels[workloadmeta.LabelWorkspace])
-	if recorded == "" {
-		return configured
+	bound := boundResumeWorkspace(routing)
+	if recorded != "" {
+		if bound != "" && recorded != bound {
+			return "", fmt.Errorf(
+				"failed workload is labeled with TauWorkspace %q, which conflicts with repository workspace %q; refusing to delete it",
+				recorded,
+				bound,
+			)
+		}
+		return recorded, nil
 	}
-	if configured == "" || !routing.Catalog {
-		return recorded
+	if configured != "" && bound != "" && configured != bound {
+		return "", fmt.Errorf(
+			"run config policy.workspace %q conflicts with repository workspace %q; refusing to delete failed workload",
+			configured,
+			bound,
+		)
 	}
-	return configured
+	return configured, nil
 }
 
 func resumeWorkspaceConnection(
-	connection workspaceconnection.ActiveConnection,
+	routing resumeRouting,
 	workspace string,
 ) workspaceconnection.ActiveConnection {
+	connection := routing.Connection
 	if strings.TrimSpace(connection.Workspace) == "" {
 		return connection
 	}
-	return connectionForWorkspaceSelection(connection, workspace)
+	projectWorkspace := strings.TrimSpace(routing.ProjectWorkspace)
+	if projectWorkspace != "" && projectWorkspace == strings.TrimSpace(workspace) {
+		return connectionForWorkspaceSelection(connection, projectWorkspace)
+	}
+	return connection
+}
+
+func revalidateResumeWorkspaceConnection(
+	ctx context.Context,
+	routing resumeRouting,
+	currentWorkspace tauworkspace.Workspace,
+	targetOptions unresolvedRunOptions,
+	snapshot status.Snapshot,
+	hooks resumeCommandHooks,
+) (workspaceconnection.ActiveConnection, error) {
+	connection := resumeWorkspaceConnection(routing, targetOptions.workspace)
+	if !tauworkspace.Ready(currentWorkspace) ||
+		currentWorkspace.Spec.TeamRef == nil ||
+		connection.QueueVerified ||
+		strings.TrimSpace(connection.Queue) != "" {
+		return connection, nil
+	}
+	workspaceNamespace := firstNonEmpty(
+		currentWorkspace.Status.Target.ResolvedNamespace,
+		currentWorkspace.Spec.Target.Namespace,
+		currentWorkspace.Metadata.Name,
+	)
+	if workspaceNamespace == "" || (routing.Namespace != "" && routing.Namespace != workspaceNamespace) {
+		return connection, nil
+	}
+	defaultQueue := firstNonEmpty(currentWorkspace.Status.Queue.LocalQueue, currentWorkspace.Spec.Queue)
+	specQueue := strings.TrimSpace(currentWorkspace.Spec.Queue)
+	queueExplicit := specQueue != "" && specQueue == defaultQueue
+	queueDefaulted := specQueue == "" && defaultQueue != managedWorkspaceClusterQueueName(currentWorkspace.Metadata.Name)
+	if queueExplicit || queueDefaulted {
+		return connection, nil
+	}
+	requestedQueue := strings.TrimSpace(targetOptions.queue)
+	if strings.EqualFold(requestedQueue, "auto") {
+		return connection, nil
+	}
+	candidateQueue := requestedQueue
+	if candidateQueue == "" {
+		candidateQueue = strings.TrimSpace(snapshot.Labels["kueue.x-k8s.io/queue-name"])
+	}
+	if candidateQueue == "" || candidateQueue == defaultQueue {
+		return connection, nil
+	}
+	clusterQueue, err := hooks.verifyQueue(
+		ctx,
+		routing.KubeContext,
+		connection.KubeconfigPath,
+		workspaceNamespace,
+		candidateQueue,
+	)
+	if err != nil {
+		if requestedQueue != "" {
+			return connection, fmt.Errorf("LocalQueue %s/%s: %w", workspaceNamespace, candidateQueue, err)
+		}
+		return connection, nil
+	}
+	clusterQueue = strings.TrimSpace(clusterQueue)
+	if clusterQueue == "" {
+		if requestedQueue != "" {
+			return connection, fmt.Errorf("LocalQueue %s/%s has no backing ClusterQueue", workspaceNamespace, candidateQueue)
+		}
+		return connection, nil
+	}
+	connection.Namespace = workspaceNamespace
+	connection.Queue = candidateQueue
+	connection.ClusterQueue = clusterQueue
+	connection.QueueVerified = true
+	return connection, nil
 }
 
 func applyResumeOverrides(o *unresolvedRunOptions, ns, kubeContext, dryRun string) {

@@ -45,7 +45,9 @@ type runPlacement struct {
 	deferHotVolumeCapacity    bool
 	directJobProfile          *profile.Profile
 	team                      string
+	teamInferred              bool
 	lane                      string
+	laneInferred              bool
 	gpuClass                  string
 	mode                      string
 	topology                  string

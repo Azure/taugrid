@@ -205,9 +205,10 @@ func applyWorkspaceTeam(o *unresolvedRunOptions) error {
 	if workspaceTeam == "" {
 		return nil
 	}
-	if team := strings.TrimSpace(o.team); team != "" && team != workspaceTeam {
+	if team := strings.TrimSpace(o.team); team != "" && !o.teamInferred && team != workspaceTeam {
 		return fmt.Errorf("policy.team %q conflicts with TauWorkspace team %q", team, workspaceTeam)
 	}
 	o.team = workspaceTeam
+	o.teamInferred = false
 	return nil
 }

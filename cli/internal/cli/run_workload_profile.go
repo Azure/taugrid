@@ -155,14 +155,28 @@ func selectRunWorkloadProfile(
 	if err != nil {
 		return o, err
 	}
+	team := strings.TrimSpace(o.team)
+	if o.teamInferred {
+		team = ""
+	}
+	lane := strings.TrimSpace(o.lane)
+	if o.laneInferred {
+		lane = ""
+	}
+	o.team = team
+	o.lane = lane
+	o.teamInferred = false
+	o.laneInferred = false
 	if name := profile.NormalizeWorkloadProfile(profile.WorkloadProfile{Name: profileName}).Name; set.Source == profile.ProfileSourceCluster && name != "" {
 		for _, candidate := range set.Profiles {
 			if candidate.Name == name {
-				if strings.TrimSpace(o.team) == "" && len(candidate.Applicability.Teams) == 1 {
+				if o.team == "" && len(candidate.Applicability.Teams) == 1 {
 					o.team = candidate.Applicability.Teams[0]
+					o.teamInferred = true
 				}
-				if strings.TrimSpace(o.lane) == "" && len(candidate.Applicability.Lanes) == 1 {
+				if o.lane == "" && len(candidate.Applicability.Lanes) == 1 {
 					o.lane = candidate.Applicability.Lanes[0]
+					o.laneInferred = true
 				}
 				break
 			}
