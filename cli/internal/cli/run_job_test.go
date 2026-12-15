@@ -845,6 +845,33 @@ func TestBuildRunJobOutputAnnotationsRejectsOutsidePVC(t *testing.T) {
 	}
 }
 
+func TestBuildRunJobOutputAnnotationsPrefersDeepestNestedMount(t *testing.T) {
+	volumes := []jobrender.Volume{
+		{Name: "outer", PVC: "outer-pvc"},
+		{Name: "inner", PVC: "inner-pvc"},
+	}
+	mounts := []jobrender.VolumeMount{
+		{Name: "outer", MountPath: "/data"},
+		{Name: "inner", MountPath: "/data/runs"},
+	}
+
+	annotations, outputDir, writable, err := buildRunJobOutputAnnotations("j1", "/data/runs/j1", "", volumes, mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !writable || outputDir != "/data/runs/j1" || annotations[workloadmeta.AnnotationResultPVC] != "inner-pvc" {
+		t.Fatalf("nested mount metadata = %#v, outputDir=%q, writable=%v; want inner-pvc", annotations, outputDir, writable)
+	}
+
+	outerAnn, _, _, err := buildRunJobOutputAnnotations("j1", "/data/other/j1", "", volumes, mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outerAnn[workloadmeta.AnnotationResultPVC] != "outer-pvc" {
+		t.Fatalf("outer mount metadata = %#v; want outer-pvc", outerAnn)
+	}
+}
+
 func TestBuildRunJobProfileAnnotationsUsesOutputDir(t *testing.T) {
 	annotations := buildRunJobProfileAnnotations("/data-nfs/runs/vision-001", "training-nfs", jobrender.ProfileOptions{
 		Mode: "nsys",

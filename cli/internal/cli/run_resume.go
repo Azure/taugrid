@@ -20,6 +20,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/experiment"
 	"github.com/Azure/taugrid/core/kube"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -246,8 +247,12 @@ type resumePlan struct {
 }
 
 func resumePreflight(snap status.Snapshot, name, configHash, from string, force bool) (resumePlan, error) {
-	if !snap.JobFound && !snap.RayJob.Found {
+	rayJob := status.CanonicalRayJob(snap)
+	if !snap.JobFound && !rayJob.Found {
 		return resumePlan{}, fmt.Errorf("no Job or RayJob %q found in namespace %q", name, snap.Namespace)
+	}
+	if snap.JobFound && rayJob.Found {
+		return resumePlan{}, fmt.Errorf("workload %q in namespace %q is ambiguous: both Job and RayJob exist; delete or rename the stale resource before resuming", name, snap.Namespace)
 	}
 	if snap.JobActive > 0 || isRayJobRunning(snap) {
 		return resumePlan{}, fmt.Errorf("workload %q is still running — cancel it first or wait for it to fail", name)
@@ -303,10 +308,11 @@ func resumePreflight(snap status.Snapshot, name, configHash, from string, force 
 }
 
 func isRayJobRunning(snap status.Snapshot) bool {
-	if !snap.RayJob.Found {
+	rj := status.CanonicalRayJob(snap)
+	if !rj.Found {
 		return false
 	}
-	s := strings.ToLower(strings.TrimSpace(snap.RayJob.JobDeploymentStatus))
+	s := strings.ToLower(strings.TrimSpace(rj.JobDeploymentStatus))
 	return s == "running"
 }
 
@@ -462,6 +468,10 @@ func runResumeCommand(
 	if err != nil {
 		return fmt.Errorf("fetching workload status: %w", err)
 	}
+	plan, err := resumePreflight(snap, name, targetOptions.configHash, from, force)
+	if err != nil {
+		return err
+	}
 	if targetOptions.metricsOffloadEnabled {
 		targetOptions.metricsSessionID = strings.TrimSpace(snap.Annotations[workloadmeta.AnnotationMetricsSession])
 		if targetOptions.metricsSessionID == "" {
@@ -470,11 +480,6 @@ func runResumeCommand(
 				return err
 			}
 		}
-	}
-
-	plan, err := resumePreflight(snap, name, targetOptions.configHash, from, force)
-	if err != nil {
-		return err
 	}
 
 	fmt.Fprintf(w, "failure reason: %s\n", plan.Reason)
@@ -589,9 +594,17 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 		return nil
 	}
 	previousOutput := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationResultPath])
-	currentOutput := strings.TrimSpace(options.output)
-	if currentOutput == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
-		currentOutput = defaultRunOutputPath(name)
+	previousPVC := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationResultPVC])
+	if explicitOutput := strings.TrimSpace(options.output); previousOutput != "" && explicitOutput != "" && path.Clean(previousOutput) != path.Clean(explicitOutput) {
+		return fmt.Errorf(
+			"metrics-enabled resume cannot change storage.output from %q to %q because telemetry checkpoints are session-scoped beneath the original output; start a fresh run instead",
+			previousOutput,
+			explicitOutput,
+		)
+	}
+	currentOutput, currentPVC, err := resolveMetricsResumeOutputLocation(options, name)
+	if err != nil {
+		return err
 	}
 	if previousOutput != "" && currentOutput != "" && path.Clean(previousOutput) != path.Clean(currentOutput) {
 		return fmt.Errorf(
@@ -600,8 +613,12 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 			currentOutput,
 		)
 	}
-	previousPVC := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationResultPVC])
-	currentPVC := strings.TrimSpace(firstNonEmpty(options.dataPVC, options.resultPVC))
+	if previousPVC != "" && currentPVC == "" {
+		return fmt.Errorf(
+			"metrics-enabled resume requires the output path to remain backed by PVC %q because telemetry checkpoints must remain on the original volume; start a fresh run instead",
+			previousPVC,
+		)
+	}
 	if previousPVC != "" && currentPVC != "" && previousPVC != currentPVC {
 		return fmt.Errorf(
 			"metrics-enabled resume cannot change the output PVC from %q to %q because telemetry checkpoints must remain on the original volume; start a fresh run instead",
@@ -610,6 +627,56 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 		)
 	}
 	return nil
+}
+
+func resolveMetricsResumeOutputLocation(options unresolvedRunOptions, name string) (string, string, error) {
+	if options.file != "" {
+		return strings.TrimSpace(options.output), strings.TrimSpace(firstNonEmpty(options.dataPVC, options.resultPVC)), nil
+	}
+	outputName := firstNonEmpty(options.defaultOutputName, name)
+	requestedOutput := strings.TrimSpace(options.output)
+	if isMetricsResumeRayJob(options) {
+		if options.resultPVC != "" && options.dataPVC != "" && options.resultPVC != options.dataPVC {
+			return "", "", fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
+		}
+		if len(options.volumeSpecs) > 0 || len(options.mountSpecs) > 0 {
+			return "", "", fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
+		}
+		dataPVC, err := cleanStorageFlag("storage.data_pvc", firstNonEmpty(options.dataPVC, options.resultPVC))
+		if err != nil {
+			return "", "", err
+		}
+		annotations, outputDir, _, err := buildPrimaryPVCOutputAnnotations(outputName, requestedOutput, dataPVC)
+		if err != nil {
+			return "", "", err
+		}
+		return outputDir, strings.TrimSpace(annotations[workloadmeta.AnnotationResultPVC]), nil
+	}
+	if err := validateRunJobStorageConfig(options); err != nil {
+		return "", "", err
+	}
+	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(resolveRunJobOptions(options))
+	if err != nil {
+		return "", "", err
+	}
+	if requestedOutput == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
+		requestedOutput = defaultRunOutputPath(outputName)
+	}
+	annotations, outputDir, _, err := buildRunJobOutputAnnotations(outputName, requestedOutput, pvcMount, volumes, volumeMounts)
+	if err != nil {
+		return "", "", err
+	}
+	return outputDir, strings.TrimSpace(annotations[workloadmeta.AnnotationResultPVC]), nil
+}
+
+func isMetricsResumeRayJob(o unresolvedRunOptions) bool {
+	if normalized, err := runconfig.NormalizeEngine(o.engine); err == nil && normalized != "" {
+		return normalized == runconfig.EngineRayJob
+	}
+	if kindEngine, ok := directWorkloadKindAliases[strings.ToLower(strings.TrimSpace(o.workloadKind))]; ok && kindEngine != "" {
+		return kindEngine == directRunEngineRayJob
+	}
+	return o.workers > 1 || o.gpusPerWorkerExplicit || o.gpusPerWorker > 1 || len(o.runtimePip) > 0
 }
 
 func applyResumeOverrides(o *unresolvedRunOptions, ns, kubeContext, dryRun string) {

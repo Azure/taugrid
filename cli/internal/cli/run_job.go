@@ -875,14 +875,23 @@ func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobre
 		return nil, "", false, fmt.Errorf("storage.output %q: no PVC supplied by storage.data_pvc or storage.volumes/mounts; output cannot be retrieved by `tau run get`", output)
 	}
 	cleanOutput := path.Clean(output)
-	for _, mount := range mounted {
+	bestIdx := -1
+	bestLen := -1
+	for i, mount := range mounted {
 		base := path.Clean(mount.path)
-		if cleanOutput == base || strings.HasPrefix(cleanOutput, base+"/") {
-			return map[string]string{
-				workloadmeta.AnnotationResultPath: cleanOutput,
-				workloadmeta.AnnotationResultPVC:  mount.pvc,
-			}, cleanOutput, !mount.readOnly, nil
+		if cleanOutput == base || (base == "/" && strings.HasPrefix(cleanOutput, "/")) || strings.HasPrefix(cleanOutput, base+"/") {
+			if len(base) > bestLen {
+				bestIdx = i
+				bestLen = len(base)
+			}
 		}
+	}
+	if bestIdx >= 0 {
+		mount := mounted[bestIdx]
+		return map[string]string{
+			workloadmeta.AnnotationResultPath: cleanOutput,
+			workloadmeta.AnnotationResultPVC:  mount.pvc,
+		}, cleanOutput, !mount.readOnly, nil
 	}
 	paths := make([]string, 0, len(mounted))
 	for _, mount := range mounted {
