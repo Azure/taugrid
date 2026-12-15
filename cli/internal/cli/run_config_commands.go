@@ -17,7 +17,10 @@ import (
 )
 
 func newRunValidateCmd() *cobra.Command {
-	var configPath string
+	var (
+		configPath   string
+		envOverrides []string
+	)
 	cmd := &cobra.Command{
 		Use:   "validate [NAME]",
 		Short: "Validate a direct Tau run config without submitting",
@@ -27,9 +30,12 @@ This command covers direct tau run --config files. SDK-generated managed
 workflow manifests are intentionally outside this schema/reference path.`,
 		Example: `  tau run validate
   tau run validate train --config tau.yaml
-  tau run validate --config experiments/mc-rl/tau.yaml`,
+  tau run validate --config experiments/mc-rl/tau.yaml --env PUFFER_ENV=snake`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := parseRunEnvOverrides(envOverrides); err != nil {
+				return err
+			}
 			resolvedConfigPath, explicitConfig, err := discoverRunConfig(configPath)
 			if err != nil {
 				return err
@@ -40,7 +46,7 @@ workflow manifests are intentionally outside this schema/reference path.`,
 				}
 				return fmt.Errorf("no Tau run config found; create tau.yaml or pass --config")
 			}
-			cfg, targetOptions, configName, warnings, err := readRunConfig(resolvedConfigPath)
+			cfg, targetOptions, configName, warnings, err := readRunConfigWithEnv(resolvedConfigPath, envOverrides)
 			if err != nil {
 				return err
 			}
@@ -67,6 +73,7 @@ workflow manifests are intentionally outside this schema/reference path.`,
 		},
 	}
 	cmd.Flags().StringVarP(&configPath, "config", "c", "", "path to Tau experiment config (default: tau.yaml, tau.yml, or .tau.yaml)")
+	cmd.Flags().StringArrayVar(&envOverrides, "env", nil, "override or add a runtime.env KEY=VAL entry (repeatable; CLI wins over config)")
 	return cmd
 }
 

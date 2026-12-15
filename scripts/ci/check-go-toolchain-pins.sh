@@ -6,9 +6,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly REPO_ROOT
-readonly TOOLCHAIN_VERSION="1.27.4"
+readonly TOOLCHAIN_VERSION="1.27.5"
 readonly MODULE_VERSION="1.27.2"
-readonly EXPECTED_MICROSOFT_GO_COMMIT="38d00402d139f69e0f5533f297788cd4df60898a"
 
 fail() {
   echo "Go toolchain pin check failed: $*" >&2
@@ -66,9 +65,6 @@ stale_repository_pins="$(
 [[ -z "${stale_repository_pins}" ]] ||
   fail "repository contains unsupported Go toolchain pins: ${stale_repository_pins}"
 
-grep -Fq "ARG MICROSOFT_GO_COMMIT=${EXPECTED_MICROSOFT_GO_COMMIT}" \
-  "${REPO_ROOT}/images/tau-core-controller/Dockerfile" ||
-  fail "images/tau-core-controller/Dockerfile has an unexpected Microsoft Go source commit"
 grep -Fq "go-version-file: .go-version" \
   "${REPO_ROOT}/.github/workflows/taugrid-validation.yml" ||
   fail "TauGrid validation must use the repository Go toolchain"

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Azure/taugrid/cli/internal/storage"
+	"github.com/Azure/taugrid/core/envspec"
 	"github.com/Azure/taugrid/core/experiment"
 	"github.com/Azure/taugrid/core/runconfig"
 )
@@ -91,7 +92,11 @@ func discoverRunConfig(explicit string) (string, bool, error) {
 }
 
 func loadRunConfig(path string) (unresolvedRunOptions, string, error) {
-	_, options, name, warnings, err := readRunConfig(path)
+	return loadRunConfigWithEnv(path, nil)
+}
+
+func loadRunConfigWithEnv(path string, envOverrides []string) (unresolvedRunOptions, string, error) {
+	_, options, name, warnings, err := readRunConfigWithEnv(path, envOverrides)
 	if err != nil {
 		return unresolvedRunOptions{}, "", err
 	}
@@ -106,7 +111,19 @@ func emitConfigWarnings(w io.Writer, warnings []string) {
 }
 
 func readRunConfig(path string) (runconfig.Config, unresolvedRunOptions, string, []string, error) {
+	return readRunConfigWithEnv(path, nil)
+}
+
+func readRunConfigWithEnv(path string, envOverrides []string) (runconfig.Config, unresolvedRunOptions, string, []string, error) {
+	overrides, err := parseRunEnvOverrides(envOverrides)
+	if err != nil {
+		return runconfig.Config{}, unresolvedRunOptions{}, "", nil, err
+	}
 	cfg, warnings, err := runconfig.LoadWithDiagnostics(path)
+	if err != nil {
+		return runconfig.Config{}, unresolvedRunOptions{}, "", nil, err
+	}
+	cfg, err = mergeRunEnvOverrides(cfg, overrides)
 	if err != nil {
 		return runconfig.Config{}, unresolvedRunOptions{}, "", nil, err
 	}
@@ -118,14 +135,61 @@ func readRunConfig(path string) (runconfig.Config, unresolvedRunOptions, string,
 	if err != nil {
 		return runconfig.Config{}, unresolvedRunOptions{}, "", nil, err
 	}
-	opts.configHash, err = runConfigHash(cfg, path, opts.file)
+	opts.configHash, err = runConfigHash(cfg, path, opts.file, overrides)
 	if err != nil {
 		return runconfig.Config{}, unresolvedRunOptions{}, "", nil, fmt.Errorf("hash %s: %w", path, err)
 	}
 	return cfg, opts, firstNonEmpty(cfg.Run.Name, cfg.Name), warnings, nil
 }
 
-func runConfigHash(cfg runconfig.Config, path, manifestPath string) (string, error) {
+func parseRunEnvOverrides(raw []string) (map[string]string, error) {
+	overrides, err := parseEnvKV(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(overrides) == 0 {
+		return nil, nil
+	}
+	if _, err := envspec.Merge(envspec.FromMap(overrides)); err != nil {
+		return nil, fmt.Errorf("--env: %w", err)
+	}
+	return overrides, nil
+}
+
+func mergeRunEnvOverrides(cfg runconfig.Config, overrides map[string]string) (runconfig.Config, error) {
+	if len(overrides) == 0 {
+		return cfg, nil
+	}
+	merged := make(map[string]string, len(cfg.Runtime.Env)+len(overrides))
+	for key, value := range cfg.Runtime.Env {
+		merged[key] = value
+	}
+	for key, value := range overrides {
+		merged[key] = value
+	}
+	cfg.Runtime.Env = merged
+	if err := cfg.Runtime.ValidateEnvSecrets(); err != nil {
+		return runconfig.Config{}, err
+	}
+	if err := cfg.Runtime.ValidateEnvKV(); err != nil {
+		return runconfig.Config{}, err
+	}
+	if !cfg.LooksLikeManagedWorkflow() && strings.TrimSpace(cfg.Workflow.File) == "" {
+		if err := cfg.Runtime.ValidateReservedEnvKeys(cfg.Execution.AllowNCCLOverride); err != nil {
+			return runconfig.Config{}, err
+		}
+	} else {
+		if err := (runconfig.Runtime{Env: overrides}).ValidateReservedEnvKeys(true); err != nil {
+			return runconfig.Config{}, err
+		}
+	}
+	if err := runconfig.ValidateLiteralEnvPayloads(cfg.Runtime.Env); err != nil {
+		return runconfig.Config{}, err
+	}
+	return cfg, nil
+}
+
+func runConfigHash(cfg runconfig.Config, path, manifestPath string, envOverrides map[string]string) (string, error) {
 	if strings.TrimSpace(cfg.Workflow.File) != "" {
 		wrapperHash, err := cfg.Hash()
 		if err != nil {
@@ -141,7 +205,17 @@ func runConfigHash(cfg runconfig.Config, path, manifestPath string) (string, err
 		}{Wrapper: wrapperHash, Manifest: manifestHash})
 	}
 	if cfg.LooksLikeManagedWorkflow() {
-		return experiment.HashFile(path)
+		manifestHash, err := experiment.HashFile(path)
+		if err != nil {
+			return "", err
+		}
+		if len(envOverrides) == 0 {
+			return manifestHash, nil
+		}
+		return experiment.HashJSON(struct {
+			Manifest string            `json:"manifest"`
+			Env      map[string]string `json:"env"`
+		}{Manifest: manifestHash, Env: envOverrides})
 	}
 	return cfg.Hash()
 }
@@ -192,6 +266,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.workloadProfileSnapshot = configRelativePath(baseDir, c.Policy.WorkloadProfileSnapshot)
 	o.workloadPriorityClass = c.Policy.WorkloadPriorityClass
 	o.podPriorityClass = c.Policy.PodPriorityClass
+	o.podPreemptionPolicy = c.Policy.PodPreemptionPolicy
 	o.nodeSelectors = mapToKeyValueList(c.Policy.NodeSelector)
 	o.clearNodeSelector = c.Policy.ClearNodeSelector
 	o.explicitPolicyFields = map[string]bool{
@@ -254,6 +329,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.workerCPULimit = c.Compute.WorkerCPULimit
 	o.workerMemoryLimit = c.Compute.WorkerMemLimit
 	o.runtimePip = append([]string{}, c.Runtime.Pip...)
+	o.shmSize = c.Runtime.ShmSize
 	o.env = mapToKeyValueList(c.Runtime.Env)
 	o.envSecrets = mapToKeyValueList(c.Runtime.EnvSecret)
 	o.envKV = mapToKeyValueList(c.Runtime.EnvKV)
