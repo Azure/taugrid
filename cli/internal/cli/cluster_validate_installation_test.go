@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -186,7 +187,7 @@ func TestClusterValidateInstallationPrefersUmbrellaOverTaugridCore(t *testing.T)
 	}
 }
 
-func TestClusterValidateInstallationFallsBackToTaugridCoreWhenNoUmbrellaExists(t *testing.T) {
+func TestClusterValidateInstallationReportsUnsupportedStandaloneTaugridCore(t *testing.T) {
 	original := runHelmCommand
 	runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
 		switch {
@@ -194,10 +195,305 @@ func TestClusterValidateInstallationFallsBackToTaugridCoreWhenNoUmbrellaExists(t
 			_, _ = io.WriteString(errOut, "Error: release: not found\n")
 			return errors.New("exit status 1")
 		case len(args) > 0 && args[0] == "list":
-			_, _ = io.WriteString(out, `[{"name":"taugrid-portal","namespace":"tau","chart":"taugrid-core-0.4.10"}]`)
+			_, _ = io.WriteString(out, `[{"name":"taugrid-portal","namespace":"tau","chart":"taugrid-core-0.4.10","status":"deployed"}]`)
 			return nil
-		case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == "taugrid-portal":
+		default:
+			return errors.New("unexpected helm args: " + strings.Join(args, " "))
+		}
+	}
+	t.Cleanup(func() { runHelmCommand = original })
+	installFakeInstallationValidation(t)
+
+	waited := false
+	waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+		waited = true
+		return readyInstallationReport(), nil
+	}
+
+	out, err := runCluster(t, "validate", "installation")
+	if err == nil {
+		t.Fatalf("expected standalone taugrid-core to fail fast, got nil\n%s", out)
+	}
+	if waited {
+		t.Fatal("waitForTauGridInstallation must not run for standalone taugrid-core releases")
+	}
+	for _, part := range []string{"standalone taugrid-core", "not supported", "taugrid-portal (namespace: tau, chart: taugrid-core-0.4.10)"} {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("error = %q, missing %q", err.Error(), part)
+		}
+	}
+}
+
+func TestClusterValidateInstallationMatchesExactChartNameAndVersion(t *testing.T) {
+	t.Run("matchesHelmChart", func(t *testing.T) {
+		tests := []struct {
+			chart string
+			name  string
+			want  bool
+		}{
+			{chart: "taugrid-0.4.10", name: "taugrid", want: true},
+			{chart: "taugrid-v0.4.10", name: "taugrid", want: true},
+			{chart: "taugrid-0.4.10-rc.1+build.2", name: "taugrid", want: true},
+			{chart: "taugrid-monitoring-1.0.0", name: "taugrid", want: false},
+			{chart: "taugrid-core-0.4.10", name: "taugrid", want: false},
+			{chart: "taugrid-0.4", name: "taugrid", want: false},
+			{chart: "taugrid-core-0.4.10", name: "taugrid-core", want: true},
+			{chart: "taugrid-core-extra-0.4.10", name: "taugrid-core", want: false},
+			{chart: "tau-core-controller-0.4.10", name: "tau-core-controller", want: true},
+			{chart: "tau-core-controller-extra-0.4.10", name: "tau-core-controller", want: false},
+		}
+		for _, tc := range tests {
+			if got := matchesHelmChart(tc.chart, tc.name); got != tc.want {
+				t.Fatalf("matchesHelmChart(%q, %q) = %v, want %v", tc.chart, tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("unrelated taugrid-monitoring does not beat taugrid-core", func(t *testing.T) {
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values":
+				_, _ = io.WriteString(errOut, "Error: release: not found\n")
+				return errors.New("exit status 1")
+			case len(args) > 0 && args[0] == "list":
+				_, _ = io.WriteString(out, `[{"name":"monitoring","namespace":"obs","chart":"taugrid-monitoring-1.0.0","status":"deployed"},{"name":"taugrid-portal","namespace":"tau","chart":"taugrid-core-0.4.10","status":"deployed"}]`)
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		waited := false
+		waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+			waited = true
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err == nil {
+			t.Fatalf("expected standalone taugrid-core error, got nil\n%s", out)
+		}
+		if waited {
+			t.Fatal("must not validate unrelated taugrid-monitoring release")
+		}
+		if !strings.Contains(err.Error(), "standalone taugrid-core") || strings.Contains(err.Error(), "taugrid-monitoring-1.0.0") {
+			t.Fatalf("error = %q, want standalone taugrid-core rejection without taugrid-monitoring", err.Error())
+		}
+	})
+
+	t.Run("unrelated taugrid-monitoring does not make real umbrella ambiguous", func(t *testing.T) {
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(errOut, "Error: release: not found\n")
+				return errors.New("exit status 1")
+			case len(args) > 0 && args[0] == "list":
+				_, _ = io.WriteString(out, `[{"name":"monitoring","namespace":"obs","chart":"taugrid-monitoring-1.0.0","status":"deployed"},{"name":"taugrid-prod","namespace":"tau-platform","chart":"taugrid-0.4.10-rc.1","status":"deployed"}]`)
+				return nil
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == "taugrid-prod":
+				_, _ = io.WriteString(out, `{}`)
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		var got installationcheck.Options
+		waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+			got = opts
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err != nil {
+			t.Fatalf("validate installation errored: %v\n%s", err, out)
+		}
+		if got.Release != "taugrid-prod" || got.SystemNamespace != "tau-platform" {
+			t.Fatalf("validation target = %s/%s, want tau-platform/taugrid-prod", got.SystemNamespace, got.Release)
+		}
+	})
+}
+
+func TestClusterValidateInstallationPaginatesAllHelmListPages(t *testing.T) {
+	helmFlagValue := func(args []string, flag string) string {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == flag {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+
+	t.Run("detects ambiguity across pages", func(t *testing.T) {
+		originalPageSize := helmListPageSize
+		helmListPageSize = 2
+		t.Cleanup(func() { helmListPageSize = originalPageSize })
+
+		original := runHelmCommand
+		var offsets []string
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values":
+				_, _ = io.WriteString(errOut, "Error: release: not found\n")
+				return errors.New("exit status 1")
+			case len(args) > 0 && args[0] == "list":
+				if gotMax := helmFlagValue(args, "--max"); gotMax != strconv.Itoa(2) {
+					return errors.New("unexpected --max: " + gotMax)
+				}
+				offset := helmFlagValue(args, "--offset")
+				offsets = append(offsets, offset)
+				switch offset {
+				case "0":
+					_, _ = io.WriteString(out, `[{"name":"grid-a","namespace":"ns-a","chart":"taugrid-0.4.10","status":"deployed"},{"name":"other","namespace":"default","chart":"nginx-1.0.0","status":"deployed"}]`)
+				case "2":
+					_, _ = io.WriteString(out, `[{"name":"grid-b","namespace":"ns-b","chart":"taugrid-0.4.10","status":"deployed"}]`)
+				default:
+					return errors.New("unexpected --offset: " + offset)
+				}
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		waited := false
+		waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+			waited = true
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err == nil {
+			t.Fatalf("expected ambiguity error across pages, got nil\n%s", out)
+		}
+		if waited {
+			t.Fatal("must not validate when second page contains another TauGrid release")
+		}
+		if !slices.Equal(offsets, []string{"0", "2"}) {
+			t.Fatalf("offsets = %v, want [0 2]", offsets)
+		}
+		for _, part := range []string{"multiple TauGrid releases were detected", "grid-a (namespace: ns-a, chart: taugrid-0.4.10)", "grid-b (namespace: ns-b, chart: taugrid-0.4.10)"} {
+			if !strings.Contains(err.Error(), part) {
+				t.Fatalf("error = %q, missing %q", err.Error(), part)
+			}
+		}
+	})
+
+	t.Run("discovers unique release on later page", func(t *testing.T) {
+		originalPageSize := helmListPageSize
+		helmListPageSize = 2
+		t.Cleanup(func() { helmListPageSize = originalPageSize })
+
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(errOut, "Error: release: not found\n")
+				return errors.New("exit status 1")
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == "grid-later":
+				_, _ = io.WriteString(out, `{}`)
+				return nil
+			case len(args) > 0 && args[0] == "list":
+				switch helmFlagValue(args, "--offset") {
+				case "0":
+					_, _ = io.WriteString(out, `[{"name":"a","namespace":"default","chart":"nginx-1.0.0","status":"deployed"},{"name":"b","namespace":"default","chart":"nginx-1.0.0","status":"deployed"}]`)
+				case "2":
+					_, _ = io.WriteString(out, `[{"name":"grid-later","namespace":"tau-later","chart":"taugrid-0.4.10","status":"deployed"}]`)
+				default:
+					return errors.New("unexpected --offset")
+				}
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		var got installationcheck.Options
+		waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+			got = opts
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err != nil {
+			t.Fatalf("validate installation errored: %v\n%s", err, out)
+		}
+		if got.Release != "grid-later" || got.SystemNamespace != "tau-later" {
+			t.Fatalf("validation target = %s/%s, want tau-later/grid-later", got.SystemNamespace, got.Release)
+		}
+	})
+
+	t.Run("does not select from partial list when later page fails", func(t *testing.T) {
+		originalPageSize := helmListPageSize
+		helmListPageSize = 2
+		t.Cleanup(func() { helmListPageSize = originalPageSize })
+
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values":
+				_, _ = io.WriteString(errOut, "Error: release: not found\n")
+				return errors.New("exit status 1")
+			case len(args) > 0 && args[0] == "list":
+				switch helmFlagValue(args, "--offset") {
+				case "0":
+					_, _ = io.WriteString(out, `[{"name":"grid-a","namespace":"ns-a","chart":"taugrid-0.4.10","status":"deployed"},{"name":"other","namespace":"default","chart":"nginx-1.0.0","status":"deployed"}]`)
+					return nil
+				case "2":
+					return errors.New("page 2 timeout")
+				default:
+					return errors.New("unexpected --offset")
+				}
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		waited := false
+		waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+			waited = true
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err == nil {
+			t.Fatalf("expected error on partial page failure, got nil\n%s", out)
+		}
+		if waited {
+			t.Fatal("must not select release from partial list when a later page fails")
+		}
+		if !strings.Contains(err.Error(), "page 2 timeout") {
+			t.Fatalf("error = %q, missing page 2 failure detail", err.Error())
+		}
+	})
+}
+
+func TestClusterValidateInstallationIgnoresUninstalledReleaseHistory(t *testing.T) {
+	var listArgs []string
+	original := runHelmCommand
+	runHelmCommand = func(_ context.Context, _ io.Reader, out, errOut io.Writer, args []string) error {
+		switch {
+		case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+			_, _ = io.WriteString(errOut, "Error: release: not found\n")
+			return errors.New("exit status 1")
+		case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == "taugrid-prod":
 			_, _ = io.WriteString(out, `{}`)
+			return nil
+		case len(args) > 0 && args[0] == "list":
+			listArgs = append([]string(nil), args...)
+			_, _ = io.WriteString(out, `[{"name":"taugrid","namespace":"tau-system","chart":"taugrid-0.4.8","status":"uninstalled"},{"name":"taugrid-old","namespace":"tau-old","chart":"taugrid-0.4.9","status":"uninstalled"},{"name":"taugrid-removing","namespace":"tau-rm","chart":"taugrid-0.4.9","status":"uninstalling"},{"name":"taugrid-superseded","namespace":"tau-sup","chart":"taugrid-0.4.9","status":"superseded"},{"name":"taugrid-prod","namespace":"tau-platform","chart":"taugrid-0.4.10","status":"deployed"}]`)
 			return nil
 		default:
 			return errors.New("unexpected helm args: " + strings.Join(args, " "))
@@ -216,8 +512,13 @@ func TestClusterValidateInstallationFallsBackToTaugridCoreWhenNoUmbrellaExists(t
 	if err != nil {
 		t.Fatalf("validate installation errored: %v\n%s", err, out)
 	}
-	if got.Release != "taugrid-portal" || got.SystemNamespace != "tau" {
-		t.Fatalf("validation target = %s/%s, want tau/taugrid-portal", got.SystemNamespace, got.Release)
+	for _, wantFlag := range []string{"--deployed", "--failed", "--pending"} {
+		if !slices.Contains(listArgs, wantFlag) {
+			t.Fatalf("helm list args %v missing %s", listArgs, wantFlag)
+		}
+	}
+	if got.Release != "taugrid-prod" || got.SystemNamespace != "tau-platform" {
+		t.Fatalf("validation target = %s/%s, want tau-platform/taugrid-prod", got.SystemNamespace, got.Release)
 	}
 }
 

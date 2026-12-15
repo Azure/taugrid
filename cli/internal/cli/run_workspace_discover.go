@@ -19,7 +19,7 @@ import (
 
 func discoverPrimaryWorkspace(cmd *cobra.Command, kubeContext string) (tauworkspace.Workspace, error) {
 	r := kube.New(kubeContext)
-	systemNamespace := systemNamespaceFromCommand(cmd)
+	systemNamespace := systemNamespaceFromCommandForContext(cmd, kubeContext)
 	var namedFallbacks []tauworkspace.Workspace
 
 	for _, name := range namedWorkspaceCandidates() {

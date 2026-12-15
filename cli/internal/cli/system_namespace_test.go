@@ -10,13 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/Azure/taugrid/cli/internal/clusteraccess"
 	"github.com/Azure/taugrid/cli/internal/reposcaffold"
@@ -77,36 +77,44 @@ func TestSystemNamespaceFromCommandPrefersExplicitFlag(t *testing.T) {
 	}
 }
 
-type systemNamespaceDiscoveryResponse struct {
-	output string
-	err    error
+func systemNamespaceTestDescriptor(workspaceName, contextName, systemNamespace string) workspaceconnection.Descriptor {
+	descriptor := assignmentCommandDescriptor(workspaceName, contextName)
+	descriptor.Cluster.SystemNamespace = systemNamespace
+	return descriptor
 }
 
-type systemNamespaceDiscoveryRunner struct {
-	responses map[string]systemNamespaceDiscoveryResponse
-	calls     []string
-}
-
-func (r *systemNamespaceDiscoveryRunner) Raw(_ context.Context, args []string, _ []byte) (string, error) {
-	key := strings.Join(args, " ")
-	r.calls = append(r.calls, key)
-	resp, ok := r.responses[key]
-	if !ok {
-		return "", fmt.Errorf("unexpected kubectl args: %s", key)
+func writeRepositoryConnectionDescriptor(t *testing.T, root string, descriptor workspaceconnection.Descriptor) {
+	t.Helper()
+	path := filepath.Join(root, workspaceconnection.DescriptorRelativePath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	return resp.output, resp.err
+	raw, err := yaml.Marshal(descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newWorkspaceDiscoveryScriptedRunner(output string, err error) *scriptedRawRunner {
+	return &scriptedRawRunner{
+		steps: map[string][]scriptedRawResponse{
+			fakeRawKey("get", "workspaces.tau.azure.com", "--all-namespaces", "-o", "json"): {
+				{out: output, err: err},
+			},
+		},
+	}
 }
 
 func TestDiscoverSystemWorkspacesFindsSingleNonDefaultNamespace(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv(systemNamespaceEnvironment, "")
-	runner := &systemNamespaceDiscoveryRunner{
-		responses: map[string]systemNamespaceDiscoveryResponse{
-			"get workspaces.tau.azure.com --all-namespaces -o json": {
-				output: `{"items":[{"metadata":{"name":"alpha","namespace":"tau-platform"}},{"metadata":{"name":"beta","namespace":"tau-platform"}}]}`,
-			},
-		},
-	}
+	runner := newWorkspaceDiscoveryScriptedRunner(
+		`{"items":[{"metadata":{"name":"alpha","namespace":"tau-platform"}},{"metadata":{"name":"beta","namespace":"tau-platform"}}]}`,
+		nil,
+	)
 
 	cmd := discoverCmd()
 	var errOut bytes.Buffer
@@ -126,13 +134,10 @@ func TestDiscoverSystemWorkspacesFindsSingleNonDefaultNamespace(t *testing.T) {
 func TestDiscoverSystemWorkspacesFailsClosedOnMultipleNamespaces(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv(systemNamespaceEnvironment, "")
-	runner := &systemNamespaceDiscoveryRunner{
-		responses: map[string]systemNamespaceDiscoveryResponse{
-			"get workspaces.tau.azure.com --all-namespaces -o json": {
-				output: `{"items":[{"metadata":{"name":"alpha","namespace":"tau-b"}},{"metadata":{"name":"beta","namespace":"tau-a"}}]}`,
-			},
-		},
-	}
+	runner := newWorkspaceDiscoveryScriptedRunner(
+		`{"items":[{"metadata":{"name":"alpha","namespace":"tau-b"}},{"metadata":{"name":"beta","namespace":"tau-a"}}]}`,
+		nil,
+	)
 
 	_, _, err := discoverSystemWorkspaces(discoverCmd(), runner, "aks-flex", "tau-system")
 	if err == nil || !strings.Contains(err.Error(), "tau-a, tau-b") || !strings.Contains(err.Error(), "--system-namespace") {
@@ -144,11 +149,7 @@ func TestDiscoverSystemWorkspacesHandlesEmptyClusterAndForbiddenAllNamespaces(t 
 	t.Run("empty cluster", func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		t.Setenv(systemNamespaceEnvironment, "")
-		runner := &systemNamespaceDiscoveryRunner{
-			responses: map[string]systemNamespaceDiscoveryResponse{
-				"get workspaces.tau.azure.com --all-namespaces -o json": {output: `{"items":[]}`},
-			},
-		}
+		runner := newWorkspaceDiscoveryScriptedRunner(`{"items":[]}`, nil)
 		gotNS, gotList, err := discoverSystemWorkspaces(discoverCmd(), runner, "aks-flex", "tau-system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -161,13 +162,10 @@ func TestDiscoverSystemWorkspacesHandlesEmptyClusterAndForbiddenAllNamespaces(t 
 	t.Run("forbidden all-namespaces list", func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		t.Setenv(systemNamespaceEnvironment, "")
-		runner := &systemNamespaceDiscoveryRunner{
-			responses: map[string]systemNamespaceDiscoveryResponse{
-				"get workspaces.tau.azure.com --all-namespaces -o json": {
-					err: errors.New("Error from server (Forbidden): workspaces.tau.azure.com is forbidden"),
-				},
-			},
-		}
+		runner := newWorkspaceDiscoveryScriptedRunner(
+			"",
+			errors.New("Error from server (Forbidden): workspaces.tau.azure.com is forbidden"),
+		)
 		gotNS, gotList, err := discoverSystemWorkspaces(discoverCmd(), runner, "aks-flex", "tau-system")
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -179,14 +177,11 @@ func TestDiscoverSystemWorkspacesHandlesEmptyClusterAndForbiddenAllNamespaces(t 
 }
 
 func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
-	newRunner := func() *systemNamespaceDiscoveryRunner {
-		return &systemNamespaceDiscoveryRunner{
-			responses: map[string]systemNamespaceDiscoveryResponse{
-				"get workspaces.tau.azure.com --all-namespaces -o json": {
-					output: `{"items":[{"metadata":{"name":"alpha","namespace":"tau-platform"}}]}`,
-				},
-			},
-		}
+	newRunner := func() *scriptedRawRunner {
+		return newWorkspaceDiscoveryScriptedRunner(
+			`{"items":[{"metadata":{"name":"alpha","namespace":"tau-platform"}}]}`,
+			nil,
+		)
 	}
 
 	t.Run("unpinned default allows discovery", func(t *testing.T) {
@@ -197,7 +192,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 		runner := newRunner()
 		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
 		if err != nil || gotNS != "tau-platform" || len(runner.calls) != 1 {
-			t.Fatalf("got (%q, %v, calls=%v), want discovery of tau-platform", gotNS, err, runner.calls)
+			t.Fatalf("got (%q, %v, calls=%v), want discovery of tau-platform", gotNS, err, runner.joinedCalls())
 		}
 	})
 
@@ -212,7 +207,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 		runner := newRunner()
 		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
 		if err != nil || gotNS != "" || len(runner.calls) != 0 {
-			t.Fatalf("explicit --system-namespace must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
+			t.Fatalf("explicit --system-namespace must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.joinedCalls())
 		}
 	})
 
@@ -229,7 +224,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 		runner := newRunner()
 		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
 		if err != nil || gotNS != "" || len(runner.calls) != 0 {
-			t.Fatalf("explicit deprecated --namespace alias must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
+			t.Fatalf("explicit deprecated --namespace alias must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.joinedCalls())
 		}
 	})
 
@@ -241,78 +236,35 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 		runner := newRunner()
 		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
 		if err != nil || gotNS != "" || len(runner.calls) != 0 {
-			t.Fatalf("TAU_SYSTEM_NAMESPACE must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
+			t.Fatalf("TAU_SYSTEM_NAMESPACE must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.joinedCalls())
 		}
 	})
 
-	t.Run("repository descriptor systemNamespace override disables discovery", func(t *testing.T) {
-		root := t.TempDir()
-		if out, err := exec.Command("git", "-C", root, "init", "--quiet").CombinedOutput(); err != nil {
-			t.Fatalf("git init: %v\n%s", err, out)
-		}
-		path := filepath.Join(root, "tau", "workspace.connection.yaml")
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		body := "schema: tau.workspace.connection.v1\n" +
-			"workspace: research\n" +
-			"cluster:\n" +
-			"  contextName: aks-flex\n" +
-			"  systemNamespace: tau-system\n" +
-			"access:\n" +
-			"  method: kubeconfig\n" +
-			"authorization:\n" +
-			"  mode: cluster-wide\n" +
-			"requirements:\n" +
-			"  minTauVersion: 0.3.0\n" +
-			"network:\n" +
-			"  privateCluster: false\n"
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Chdir(root)
-		t.Setenv(systemNamespaceEnvironment, "")
-		cmd := discoverCmd()
-		cmd.Flags().String("system-namespace", tauworkspace.SystemNamespace, systemNamespaceHelp())
-		runner := newRunner()
-		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
-		if err != nil || gotNS != "" || len(runner.calls) != 0 {
-			t.Fatalf("descriptor cluster.systemNamespace must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
-		}
-	})
-
-	t.Run("repository descriptor default systemNamespace disables discovery", func(t *testing.T) {
-		root := t.TempDir()
-		if out, err := exec.Command("git", "-C", root, "init", "--quiet").CombinedOutput(); err != nil {
-			t.Fatalf("git init: %v\n%s", err, out)
-		}
-		path := filepath.Join(root, "tau", "workspace.connection.yaml")
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		body := "schema: tau.workspace.connection.v1\n" +
-			"workspace: research\n" +
-			"cluster:\n" +
-			"  contextName: aks-flex\n" +
-			"access:\n" +
-			"  method: kubeconfig\n" +
-			"authorization:\n" +
-			"  mode: cluster-wide\n" +
-			"requirements:\n" +
-			"  minTauVersion: 0.3.0\n" +
-			"network:\n" +
-			"  privateCluster: false\n"
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Chdir(root)
-		t.Setenv(systemNamespaceEnvironment, "")
-		cmd := discoverCmd()
-		cmd.Flags().String("system-namespace", tauworkspace.SystemNamespace, systemNamespaceHelp())
-		runner := newRunner()
-		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
-		if err != nil || gotNS != "" || len(runner.calls) != 0 {
-			t.Fatalf("descriptor without explicit systemNamespace must still disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
+	t.Run("repository descriptor disables discovery", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			systemNamespace string
+		}{
+			{name: "explicit systemNamespace", systemNamespace: tauworkspace.SystemNamespace},
+			{name: "defaulted systemNamespace", systemNamespace: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := initWorkspaceConnectionRepo(t)
+				writeRepositoryConnectionDescriptor(
+					t,
+					root,
+					systemNamespaceTestDescriptor("research", "aks-flex", tc.systemNamespace),
+				)
+				t.Chdir(root)
+				t.Setenv(systemNamespaceEnvironment, "")
+				cmd := discoverCmd()
+				cmd.Flags().String("system-namespace", tauworkspace.SystemNamespace, systemNamespaceHelp())
+				runner := newRunner()
+				gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
+				if err != nil || gotNS != "" || len(runner.calls) != 0 {
+					t.Fatalf("repository descriptor (%s) must disable auto-discovery, got (%q, %v, calls=%v)", tc.name, gotNS, err, runner.joinedCalls())
+				}
+			})
 		}
 	})
 
@@ -323,10 +275,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 				name = "defaulted"
 			}
 			t.Run(name, func(t *testing.T) {
-				root := t.TempDir()
-				if out, err := exec.Command("git", "-C", root, "init", "--quiet").CombinedOutput(); err != nil {
-					t.Fatalf("git init: %v\n%s", err, out)
-				}
+				root := initWorkspaceConnectionRepo(t)
 				configDir := filepath.Join(t.TempDir(), "tau-config")
 				t.Setenv("TAU_CONFIG_DIR", configDir)
 				t.Setenv(systemNamespaceEnvironment, "")
@@ -334,22 +283,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				descriptor := workspaceconnection.Descriptor{
-					Schema:    workspaceconnection.DescriptorSchema,
-					Workspace: "research",
-					Cluster: workspaceconnection.ClusterDescriptor{
-						ContextName:     "aks-flex",
-						SystemNamespace: assignedSystemNS,
-					},
-					Access: workspaceconnection.AccessDescriptor{
-						Method: workspaceconnection.AccessMethodKubeconfig,
-					},
-					Authorization: workspaceconnection.AuthorizationDescriptor{
-						Mode: workspaceconnection.AuthorizationModeClusterWide,
-					},
-					Requirements: workspaceconnection.RequirementsDescriptor{MinTauVersion: "0.3.0"},
-					Network:      workspaceconnection.NetworkDescriptor{PrivateCluster: false},
-				}
+				descriptor := systemNamespaceTestDescriptor("research", "aks-flex", assignedSystemNS)
 				if _, _, err := workspaceconnection.SaveAssignment(
 					configDir,
 					target.Scope,
@@ -367,7 +301,7 @@ func TestDiscoverSystemWorkspacesRespectsPins(t *testing.T) {
 				runner := newRunner()
 				gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
 				if err != nil || gotNS != "" || len(runner.calls) != 0 {
-					t.Fatalf("local workspace assignment must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.calls)
+					t.Fatalf("local workspace assignment must disable auto-discovery, got (%q, %v, calls=%v)", gotNS, err, runner.joinedCalls())
 				}
 			})
 		}
@@ -679,10 +613,7 @@ func seedLocalAssignmentWithFreshCache(
 	workspaceName, contextName, systemNamespace, workspaceUID, targetNamespace string,
 ) string {
 	t.Helper()
-	root := t.TempDir()
-	if out, err := exec.Command("git", "-C", root, "init", "--quiet").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v\n%s", err, out)
-	}
+	root := initWorkspaceConnectionRepo(t)
 	configDir := filepath.Join(t.TempDir(), "tau-config")
 	kubeconfigPath := filepath.Join(t.TempDir(), "source-kubeconfig.yaml")
 	kubeconfig := fmt.Sprintf(`apiVersion: v1
@@ -714,22 +645,7 @@ users:
 	if err != nil {
 		t.Fatal(err)
 	}
-	descriptor := workspaceconnection.Descriptor{
-		Schema:    workspaceconnection.DescriptorSchema,
-		Workspace: workspaceName,
-		Cluster: workspaceconnection.ClusterDescriptor{
-			ContextName:     contextName,
-			SystemNamespace: systemNamespace,
-		},
-		Access: workspaceconnection.AccessDescriptor{
-			Method: workspaceconnection.AccessMethodKubeconfig,
-		},
-		Authorization: workspaceconnection.AuthorizationDescriptor{
-			Mode: workspaceconnection.AuthorizationModeClusterWide,
-		},
-		Requirements: workspaceconnection.RequirementsDescriptor{MinTauVersion: "0.3.0"},
-		Network:      workspaceconnection.NetworkDescriptor{PrivateCluster: false},
-	}
+	descriptor := systemNamespaceTestDescriptor(workspaceName, contextName, systemNamespace)
 	now := time.Now().UTC()
 	if _, _, err := workspaceconnection.SaveAssignment(
 		configDir,
@@ -1021,4 +937,171 @@ esac
 			t.Fatalf("AKS opts.SystemNamespace = %q, want tau-platform", aksOpts.SystemNamespace)
 		}
 	})
+}
+
+func TestSystemNamespaceFromCommandIgnoresAssignmentForOtherContext(t *testing.T) {
+	seedLocalAssignmentWithFreshCache(
+		t,
+		"research",
+		"aks-flex",
+		"tau-custom-a",
+		"uid-assigned",
+		"research-assigned",
+	)
+
+	newCmd := func(args ...string) *cobra.Command {
+		cmd := &cobra.Command{Use: "test"}
+		cmd.Flags().String("context", "", kubeContextHelp())
+		cmd.Flags().String("system-namespace", defaultSystemNamespace(), systemNamespaceHelp())
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+
+	if got := systemNamespaceFromCommand(newCmd()); got != "tau-custom-a" {
+		t.Fatalf("default context namespace = %q, want tau-custom-a", got)
+	}
+	if got := systemNamespaceFromCommand(newCmd("--context", "aks-flex")); got != "tau-custom-a" {
+		t.Fatalf("matching context namespace = %q, want tau-custom-a", got)
+	}
+	if got := systemNamespaceFromCommand(newCmd("--context", "aks-other")); got != tauworkspace.SystemNamespace {
+		t.Fatalf("other context namespace = %q, want %s", got, tauworkspace.SystemNamespace)
+	}
+	if got := systemNamespaceFromCommand(newCmd("--context", "aks-other", "--system-namespace", "tau-explicit")); got != "tau-explicit" {
+		t.Fatalf("explicit flag with other context = %q, want tau-explicit", got)
+	}
+	if got := systemNamespaceFromCommand(newCmd("--context", "aks-flex", "--system-namespace", "tau-explicit")); got != "tau-explicit" {
+		t.Fatalf("explicit flag with matching context = %q, want tau-explicit", got)
+	}
+}
+
+func TestWorkspaceListAutoDiscoversSystemNamespaceAfterContextSwitch(t *testing.T) {
+	seedLocalAssignmentWithFreshCache(
+		t,
+		"research",
+		"aks-flex",
+		"tau-custom-a",
+		"uid-assigned",
+		"research-assigned",
+	)
+	logPath := fakeKubectl(t, `
+case "$*" in
+  *"--context aks-other -n tau-system get workspaces.tau.azure.com -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[]}'
+    exit 0;;
+  *"--context aks-other get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"other-ws","namespace":"tau-platform-b","generation":1},"spec":{"target":{"namespace":"other-ns"},"queue":"other-q"},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"other-ns"},"queue":{"localQueue":"other-q"}}}]}'
+    exit 0;;
+  *"--context aks-other -n tau-explicit get workspaces.tau.azure.com -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[]}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+
+	cmd := NewRoot()
+	var out, errOut bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{"workspace", "list", "--context", "aks-other"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("workspace list after context switch failed: %v\nstderr:\n%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "other-ws") {
+		t.Fatalf("workspace list stdout missing discovered workspace:\n%s", out.String())
+	}
+	if !strings.Contains(errOut.String(), `note: discovered TauGrid system namespace "tau-platform-b"`) {
+		t.Fatalf("workspace list stderr missing discovery note:\n%s", errOut.String())
+	}
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(calls), "tau-custom-a") {
+		t.Fatalf("workspace list on aks-other must not query aks-flex system namespace:\n%s", calls)
+	}
+
+	if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	explicitCmd := NewRoot()
+	var explicitOut, explicitErr bytes.Buffer
+	explicitCmd.SetOut(&explicitOut)
+	explicitCmd.SetErr(&explicitErr)
+	explicitCmd.SetArgs([]string{"workspace", "list", "--context", "aks-other", "--system-namespace", "tau-explicit"})
+	if err := explicitCmd.Execute(); err != nil {
+		t.Fatalf("explicit workspace list failed: %v\nstderr:\n%s", err, explicitErr.String())
+	}
+	if !strings.Contains(explicitOut.String(), "no workspaces found") {
+		t.Fatalf("explicit workspace list output = %q, want no workspaces found", explicitOut.String())
+	}
+	calls, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(calls), "--all-namespaces") {
+		t.Fatalf("explicit --system-namespace must remain authoritative:\n%s", calls)
+	}
+}
+
+func TestRunLogsWithWorkspaceUsesDiscoveredSystemNamespaceForOffloadedLogs(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("TAU_CONTEXT", "")
+	t.Setenv("KUBECONFIG", "")
+	t.Setenv(systemNamespaceEnvironment, "")
+
+	configMap := strings.ReplaceAll(
+		loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`),
+		"custom-system",
+		"tau-platform",
+	)
+	logPath := fakeKubectl(t, `
+case "$*" in
+  "--context worker -n tau-system get workspaces.tau.azure.com research -o json")
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  "--context worker get workspaces.tau.azure.com --all-namespaces -o json")
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research","namespace":"tau-platform","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;
+  "--context worker -n research-ns get job train -o json")
+    echo 'jobs.batch "train" not found' >&2
+    exit 1;;
+  "--context worker -n research-ns get rayjob train -o json")
+    printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
+  "--context worker -n research-ns get workloads.kueue.x-k8s.io "*)
+    printf '%s' '{"items":[]}' ;;
+  "--context worker -n research-ns "*status.jobId*)
+    printf '%s' 'driver' ;;
+  "--context worker -n research-ns "*status.rayClusterName*)
+    printf '%s' 'train-cluster' ;;
+  "--context worker -n research-ns get pods "*)
+    printf '' ;;
+  "--context worker -n tau-platform get configmap tau-log-connection -o json")
+    printf '%s' '`+configMap+`' ;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 3 ;;
+esac
+`)
+
+	cmd := NewRoot()
+	cmd.SetOut(&bytes.Buffer{})
+	var errOut bytes.Buffer
+	cmd.SetErr(&errOut)
+	cmd.SetArgs([]string{"run", "logs", "train", "--workspace", "research", "--context", "worker"})
+	err := cmd.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
+		t.Fatalf("expected discovered ConfigMap endpoint validation, got %v\nstderr:\n%s", err, errOut.String())
+	}
+	raw, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	calls := string(raw)
+	want := "--context worker -n tau-platform get configmap tau-log-connection -o json"
+	if strings.Count(calls, want) != 1 || strings.Contains(calls, "-n tau-system get configmap tau-log-connection") {
+		t.Fatalf("expected ConfigMap read from discovered system namespace %q:\n%s", want, calls)
+	}
 }

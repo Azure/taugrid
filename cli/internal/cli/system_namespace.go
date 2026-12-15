@@ -39,7 +39,31 @@ func projectNameFromCommand(cmd *cobra.Command) string {
 	return ""
 }
 
+func selectedContextFromCommand(cmd *cobra.Command) string {
+	if cmd == nil {
+		return ""
+	}
+	for _, name := range []string{"context", "kube-context", "aks-cluster"} {
+		if flag := cmd.Flag(name); flag != nil {
+			if value := strings.TrimSpace(flag.Value.String()); value != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func workspaceConnectionMatchesContext(discovery workspaceconnection.Discovery, kubeContext string) bool {
+	descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName)
+	kubeContext = strings.TrimSpace(kubeContext)
+	return descriptorContext == "" || kubeContext == "" || kubeContext == descriptorContext
+}
+
 func systemNamespaceFromCommand(cmd *cobra.Command) string {
+	return systemNamespaceFromCommandForContext(cmd, selectedContextFromCommand(cmd))
+}
+
+func systemNamespaceFromCommandForContext(cmd *cobra.Command, kubeContext string) string {
 	if cmd != nil {
 		if flag := cmd.Flag("system-namespace"); flag != nil {
 			if namespace := strings.TrimSpace(flag.Value.String()); flag.Changed && namespace != "" {
@@ -47,8 +71,10 @@ func systemNamespaceFromCommand(cmd *cobra.Command) string {
 			}
 		}
 	}
+	effectiveContext := firstNonEmpty(kubeContext, selectedContextFromCommand(cmd))
 	if workingDirectory, err := os.Getwd(); err == nil {
-		if _, discovery, _, err := effectiveWorkspaceConnection(workingDirectory, projectNameFromCommand(cmd)); err == nil {
+		if _, discovery, _, err := effectiveWorkspaceConnection(workingDirectory, projectNameFromCommand(cmd)); err == nil &&
+			workspaceConnectionMatchesContext(discovery, effectiveContext) {
 			return discovery.Descriptor.ResolvedSystemNamespace()
 		}
 	}
@@ -69,7 +95,7 @@ func systemNamespaceForConnection(cmd *cobra.Command, connection workspaceconnec
 	if namespace := strings.TrimSpace(connection.SystemNamespace); namespace != "" {
 		return namespace
 	}
-	return systemNamespaceFromCommand(cmd)
+	return systemNamespaceFromCommandForContext(cmd, connection.ContextName)
 }
 
 func resolveSystemNamespaceAlias(cmd *cobra.Command, systemNamespace, legacyFlag, legacyNamespace string) (string, error) {
@@ -98,16 +124,7 @@ func repositoryConnectionPinsSystemNamespace(cmd *cobra.Command, kubeContext str
 	if err != nil {
 		return false
 	}
-	descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName)
-	kubeContext = strings.TrimSpace(kubeContext)
-	if descriptorContext != "" && kubeContext != "" && kubeContext != descriptorContext && cmd != nil {
-		for _, name := range []string{"context", "kube-context", "aks-cluster"} {
-			if flag := cmd.Flag(name); flag != nil && flag.Changed {
-				return false
-			}
-		}
-	}
-	return true
+	return workspaceConnectionMatchesContext(discovery, firstNonEmpty(kubeContext, selectedContextFromCommand(cmd)))
 }
 
 func discoverSystemWorkspaces(cmd *cobra.Command, r kubeRawRunner, kubeContext, namespace string) (string, tauworkspace.WorkspaceList, error) {

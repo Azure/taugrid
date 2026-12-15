@@ -53,7 +53,7 @@ func (f *runLifecycleConnectionFlags) resolve(cmd *cobra.Command) (string, strin
 }
 
 func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, underlying runConnectionEnsurer) (string, string, func(), error) {
-	f.systemNamespace = systemNamespaceFromCommand(cmd)
+	f.systemNamespace = systemNamespaceFromCommandForContext(cmd, f.kubeContext)
 	var activeConnection workspaceconnection.ActiveConnection
 	ensurer := &observedRunConnectionEnsurer{
 		underlying: underlying,
@@ -88,6 +88,9 @@ func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, und
 			}
 			if err := validateFetchedLifecycleWorkspace(cmd, workspaceStatus, activeConnection); err != nil {
 				return tauworkspace.Workspace{}, err
+			}
+			if resolvedSystemNamespace := strings.TrimSpace(workspaceStatus.Metadata.Namespace); resolvedSystemNamespace != "" {
+				f.systemNamespace = resolvedSystemNamespace
 			}
 			return workspaceStatus, nil
 		},
@@ -217,7 +220,7 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 		return resolvedContext, resolvedNamespace, restore, nil
 	}
 
-	workspaceStatus, err := fetch(cmd, resolvedContext, systemNamespaceFromCommand(cmd), workspaceName)
+	workspaceStatus, err := fetch(cmd, resolvedContext, systemNamespaceFromCommandForContext(cmd, resolvedContext), workspaceName)
 	if err != nil {
 		restore()
 		return "", "", nil, err
@@ -773,7 +776,7 @@ func resolveRunLifecycleConnectionFromSource(
 			placement, err := fetchLifecycleWorkspacePlacement(
 				cmd,
 				kubeContext,
-				systemNamespaceFromCommand(cmd),
+				systemNamespaceFromCommandForContext(cmd, kubeContext),
 				workspaceName,
 				workspaceconnection.ActiveConnection{Workspace: workspaceName, ContextName: kubeContext},
 			)

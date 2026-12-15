@@ -334,10 +334,11 @@ func (h resumeCommandHooks) workspace(
 	cmd *cobra.Command,
 	kubeContext, name string,
 ) (tauworkspace.Workspace, error) {
+	systemNamespace := systemNamespaceFromCommandForContext(cmd, kubeContext)
 	if h.fetchWorkspace != nil {
-		return h.fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+		return h.fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 	}
-	return fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+	return fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 }
 
 func (h resumeCommandHooks) delete(
