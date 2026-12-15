@@ -1105,3 +1105,189 @@ esac
 		t.Fatalf("expected ConfigMap read from discovered system namespace %q:\n%s", want, calls)
 	}
 }
+
+func TestDiscoverSystemWorkspacesPropagatesPinResolutionErrors(t *testing.T) {
+	t.Run("unreadable local workspace assignment blocks discovery and init-repo", func(t *testing.T) {
+		root := initWorkspaceConnectionRepo(t)
+		configDir := filepath.Join(t.TempDir(), "tau-config")
+		t.Setenv("TAU_CONFIG_DIR", configDir)
+		t.Setenv(systemNamespaceEnvironment, "")
+		t.Setenv("TAU_CONTEXT", "")
+		target, err := resolveWorkspaceConnectionTarget(root, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, assignmentPath, err := workspaceconnection.SaveAssignment(
+			configDir,
+			target.Scope,
+			systemNamespaceTestDescriptor("research", "aks-flex", tauworkspace.SystemNamespace),
+			"uid-assigned",
+			"context:aks-flex",
+			false,
+			time.Now().UTC(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(assignmentPath, []byte("{corrupt assignment json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+
+		runner := newWorkspaceDiscoveryScriptedRunner(
+			`{"items":[{"metadata":{"name":"research","namespace":"tau-other"}}]}`,
+			nil,
+		)
+		cmd := discoverCmd()
+		cmd.Flags().String("system-namespace", tauworkspace.SystemNamespace, systemNamespaceHelp())
+		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
+		if err == nil {
+			t.Fatalf("expected corrupt local assignment error, got (%q, nil)", gotNS)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("corrupt local assignment must not query --all-namespaces: %v", runner.joinedCalls())
+		}
+
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"-n tau-system get workspaces.tau.azure.com research -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research","namespace":"tau-other","generation":1},"spec":{"authorization":{"mode":"workspace-rbac"},"role":"tau-researcher-v1"}}]}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		outDir := filepath.Join(t.TempDir(), "scaffold")
+		initCmd := NewRoot()
+		initCmd.SetOut(&bytes.Buffer{})
+		initCmd.SetErr(&bytes.Buffer{})
+		initCmd.SetArgs([]string{
+			"workspace", "init-repo", "corrupt-pin-demo",
+			"--image", "example.invalid/demo:latest",
+			"--workspace", "research",
+			"--kube-context", "aks-flex",
+			"--output", outDir,
+		})
+		if initErr := initCmd.Execute(); initErr == nil {
+			t.Fatal("expected init-repo to fail when local assignment cannot be read")
+		}
+		if _, statErr := os.Stat(filepath.Join(outDir, workspaceconnection.DescriptorRelativePath)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("init-repo must not write descriptor on corrupt local assignment, stat err = %v", statErr)
+		}
+		calls, readErr := os.ReadFile(logPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(calls), "--all-namespaces") {
+			t.Fatalf("init-repo must not fall back to --all-namespaces when local assignment is unreadable:\n%s", calls)
+		}
+	})
+
+	t.Run("corrupt checked-in descriptor blocks discovery", func(t *testing.T) {
+		root := initWorkspaceConnectionRepo(t)
+		descriptorPath := filepath.Join(root, workspaceconnection.DescriptorRelativePath)
+		if err := os.MkdirAll(filepath.Dir(descriptorPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(descriptorPath, []byte(":\n  invalid: [yaml"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		t.Setenv(systemNamespaceEnvironment, "")
+
+		runner := newWorkspaceDiscoveryScriptedRunner(
+			`{"items":[{"metadata":{"name":"research","namespace":"tau-other"}}]}`,
+			nil,
+		)
+		cmd := discoverCmd()
+		cmd.Flags().String("system-namespace", tauworkspace.SystemNamespace, systemNamespaceHelp())
+		gotNS, _, err := discoverSystemWorkspaces(cmd, runner, "aks-flex", tauworkspace.SystemNamespace)
+		if err == nil {
+			t.Fatalf("expected corrupt descriptor error, got (%q, nil)", gotNS)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("corrupt descriptor must not query --all-namespaces: %v", runner.joinedCalls())
+		}
+	})
+}
+
+func TestRunLogsImplicitContextUsesDiscoveredSystemNamespaceForOffloadedLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "tau run logs --context without --workspace",
+			args: []string{"run", "logs", "train", "--context", "worker"},
+		},
+		{
+			name: "tau logs --context without --workspace",
+			args: []string{"logs", "train", "--context", "worker"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("TAU_CONTEXT", "")
+			t.Setenv("KUBECONFIG", "")
+			t.Setenv(systemNamespaceEnvironment, "")
+
+			configMap := strings.ReplaceAll(
+				loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`),
+				"custom-system",
+				"tau-platform",
+			)
+			logPath := fakeKubectl(t, `
+case "$*" in
+  "--context worker -n tau-system get workspaces.tau.azure.com taugrid-default -o json")
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
+    exit 1;;
+  "--context worker -n tau-system get workspaces.tau.azure.com -o json")
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[]}' ;;
+  "--context worker get workspaces.tau.azure.com --all-namespaces -o json")
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research-primary","namespace":"tau-platform","uid":"research-uid","creationTimestamp":"2026-01-01T00:00:00Z","annotations":{"`+workloadmeta.AnnotationV0PrimaryWorkspace+`":"true"},"generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;
+  "--context worker -n research-ns get job train -o json")
+    echo 'jobs.batch "train" not found' >&2
+    exit 1;;
+  "--context worker -n research-ns get rayjob train -o json")
+    printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
+  "--context worker -n research-ns get workloads.kueue.x-k8s.io "*)
+    printf '%s' '{"items":[]}' ;;
+  "--context worker -n research-ns "*status.jobId*)
+    printf '%s' 'driver' ;;
+  "--context worker -n research-ns "*status.rayClusterName*)
+    printf '%s' 'train-cluster' ;;
+  "--context worker -n research-ns get pods "*)
+    printf '' ;;
+  "--context worker -n tau-platform get configmap tau-log-connection -o json")
+    printf '%s' '`+configMap+`' ;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 3 ;;
+esac
+`)
+
+			cmd := NewRoot()
+			cmd.SetOut(&bytes.Buffer{})
+			var errOut bytes.Buffer
+			cmd.SetErr(&errOut)
+			cmd.SetArgs(tc.args)
+			err := cmd.ExecuteContext(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
+				t.Fatalf("expected discovered ConfigMap endpoint validation, got %v\nstderr:\n%s", err, errOut.String())
+			}
+			raw, readErr := os.ReadFile(logPath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			calls := string(raw)
+			want := "--context worker -n tau-platform get configmap tau-log-connection -o json"
+			if strings.Count(calls, want) != 1 || strings.Contains(calls, "-n tau-system get configmap tau-log-connection") {
+				t.Fatalf("expected ConfigMap read from discovered system namespace %q:\n%s", want, calls)
+			}
+		})
+	}
+}

@@ -564,6 +564,9 @@ func installFakeHelm(t *testing.T, fake helmCommandRunner) {
 		case len(args) > 1 && args[0] == "get" && args[1] == "values":
 			_, _ = io.WriteString(out, "{}")
 			return nil
+		case len(args) > 1 && args[0] == "get" && args[1] == "metadata":
+			_, _ = io.WriteString(out, `{"status":"deployed"}`)
+			return nil
 		}
 		return fake(ctx, in, out, errOut, args)
 	}

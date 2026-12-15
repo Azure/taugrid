@@ -57,12 +57,20 @@ func TestClusterValidateInstallationUsesSharedReadinessPath(t *testing.T) {
 }
 
 func TestClusterValidateInstallationSkipsDisabledComponents(t *testing.T) {
-	var helmArgs []string
+	var helmCalls [][]string
 	original := runHelmCommand
 	runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
-		helmArgs = append([]string(nil), args...)
-		_, _ = io.WriteString(out, `{"components":{"kueue":{"enabled":false},"kuberayOperator":{"enabled":false},"tauCoreController":{"enabled":false},"taugridCore":{"enabled":false}}}`)
-		return nil
+		helmCalls = append(helmCalls, append([]string(nil), args...))
+		switch {
+		case len(args) > 1 && args[0] == "get" && args[1] == "values":
+			_, _ = io.WriteString(out, `{"components":{"kueue":{"enabled":false},"kuberayOperator":{"enabled":false},"tauCoreController":{"enabled":false},"taugridCore":{"enabled":false}}}`)
+			return nil
+		case len(args) > 1 && args[0] == "get" && args[1] == "metadata":
+			_, _ = io.WriteString(out, `{"status":"deployed"}`)
+			return nil
+		default:
+			return errors.New("unexpected helm args: " + strings.Join(args, " "))
+		}
 	}
 	t.Cleanup(func() { runHelmCommand = original })
 	installFakeInstallationValidation(t)
@@ -76,9 +84,10 @@ func TestClusterValidateInstallationSkipsDisabledComponents(t *testing.T) {
 	if out, err := runCluster(t, "validate", "installation", "--context", "aks-dev"); err != nil {
 		t.Fatalf("validate installation errored: %v\n%s", err, out)
 	}
-	want := []string{"get", "values", defaultTauGridRelease, "--namespace", defaultTauGridNamespace, "--all", "--output", "json", "--kube-context", "aks-dev"}
-	if !slices.Equal(helmArgs, want) {
-		t.Fatalf("helm args:\n got: %#v\nwant: %#v", helmArgs, want)
+	wantValues := []string{"get", "values", defaultTauGridRelease, "--namespace", defaultTauGridNamespace, "--all", "--output", "json", "--kube-context", "aks-dev"}
+	wantMetadata := []string{"get", "metadata", defaultTauGridRelease, "--namespace", defaultTauGridNamespace, "--output", "json", "--kube-context", "aks-dev"}
+	if len(helmCalls) != 2 || !slices.Equal(helmCalls[0], wantValues) || !slices.Equal(helmCalls[1], wantMetadata) {
+		t.Fatalf("helm calls:\n got: %#v\nwant: [%#v, %#v]", helmCalls, wantValues, wantMetadata)
 	}
 	if !slices.Equal(got.DisabledComponents, []installationcheck.Component{installationcheck.ComponentKueue, installationcheck.ComponentKubeRay, installationcheck.ComponentTauCore, installationcheck.ComponentPortal}) {
 		t.Fatalf("disabled components = %v, want all disabled readiness components", got.DisabledComponents)
@@ -520,6 +529,128 @@ func TestClusterValidateInstallationIgnoresUninstalledReleaseHistory(t *testing.
 	if got.Release != "taugrid-prod" || got.SystemNamespace != "tau-platform" {
 		t.Fatalf("validation target = %s/%s, want tau-platform/taugrid-prod", got.SystemNamespace, got.Release)
 	}
+}
+
+func TestClusterValidateInstallationSkipsUninstalledDefaultReleaseWithKeptHistory(t *testing.T) {
+	t.Run("discovers active umbrella release elsewhere", func(t *testing.T) {
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+				// Simulate `helm uninstall --keep-history`: `helm get values` still succeeds.
+				_, _ = io.WriteString(out, `{"components":{"kueue":{"enabled":false}}}`)
+				return nil
+			case len(args) > 2 && args[0] == "get" && args[1] == "metadata" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(out, `{"name":"taugrid","namespace":"tau-system","status":"uninstalled"}`)
+				return nil
+			case len(args) > 0 && args[0] == "list":
+				_, _ = io.WriteString(out, `[{"name":"taugrid-prod","namespace":"tau-platform","chart":"taugrid-0.4.10","status":"deployed"}]`)
+				return nil
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == "taugrid-prod":
+				_, _ = io.WriteString(out, `{"components":{"kuberayOperator":{"enabled":false}}}`)
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		var got installationcheck.Options
+		waitForTauGridInstallation = func(_ context.Context, _ installationcheck.Runner, opts installationcheck.Options) (installationcheck.Report, error) {
+			got = opts
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation", "--context", "aks-flex")
+		if err != nil {
+			t.Fatalf("validate installation errored: %v\n%s", err, out)
+		}
+		if got.Release != "taugrid-prod" || got.SystemNamespace != "tau-platform" {
+			t.Fatalf("validation target = %s/%s, want tau-platform/taugrid-prod", got.SystemNamespace, got.Release)
+		}
+		if !slices.Equal(got.DisabledComponents, []installationcheck.Component{installationcheck.ComponentKubeRay}) {
+			t.Fatalf("disabled components = %v, want [kuberay]", got.DisabledComponents)
+		}
+		if !strings.Contains(out, `discovered TauGrid Helm release "taugrid-prod" in namespace "tau-platform"`) {
+			t.Fatalf("output missing discovery note:\n%s", out)
+		}
+	})
+
+	t.Run("fails fast when default release is uninstalled and no active release exists", func(t *testing.T) {
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(out, `{}`)
+				return nil
+			case len(args) > 2 && args[0] == "get" && args[1] == "metadata" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(out, `{"name":"taugrid","namespace":"tau-system","status":"uninstalled"}`)
+				return nil
+			case len(args) > 0 && args[0] == "list":
+				_, _ = io.WriteString(out, `[]`)
+				return nil
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		waited := false
+		waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+			waited = true
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err == nil {
+			t.Fatalf("expected fail-fast error for uninstalled release, got nil\n%s", out)
+		}
+		if waited {
+			t.Fatal("waitForTauGridInstallation must not poll an uninstalled release")
+		}
+		if !strings.Contains(err.Error(), `Helm release "taugrid" in namespace "tau-system" is uninstalled`) {
+			t.Fatalf("error = %q, want uninstalled release detail", err.Error())
+		}
+	})
+
+	t.Run("fails fast when default release is uninstalled and helm list fails", func(t *testing.T) {
+		original := runHelmCommand
+		runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+			switch {
+			case len(args) > 2 && args[0] == "get" && args[1] == "values" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(out, `{}`)
+				return nil
+			case len(args) > 2 && args[0] == "get" && args[1] == "metadata" && args[2] == defaultTauGridRelease:
+				_, _ = io.WriteString(out, `{"name":"taugrid","namespace":"tau-system","status":"uninstalled"}`)
+				return nil
+			case len(args) > 0 && args[0] == "list":
+				return errors.New("list forbidden")
+			default:
+				return errors.New("unexpected helm args: " + strings.Join(args, " "))
+			}
+		}
+		t.Cleanup(func() { runHelmCommand = original })
+		installFakeInstallationValidation(t)
+
+		waited := false
+		waitForTauGridInstallation = func(context.Context, installationcheck.Runner, installationcheck.Options) (installationcheck.Report, error) {
+			waited = true
+			return readyInstallationReport(), nil
+		}
+
+		out, err := runCluster(t, "validate", "installation")
+		if err == nil {
+			t.Fatalf("expected fail-fast error when uninstalled release cannot list alternatives, got nil\n%s", out)
+		}
+		if waited {
+			t.Fatal("waitForTauGridInstallation must not poll an uninstalled release when helm list fails")
+		}
+		if !strings.Contains(err.Error(), `Helm release "taugrid" in namespace "tau-system" is uninstalled`) || !strings.Contains(err.Error(), "list forbidden") {
+			t.Fatalf("error = %q, want uninstalled status and list failure detail", err.Error())
+		}
+	})
 }
 
 func TestClusterValidateInstallationFailsFastOnMissingOrAmbiguousReleases(t *testing.T) {

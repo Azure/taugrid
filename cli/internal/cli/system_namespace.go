@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -115,16 +116,22 @@ func resolveSystemNamespaceAlias(cmd *cobra.Command, systemNamespace, legacyFlag
 	return systemNamespaceFromCommand(cmd), nil
 }
 
-func repositoryConnectionPinsSystemNamespace(cmd *cobra.Command, kubeContext string) bool {
+func repositoryConnectionPinsSystemNamespace(cmd *cobra.Command, kubeContext string) (bool, error) {
 	wd, err := os.Getwd()
 	if err != nil {
-		return false
+		return false, err
 	}
-	_, discovery, _, err := effectiveWorkspaceConnection(wd, projectNameFromCommand(cmd))
+	projectName := projectNameFromCommand(cmd)
+	_, discovery, _, err := effectiveWorkspaceConnection(wd, projectName)
 	if err != nil {
-		return false
+		if errors.Is(err, workspaceconnection.ErrDescriptorNotFound) ||
+			errors.Is(err, workspaceconnection.ErrAssignmentNotFound) ||
+			(projectName == "" && strings.Contains(err.Error(), "lifecycle routing is ambiguous")) {
+			return false, nil
+		}
+		return false, err
 	}
-	return workspaceConnectionMatchesContext(discovery, firstNonEmpty(kubeContext, selectedContextFromCommand(cmd)))
+	return workspaceConnectionMatchesContext(discovery, firstNonEmpty(kubeContext, selectedContextFromCommand(cmd))), nil
 }
 
 func discoverSystemWorkspaces(cmd *cobra.Command, r kubeRawRunner, kubeContext, namespace string) (string, tauworkspace.WorkspaceList, error) {
@@ -136,7 +143,11 @@ func discoverSystemWorkspaces(cmd *cobra.Command, r kubeRawRunner, kubeContext, 
 			return "", tauworkspace.WorkspaceList{}, nil
 		}
 	}
-	if repositoryConnectionPinsSystemNamespace(cmd, kubeContext) {
+	pinned, err := repositoryConnectionPinsSystemNamespace(cmd, kubeContext)
+	if err != nil {
+		return "", tauworkspace.WorkspaceList{}, err
+	}
+	if pinned {
 		return "", tauworkspace.WorkspaceList{}, nil
 	}
 	raw, err := r.Raw(cmd.Context(), []string{"get", "workspaces.tau.azure.com", "--all-namespaces", "-o", "json"}, nil)

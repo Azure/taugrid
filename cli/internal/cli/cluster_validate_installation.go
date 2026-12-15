@@ -74,13 +74,28 @@ KubeRay can still use this command as a gate.`,
 				return fmt.Errorf("invalid --poll-interval: must be greater than zero")
 			}
 			var disabled []installationcheck.Component
-			if values, valuesErr := tauGridReleaseValues(cmd, kubeContext, release, namespace); valuesErr == nil {
+			values, valuesErr := tauGridReleaseValues(cmd, kubeContext, release, namespace)
+			var inactiveStatus string
+			if valuesErr == nil {
+				status, statusErr := tauGridReleaseStatus(cmd, kubeContext, release, namespace)
+				switch {
+				case statusErr == nil && isInactiveHelmReleaseStatus(status):
+					inactiveStatus = status
+					valuesErr = fmt.Errorf("Helm release %q in namespace %q is %s", release, namespace, status)
+				case isHelmReleaseNotFound(statusErr):
+					valuesErr = statusErr
+				}
+			}
+			if valuesErr == nil {
 				if disabled, err = installationcheck.DisabledComponents(values); err != nil {
 					fmt.Fprintf(cmd.OutOrStdout(), "Cannot read Helm release %s values (%v); validating every component.\n", release, err)
 				}
 			} else {
 				releases, listErr := listActiveHelmReleases(cmd, kubeContext)
 				if listErr != nil {
+					if inactiveStatus != "" {
+						return fmt.Errorf("Helm release %q in namespace %q is %s (listing Helm releases failed: %v)", release, namespace, inactiveStatus, listErr)
+					}
 					if isHelmReleaseNotFound(valuesErr) {
 						return fmt.Errorf("Helm release %q was not found in namespace %q: %w (listing Helm releases failed: %v)", release, namespace, valuesErr, listErr)
 					}
@@ -113,6 +128,10 @@ KubeRay can still use this command as a gate.`,
 						}
 					}
 					explicit := cmd.Flags().Changed("release") || cmd.Flags().Changed("namespace")
+					missingDesc := fmt.Sprintf("Helm release %q was not found in namespace %q", release, namespace)
+					if inactiveStatus != "" {
+						missingDesc = fmt.Sprintf("Helm release %q in namespace %q is %s", release, namespace, inactiveStatus)
+					}
 					switch {
 					case matched != nil:
 						if matchesHelmChart(strings.TrimSpace(matched.Chart), "taugrid-core") {
@@ -124,13 +143,13 @@ KubeRay can still use this command as a gate.`,
 						fmt.Fprintf(cmd.ErrOrStderr(), "note: discovered TauGrid Helm release %q in namespace %q (pass --release %s --namespace %s to pin it)\n", release, namespace, release, namespace)
 						disabled = disabledTauGridComponents(cmd, kubeContext, release, namespace)
 					case !explicit && len(umbrella) > 1:
-						return fmt.Errorf("Helm release %q was not found in namespace %q and multiple TauGrid releases were detected (%s); rerun with --release <name> --namespace <namespace>", release, namespace, strings.Join(umbrella, ", "))
+						return fmt.Errorf("%s and multiple TauGrid releases were detected (%s); rerun with --release <name> --namespace <namespace>", missingDesc, strings.Join(umbrella, ", "))
 					case !explicit && len(core) > 0:
-						return fmt.Errorf("Helm release %q was not found in namespace %q; detected standalone taugrid-core releases (%s), which are not supported by `tau cluster validate installation` because it validates the full `taugrid` umbrella chart installed by `tau cluster install`", release, namespace, strings.Join(core, ", "))
+						return fmt.Errorf("%s; detected standalone taugrid-core releases (%s), which are not supported by `tau cluster validate installation` because it validates the full `taugrid` umbrella chart installed by `tau cluster install`", missingDesc, strings.Join(core, ", "))
 					case len(detected) > 0:
-						return fmt.Errorf("Helm release %q was not found in namespace %q; detected TauGrid releases: %s; rerun with --release <name> --namespace <namespace>", release, namespace, strings.Join(detected, ", "))
+						return fmt.Errorf("%s; detected TauGrid releases: %s; rerun with --release <name> --namespace <namespace>", missingDesc, strings.Join(detected, ", "))
 					default:
-						return fmt.Errorf("Helm release %q was not found in namespace %q; install TauGrid with `tau cluster install` or rerun with --release <name> --namespace <namespace>", release, namespace)
+						return fmt.Errorf("%s; install TauGrid with `tau cluster install` or rerun with --release <name> --namespace <namespace>", missingDesc)
 					}
 				}
 			}
@@ -236,6 +255,27 @@ func isInactiveHelmReleaseStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+func tauGridReleaseStatus(cmd *cobra.Command, kubeContext, release, namespace string) (string, error) {
+	args := appendKubeContext(
+		[]string{"get", "metadata", release, "--namespace", namespace, "--output", "json"},
+		kubeContext,
+	)
+	var out, stderr bytes.Buffer
+	if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &out, &stderr, args); err != nil {
+		if detail := strings.TrimSpace(stderr.String()); detail != "" && !strings.Contains(err.Error(), detail) {
+			return "", fmt.Errorf("%w: %s", err, detail)
+		}
+		return "", err
+	}
+	var metadata struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &metadata); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(metadata.Status), nil
 }
 
 func matchesHelmChart(chart, name string) bool {
