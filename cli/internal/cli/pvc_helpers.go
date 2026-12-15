@@ -35,9 +35,13 @@ const (
 	managedWorkflowMetricsRoot   = storage.DurableCheckpointsDir + "/finetunes"
 	pvcHelperImage               = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 	pvcHelperPodTTL              = 60 * time.Second
-	pvcStreamPodTTL              = 10 * time.Minute
+	pvcStreamIdleTimeout         = 120 * time.Second
+	pvcStreamJobTTLAfterFinished = 60 * time.Second
+	pvcStreamLockFile            = "/tmp/tau-stream.active"
 	pvcHelperNotFoundMarker      = "TAU_PVC_GET_NOT_FOUND"
 	pvcHelperBase64MissingMarker = "TAU_PVC_GET_BASE64_MISSING"
+	pvcHelperGetBeginMarker      = "TAU_PVC_GET_BEGIN"
+	pvcHelperGetEndMarker        = "TAU_PVC_GET_END"
 	pvcHelperListCompleteMarker  = "TAU_PVC_LIST_COMPLETE"
 	pvcHelperListFailedMarker    = "TAU_PVC_LIST_FAILED"
 	pvcHelperListSettleDelay     = 12 * time.Second
@@ -162,25 +166,16 @@ func fetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName,
 	if err != nil {
 		return nil, err
 	}
-	script := fmt.Sprintf(`if [ ! -f %s ]; then
-  echo "%s" >&2
-  exit 2
-fi
-if ! command -v base64 >/dev/null 2>&1; then
-  echo "%s" >&2
-  exit 3
-fi
-base64 %s
-`, shellSingleQuote(path), pvcHelperNotFoundMarker, pvcHelperBase64MissingMarker, shellSingleQuote(path))
 	r := kube.New(kubeContext)
 	podYAML, err := helperPodYAMLForPVC(ctx, r, helperPodSpec{
-		Name:      podName,
-		Namespace: namespace,
-		LabelApp:  "tau-pvc-get",
-		Image:     pvcHelperImage,
-		PVCName:   pvcName,
-		TTLSec:    int(pvcHelperPodTTL.Seconds()),
-		Script:    script,
+		Name:       podName,
+		Namespace:  namespace,
+		LabelApp:   "tau-pvc-get",
+		Image:      pvcHelperImage,
+		PVCName:    pvcName,
+		TTLSec:     int(pvcHelperPodTTL.Seconds()),
+		Script:     pvcFileHelperScript(),
+		ScriptArgs: []string{path},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render helper pod: %w", err)
@@ -224,49 +219,179 @@ base64 %s
 	return decodePVCFileLogs(path, pvcName, out)
 }
 
+func pvcFileHelperScript() string {
+	return fmt.Sprintf(`path=$1
+if [ ! -f "$path" ]; then
+  echo "%s" >&2
+  exit 2
+fi
+if ! command -v base64 >/dev/null 2>&1; then
+  echo "%s" >&2
+  exit 3
+fi
+raw_size=$(wc -c < "$path") || exit 4
+size=$(printf '%%s' "$raw_size" | tr -d '[:space:]') || exit 4
+printf '%%s %%s\n' "%s" "$size"
+base64 < "$path" || exit 5
+printf '\n%%s\n' "%s"
+`, pvcHelperNotFoundMarker, pvcHelperBase64MissingMarker, pvcHelperGetBeginMarker, pvcHelperGetEndMarker)
+}
+
 func decodePVCFileLogs(path, pvcName, logs string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(logs)
+	trimmed := strings.TrimRight(logs, "\r\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) < 2 {
+		return nil, fmt.Errorf("verify binary artifact %s from PVC %s: helper output is missing framing markers", path, pvcName)
+	}
+	firstLine := strings.TrimSuffix(lines[0], "\r")
+	beginPrefix := pvcHelperGetBeginMarker + " "
+	if !strings.HasPrefix(firstLine, beginPrefix) {
+		return nil, fmt.Errorf("verify binary artifact %s from PVC %s: helper output is missing its begin marker", path, pvcName)
+	}
+	expectedBytes, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(firstLine, beginPrefix)), 10, 64)
+	if err != nil || expectedBytes < 0 {
+		return nil, fmt.Errorf("verify binary artifact %s from PVC %s: invalid byte count in begin marker %q", path, pvcName, firstLine)
+	}
+	lastLine := strings.TrimSuffix(lines[len(lines)-1], "\r")
+	if lastLine != pvcHelperGetEndMarker {
+		return nil, fmt.Errorf("verify binary artifact %s from PVC %s: helper output is missing its end marker", path, pvcName)
+	}
+	payload := strings.Join(lines[1:len(lines)-1], "\n")
+	raw, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
 		return nil, fmt.Errorf("decode binary artifact %s from PVC %s: helper output was not valid base64: %w", path, pvcName, err)
 	}
+	if int64(len(raw)) != expectedBytes {
+		return nil, fmt.Errorf("verify binary artifact %s from PVC %s: decoded %d bytes, expected %d bytes", path, pvcName, len(raw), expectedBytes)
+	}
 	return raw, nil
+}
+
+func pvcStreamWatchdogScript() string {
+	return `lock_file=$1
+idle_seconds=$2
+idle=0
+while [ "$idle" -lt "$idle_seconds" ]; do
+  active=0
+  if [ -f "$lock_file" ]; then
+    pid=$(cat "$lock_file" 2>/dev/null || true)
+    case "$pid" in
+      ""|*[!0-9]*)
+        rm -f "$lock_file"
+        ;;
+      *)
+        if kill -0 "$pid" 2>/dev/null; then
+          active=1
+        else
+          rm -f "$lock_file"
+        fi
+        ;;
+    esac
+  fi
+  if [ "$active" -eq 1 ]; then
+    idle=0
+  else
+    idle=$((idle + 1))
+  fi
+  sleep 1
+done
+`
+}
+
+func pvcStreamHelperScript() string {
+	return fmt.Sprintf(`dir=$1
+settle_seconds=$2
+lock_file=$3
+probe="${lock_file}.probe.$$"
+cleanup() {
+  status=$?
+  rm -f "$lock_file" "${lock_file}.$$" "$probe"
+  return "$status"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+printf '%%s\n' "$$" >"${lock_file}.$$" && mv -f "${lock_file}.$$" "$lock_file"
+root=$dir
+while [ "$root" != "/" ] && [ "${root%%/}" != "$root" ]; do
+  root=${root%%/}
+done
+if [ ! -d "$root" ]; then
+  echo "%s" >&2
+  exit 2
+fi
+if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+  echo "%s: initial directory probe" >&2
+  exit 3
+fi
+if [ ! -s "$probe" ] && [ "$settle_seconds" -gt 0 ]; then
+  sleep "$settle_seconds"
+  if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+    echo "%s: post-settle directory probe" >&2
+    exit 3
+  fi
+fi
+tar -cf - -C "$root" .
+`, pvcHelperNotFoundMarker, pvcHelperListFailedMarker, pvcHelperListFailedMarker)
 }
 
 func streamPVCDirectoryToDest(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath, dest string) (int, int64, error) {
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
-	podName, err := pvcHelperPodName("tau-dl", runName)
+	jobName, err := pvcHelperPodName("tau-dl", runName)
 	if err != nil {
 		return 0, 0, err
 	}
-	ttlSec := int(pvcStreamPodTTL.Seconds())
 	r := kube.New(kubeContext)
-	podYAML, err := helperPodYAMLForPVC(ctx, r, helperPodSpec{
-		Name: podName, Namespace: namespace, LabelApp: "tau-pvc-stream",
-		Image: pvcHelperImage, PVCName: pvcName, TTLSec: ttlSec, Script: fmt.Sprintf("sleep %d", ttlSec),
-	})
+	jobYAML, err := helperJobYAMLForPVC(ctx, r, helperPodSpec{
+		Name:      jobName,
+		Namespace: namespace,
+		LabelApp:  "tau-pvc-stream",
+		Image:     pvcHelperImage,
+		PVCName:   pvcName,
+		Script:    pvcStreamWatchdogScript(),
+		ScriptArgs: []string{
+			pvcStreamLockFile,
+			strconv.Itoa(int(pvcStreamIdleTimeout.Seconds())),
+		},
+	}, int(pvcStreamJobTTLAfterFinished.Seconds()))
 	if err != nil {
-		return 0, 0, fmt.Errorf("render helper pod: %w", err)
+		return 0, 0, fmt.Errorf("render helper job: %w", err)
 	}
-	if _, err := r.Raw(ctx, []string{"apply", "-n", namespace, "-f", "-"}, podYAML); err != nil {
-		return 0, 0, fmt.Errorf("create helper pod: %w", err)
+	if _, err := r.Raw(ctx, []string{"apply", "-n", namespace, "-f", "-"}, jobYAML); err != nil {
+		return 0, 0, fmt.Errorf("create helper job: %w", err)
 	}
 	defer func() {
 		delCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, _ = r.Raw(delCtx, []string{"delete", "pod", "-n", namespace, podName, "--wait=false", "--ignore-not-found"}, nil)
+		_, _ = r.Raw(delCtx, []string{
+			"delete", "job", "-n", namespace, jobName,
+			"--propagation-policy=Background", "--wait=false", "--ignore-not-found",
+		}, nil)
 	}()
-	if _, err := waitForHelperPodPhase(ctx, r, namespace, podName, 90*time.Second, "Running"); err != nil {
-		return 0, 0, fmt.Errorf("wait for helper pod: %w", err)
+	podName, err := waitForHelperJobPodRunning(ctx, r, namespace, jobName, 90*time.Second)
+	if err != nil {
+		return 0, 0, fmt.Errorf("wait for helper job pod: %w", err)
 	}
-	args := []string{"exec", "-n", namespace, podName, "--", "tar", "-cf", "-", "-C", dirPath, "."}
+	args := []string{
+		"exec", "-n", namespace, podName, "-c", "helper", "--",
+		"sh", "-c", pvcStreamHelperScript(), "helper",
+		dirPath,
+		strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
+		pvcStreamLockFile,
+	}
 	if kubeContext != "" {
 		args = append([]string{"--context", kubeContext}, args...)
 	}
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
 	cmd := exec.CommandContext(execCtx, "kubectl", args...)
+	return streamTarCommandToDest(cancelExec, cmd, dirPath, pvcName, dest)
+}
+
+func streamTarCommandToDest(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, dest string) (int, int64, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, 0, err
@@ -276,83 +401,294 @@ func streamPVCDirectoryToDest(ctx context.Context, kubeContext, namespace, runNa
 	if err := cmd.Start(); err != nil {
 		return 0, 0, fmt.Errorf("start kubectl exec tar: %w", err)
 	}
-	files, total, extractErr := extractTarStream(stdout, dest)
-	if extractErr != nil {
+	staged, extractErr := stageTarStream(stdout, dest)
+	if staged != nil {
+		defer func() {
+			_ = staged.cleanup()
+		}()
+	}
+	if extractErr != nil && cancelExec != nil {
 		cancelExec()
 	}
 	waitErr := cmd.Wait()
-	if extractErr != nil {
-		return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, extractErr, strings.TrimSpace(stderr.String()))
+	errText := strings.TrimSpace(stderr.String())
+	if extractErr != nil || waitErr != nil {
+		if strings.Contains(errText, pvcHelperNotFoundMarker) {
+			return 0, 0, fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", dirPath, pvcName)
+		}
+		if strings.Contains(errText, pvcHelperListFailedMarker) {
+			return 0, 0, fmt.Errorf("enumerate result directory %s on PVC %s: storage listing failed (stderr: %s)", dirPath, pvcName, errText)
+		}
+		if extractErr != nil {
+			return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, extractErr, errText)
+		}
+		return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, waitErr, errText)
 	}
-	if waitErr != nil {
-		return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, waitErr, strings.TrimSpace(stderr.String()))
+	if err := staged.commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit streamed %s from PVC %s: %w", dirPath, pvcName, err)
 	}
-	return files, total, nil
+	return staged.files, staged.total, nil
+}
+
+type stagedTarDownload struct {
+	cleanDest   string
+	destExisted bool
+	stageName   string
+	destRoot    *os.Root
+	dirs        []string
+	filePaths   []string
+	files       int
+	total       int64
+	cleaned     bool
+}
+
+func (s *stagedTarDownload) commit() error {
+	for _, dir := range s.dirs {
+		if fi, err := s.destRoot.Lstat(dir); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, dir))
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	for _, rel := range s.filePaths {
+		if fi, err := s.destRoot.Lstat(rel); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+				return fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, rel))
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	for _, dir := range s.dirs {
+		if _, err := s.destRoot.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+			if err := s.destRoot.Mkdir(dir, 0o755); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	for _, rel := range s.filePaths {
+		if err := s.destRoot.Rename(filepath.Join(s.stageName, rel), rel); err != nil {
+			return err
+		}
+	}
+	if err := s.destRoot.RemoveAll(s.stageName); err != nil {
+		return err
+	}
+	s.stageName = ""
+	s.destExisted = true
+	return nil
+}
+
+func (s *stagedTarDownload) cleanup() error {
+	if s == nil || s.cleaned {
+		return nil
+	}
+	s.cleaned = true
+	var errs []error
+	if s.destRoot != nil {
+		if s.stageName != "" {
+			if err := s.destRoot.RemoveAll(s.stageName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		if err := s.destRoot.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.destRoot = nil
+	}
+	if !s.destExisted && s.cleanDest != "" {
+		_ = os.Remove(s.cleanDest)
+	}
+	return errors.Join(errs...)
+}
+
+func isCaseInsensitiveRoot(root *os.Root) (bool, error) {
+	const lowerName = ".tau-case-probe-a"
+	const upperName = ".tau-case-probe-A"
+	f, err := root.OpenFile(lowerName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, err
+	}
+	closeErr := f.Close()
+	defer func() {
+		_ = root.Remove(lowerName)
+	}()
+	if closeErr != nil {
+		return false, closeErr
+	}
+	_, err = root.Lstat(upperName)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
 }
 
 func extractTarStream(r io.Reader, dest string) (files int, total int64, err error) {
-	if dest == "" {
-		return 0, 0, fmt.Errorf("destination path is empty")
-	}
-	cleanDest := filepath.Clean(dest)
-	if fi, err := os.Lstat(cleanDest); err == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
-		return 0, 0, fmt.Errorf("destination %s must be a non-symlink directory", cleanDest)
-	} else if err != nil && !os.IsNotExist(err) {
-		return 0, 0, err
-	}
-	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
-		return 0, 0, err
-	}
-	root, err := os.OpenRoot(cleanDest)
+	return extractTarStreamWithCaseSensitivity(r, dest, false)
+}
+
+func extractTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsensitive bool) (files int, total int64, err error) {
+	staged, err := stageTarStreamWithCaseSensitivity(r, dest, forceCaseInsensitive)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() {
-		err = errors.Join(err, root.Close())
+		err = errors.Join(err, staged.cleanup())
 	}()
+	if err := staged.commit(); err != nil {
+		return 0, 0, err
+	}
+	return staged.files, staged.total, nil
+}
+
+func stageTarStream(r io.Reader, dest string) (*stagedTarDownload, error) {
+	return stageTarStreamWithCaseSensitivity(r, dest, false)
+}
+
+func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsensitive bool) (*stagedTarDownload, error) {
+	if dest == "" {
+		return nil, fmt.Errorf("destination path is empty")
+	}
+	cleanDest := filepath.Clean(dest)
+	destExisted := false
+	if fi, err := os.Lstat(cleanDest); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, fmt.Errorf("destination %s must be a non-symlink directory", cleanDest)
+		}
+		destExisted = true
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
+		return nil, err
+	}
+	s := &stagedTarDownload{
+		cleanDest:   cleanDest,
+		destExisted: destExisted,
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = s.cleanup()
+		}
+	}()
+	destRoot, err := os.OpenRoot(cleanDest)
+	if err != nil {
+		return nil, err
+	}
+	s.destRoot = destRoot
+	stageDir, err := os.MkdirTemp(cleanDest, ".tau-stage-*")
+	if err != nil {
+		return nil, err
+	}
+	s.stageName = filepath.Base(stageDir)
+	stageRoot, err := destRoot.OpenRoot(s.stageName)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = stageRoot.Close()
+	}()
+	caseInsensitive := forceCaseInsensitive
+	if !caseInsensitive {
+		caseInsensitive, err = isCaseInsensitiveRoot(stageRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+	seenDirs := map[string]string{}
+	seenFiles := map[string]string{}
+	recordedDirs := map[string]bool{}
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
-			return files, total, nil
+			succeeded = true
+			return s, nil
 		}
 		if err != nil {
-			return files, total, fmt.Errorf("read tar stream: %w", err)
+			return nil, fmt.Errorf("read tar stream: %w", err)
 		}
 		if hdr.Name == "" || strings.HasPrefix(hdr.Name, "/") || strings.ContainsAny(hdr.Name, "\\\x00") ||
 			filepath.IsAbs(hdr.Name) || filepath.VolumeName(hdr.Name) != "" || slices.Contains(strings.Split(hdr.Name, "/"), "..") {
-			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
 		}
 		rel := path.Clean(hdr.Name)
 		if !filepath.IsLocal(rel) {
-			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
 		}
 		nativeRel := filepath.FromSlash(rel)
 		if !filepath.IsLocal(nativeRel) {
-			return files, total, fmt.Errorf("unsafe tar path %q", hdr.Name)
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
 		}
 		if rel == "." && hdr.Typeflag == tar.TypeDir {
 			continue
 		}
 		if rel == "." || (hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg) {
-			return files, total, fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
+			return nil, fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
 		parts := strings.Split(rel, "/")
+		if parts[0] == s.stageName {
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
 		cur := ""
+		curSlash := ""
 		for i, part := range parts {
 			if cur == "" {
 				cur = part
+				curSlash = part
 			} else {
 				cur = filepath.Join(cur, part)
+				curSlash = curSlash + "/" + part
 			}
 			isFile := hdr.Typeflag == tar.TypeReg && i == len(parts)-1
-			if fi, err := root.Lstat(cur); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile) {
-				return files, total, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
+			key := curSlash
+			if caseInsensitive {
+				key = strings.ToLower(curSlash)
+			}
+			if isFile {
+				if prev, exists := seenFiles[key]; exists {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+				if prev, exists := seenDirs[key]; exists {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+			} else if prev, exists := seenFiles[key]; exists {
+				return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+			}
+			if fi, err := destRoot.Lstat(cur); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile) {
+				return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return files, total, err
-			} else if errors.Is(err, os.ErrNotExist) && !isFile {
-				if err := root.Mkdir(cur, 0o755); err != nil {
-					return files, total, err
+				return nil, err
+			}
+			if fi, err := stageRoot.Lstat(cur); err == nil {
+				if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile {
+					return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
+				}
+				if isFile {
+					return nil, fmt.Errorf("destination path collision for %q", curSlash)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			} else if !isFile {
+				if err := stageRoot.Mkdir(cur, 0o755); err != nil {
+					return nil, err
+				}
+			}
+			if !isFile {
+				if _, exists := seenDirs[key]; !exists {
+					seenDirs[key] = curSlash
+				}
+				if !recordedDirs[cur] {
+					recordedDirs[cur] = true
+					s.dirs = append(s.dirs, cur)
 				}
 			}
 		}
@@ -363,16 +699,25 @@ func extractTarStream(r io.Reader, dest string) (files int, total int64, err err
 		if hdr.Mode&0o111 != 0 {
 			mode = 0o755
 		}
-		f, err := root.OpenFile(nativeRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+		f, err := stageRoot.OpenFile(nativeRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err != nil {
-			return files, total, err
+			if errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("destination path collision for %q", rel)
+			}
+			return nil, err
 		}
 		n, copyErr := io.Copy(f, tr)
 		if err := errors.Join(copyErr, f.Close()); err != nil {
-			return files, total, err
+			return nil, err
 		}
-		files++
-		total += n
+		fileKey := rel
+		if caseInsensitive {
+			fileKey = strings.ToLower(rel)
+		}
+		seenFiles[fileKey] = rel
+		s.filePaths = append(s.filePaths, nativeRel)
+		s.files++
+		s.total += n
 	}
 }
 
@@ -661,7 +1006,7 @@ type helperPodVolume struct {
 
 type helperPodPodSpec struct {
 	RestartPolicy         string               `yaml:"restartPolicy"`
-	ActiveDeadlineSeconds int                  `yaml:"activeDeadlineSeconds"`
+	ActiveDeadlineSeconds int                  `yaml:"activeDeadlineSeconds,omitempty"`
 	NodeSelector          map[string]string    `yaml:"nodeSelector,omitempty"`
 	Affinity              *helperPodAffinity   `yaml:"affinity,omitempty"`
 	Tolerations           []map[string]any     `yaml:"tolerations,omitempty"`
@@ -676,12 +1021,59 @@ type helperPodObject struct {
 	Spec       helperPodPodSpec `yaml:"spec"`
 }
 
-func helperPodYAML(s helperPodSpec) ([]byte, error) {
+type helperJobTemplateMeta struct {
+	Labels map[string]string `yaml:"labels,omitempty"`
+}
+
+type helperJobPodTemplate struct {
+	Metadata helperJobTemplateMeta `yaml:"metadata"`
+	Spec     helperPodPodSpec      `yaml:"spec"`
+}
+
+type helperJobSpec struct {
+	BackoffLimit            int                  `yaml:"backoffLimit"`
+	TTLSecondsAfterFinished int                  `yaml:"ttlSecondsAfterFinished,omitempty"`
+	ActiveDeadlineSeconds   int                  `yaml:"activeDeadlineSeconds,omitempty"`
+	Template                helperJobPodTemplate `yaml:"template"`
+}
+
+type helperJobObject struct {
+	APIVersion string           `yaml:"apiVersion"`
+	Kind       string           `yaml:"kind"`
+	Metadata   helperPodObjMeta `yaml:"metadata"`
+	Spec       helperJobSpec    `yaml:"spec"`
+}
+
+func helperPodSpecToPodSpec(s helperPodSpec) helperPodPodSpec {
 	args := []string{s.Script}
 	if len(s.ScriptArgs) > 0 {
 		args = append(args, "helper")
 		args = append(args, s.ScriptArgs...)
 	}
+	return helperPodPodSpec{
+		RestartPolicy:         "Never",
+		ActiveDeadlineSeconds: s.TTLSec,
+		NodeSelector:          s.Placement.NodeSelector,
+		Affinity:              s.Placement.Affinity,
+		Tolerations:           s.Placement.Tolerations,
+		Containers: []helperPodContainer{{
+			Name:    "helper",
+			Image:   s.Image,
+			Command: []string{"sh", "-c"},
+			Args:    args,
+			VolumeMounts: []helperPodVolumeMount{{
+				Name:      "data",
+				MountPath: "/data",
+			}},
+		}},
+		Volumes: []helperPodVolume{{
+			Name:                  "data",
+			PersistentVolumeClaim: helperPodPVCSource{ClaimName: s.PVCName},
+		}},
+	}
+}
+
+func helperPodYAML(s helperPodSpec) ([]byte, error) {
 	pod := helperPodObject{
 		APIVersion: "v1",
 		Kind:       "Pod",
@@ -690,27 +1082,7 @@ func helperPodYAML(s helperPodSpec) ([]byte, error) {
 			Namespace: s.Namespace,
 			Labels:    map[string]string{"app": s.LabelApp},
 		},
-		Spec: helperPodPodSpec{
-			RestartPolicy:         "Never",
-			ActiveDeadlineSeconds: s.TTLSec,
-			NodeSelector:          s.Placement.NodeSelector,
-			Affinity:              s.Placement.Affinity,
-			Tolerations:           s.Placement.Tolerations,
-			Containers: []helperPodContainer{{
-				Name:    "helper",
-				Image:   s.Image,
-				Command: []string{"sh", "-c"},
-				Args:    args,
-				VolumeMounts: []helperPodVolumeMount{{
-					Name:      "data",
-					MountPath: "/data",
-				}},
-			}},
-			Volumes: []helperPodVolume{{
-				Name:                  "data",
-				PersistentVolumeClaim: helperPodPVCSource{ClaimName: s.PVCName},
-			}},
-		},
+		Spec: helperPodSpecToPodSpec(s),
 	}
 	return yaml.Marshal(pod)
 }
@@ -722,6 +1094,38 @@ func helperPodYAMLForPVC(ctx context.Context, r kubeRawRunner, s helperPodSpec) 
 	}
 	s.Placement = placement
 	return helperPodYAML(s)
+}
+
+func helperJobYAML(s helperPodSpec, ttlAfterFinishedSec int) ([]byte, error) {
+	labels := map[string]string{"app": s.LabelApp}
+	job := helperJobObject{
+		APIVersion: "batch/v1",
+		Kind:       "Job",
+		Metadata: helperPodObjMeta{
+			Name:      s.Name,
+			Namespace: s.Namespace,
+			Labels:    labels,
+		},
+		Spec: helperJobSpec{
+			BackoffLimit:            0,
+			TTLSecondsAfterFinished: ttlAfterFinishedSec,
+			ActiveDeadlineSeconds:   s.TTLSec,
+			Template: helperJobPodTemplate{
+				Metadata: helperJobTemplateMeta{Labels: labels},
+				Spec:     helperPodSpecToPodSpec(s),
+			},
+		},
+	}
+	return yaml.Marshal(job)
+}
+
+func helperJobYAMLForPVC(ctx context.Context, r kubeRawRunner, s helperPodSpec, ttlAfterFinishedSec int) ([]byte, error) {
+	placement, err := resolveHelperPodPlacement(ctx, r, s.Namespace, s.PVCName)
+	if err != nil {
+		return nil, err
+	}
+	s.Placement = placement
+	return helperJobYAML(s, ttlAfterFinishedSec)
 }
 
 func resolveHelperPodPlacement(
@@ -918,10 +1322,84 @@ func waitForHelperPodPhase(ctx context.Context, r kubeRawRunner, namespace, podN
 	}
 }
 
+func waitForHelperJobPodRunning(ctx context.Context, r kubeRawRunner, namespace, jobName string, timeout time.Duration) (string, error) {
+	return waitForHelperJobPodRunningWithInterval(ctx, r, namespace, jobName, timeout, 1*time.Second)
+}
+
+func waitForHelperJobPodRunningWithInterval(
+	ctx context.Context,
+	r kubeRawRunner,
+	namespace, jobName string,
+	timeout, pollInterval time.Duration,
+) (string, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	lastPodName := ""
+	for {
+		out, err := r.Raw(waitCtx, []string{
+			"get", "pods", "-n", namespace,
+			"-l", "job-name=" + jobName,
+			"-o", "json",
+		}, nil)
+		if err == nil {
+			var podList struct {
+				Items []struct {
+					Metadata struct {
+						Name string `json:"name"`
+					} `json:"metadata"`
+					Status struct {
+						Phase string `json:"phase"`
+					} `json:"status"`
+				} `json:"items"`
+			}
+			if jsonErr := json.Unmarshal([]byte(out), &podList); jsonErr == nil {
+				for _, item := range podList.Items {
+					if item.Metadata.Name != "" {
+						lastPodName = item.Metadata.Name
+					}
+					phase := strings.TrimSpace(item.Status.Phase)
+					if phase == "Running" && item.Metadata.Name != "" {
+						return item.Metadata.Name, nil
+					}
+					if phase == "Failed" {
+						if diagnostic := helperPodEventDiagnostic(waitCtx, r, namespace, item.Metadata.Name); diagnostic != "" {
+							return "", fmt.Errorf("helper pod %s failed: %s", item.Metadata.Name, diagnostic)
+						}
+						return "", fmt.Errorf("helper pod %s terminated with phase=Failed", item.Metadata.Name)
+					}
+					if phase == "Succeeded" {
+						return "", fmt.Errorf("helper pod %s terminated with phase=Succeeded", item.Metadata.Name)
+					}
+				}
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			if lastPodName != "" {
+				if diagnostic := helperPodEventDiagnostic(ctx, r, namespace, lastPodName); diagnostic != "" {
+					return "", fmt.Errorf("%w; pod events: %s", waitCtx.Err(), diagnostic)
+				}
+			} else if diagnostic := helperObjectEventDiagnostic(ctx, r, namespace, "Job", jobName); diagnostic != "" {
+				return "", fmt.Errorf("%w; job events: %s", waitCtx.Err(), diagnostic)
+			}
+			return "", waitCtx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func helperPodEventDiagnostic(ctx context.Context, r kubeRawRunner, namespace, podName string) string {
+	return helperObjectEventDiagnostic(ctx, r, namespace, "Pod", podName)
+}
+
+func helperObjectEventDiagnostic(ctx context.Context, r kubeRawRunner, namespace, kind, name string) string {
 	out, err := r.Raw(ctx, []string{
 		"get", "events", "-n", namespace,
-		"--field-selector", "involvedObject.kind=Pod,involvedObject.name=" + podName,
+		"--field-selector", "involvedObject.kind=" + kind + ",involvedObject.name=" + name,
 		"-o", "json",
 	}, nil)
 	if err != nil || strings.TrimSpace(out) == "" {

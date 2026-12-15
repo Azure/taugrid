@@ -9,9 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,7 +54,9 @@ func TestLooksLikeDirectoryHeuristic(t *testing.T) {
 func TestDecodePVCFileLogsPreservesBinaryArtifacts(t *testing.T) {
 	want := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}
 	encoded := base64.StdEncoding.EncodeToString(want)
-	wrapped := encoded[:8] + "\n" + encoded[8:] + "\n"
+	wrapped := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(want)) + "\n" +
+		encoded[:8] + "\n" + encoded[8:] + "\n" +
+		pvcHelperGetEndMarker + "\n"
 	got, err := decodePVCFileLogs("/data/run/profile/rank-0.sqlite", "training-nfs", wrapped)
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +64,38 @@ func TestDecodePVCFileLogsPreservesBinaryArtifacts(t *testing.T) {
 
 	if !bytes.Equal(got, want) {
 		t.Fatalf("decoded bytes=%v want %v", got, want)
+	}
+}
+
+func TestDecodePVCFileLogsRejectsRotatedOrTruncatedLogs(t *testing.T) {
+	full := bytes.Repeat([]byte("0123456789abcdef"), 8)
+	encoded := base64.StdEncoding.EncodeToString(full)
+	line1 := encoded[:64]
+	line2 := encoded[64:128]
+	line3 := encoded[128:]
+
+	rotatedOnLineBoundary := line2 + "\n" + line3 + "\n" + pvcHelperGetEndMarker + "\n"
+	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", rotatedOnLineBoundary); err == nil {
+		t.Fatal("expected error for log rotated on a complete base64 line boundary")
+	}
+
+	missingEnd := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + line1 + "\n" + line2 + "\n" + line3 + "\n"
+	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", missingEnd); err == nil {
+		t.Fatal("expected error for log missing its end marker")
+	}
+
+	droppedMiddleLine := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + line1 + "\n" + line3 + "\n" + pvcHelperGetEndMarker + "\n"
+	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", droppedMiddleLine); err == nil || !strings.Contains(err.Error(), "decoded") {
+		t.Fatalf("expected byte-count mismatch error for dropped line, got: %v", err)
+	}
+
+	emptyFramed := pvcHelperGetBeginMarker + " 0\n\n" + pvcHelperGetEndMarker + "\n"
+	gotEmpty, err := decodePVCFileLogs("/data/run/empty.bin", "blob-training", emptyFramed)
+	if err != nil {
+		t.Fatalf("empty framed artifact error: %v", err)
+	}
+	if len(gotEmpty) != 0 {
+		t.Fatalf("empty framed bytes = %v, want empty", gotEmpty)
 	}
 }
 
@@ -341,5 +377,35 @@ func TestWriteRunGetSavedDirectorySummary(t *testing.T) {
 	}
 	if summary["dest"] != "./results" || summary["files"] != float64(3) || summary["bytes"] != float64(42) {
 		t.Fatalf("json summary = %#v", summary)
+	}
+}
+
+func TestWriteStagedFilePreservesExistingFileOnWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "checkpoint.bin")
+	if err := os.WriteFile(target, []byte("last-good-checkpoint"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeErr := writeStagedFile(target, 0o644, func(w io.Writer) error {
+		if _, err := w.Write([]byte("partial-corrupt")); err != nil {
+			return err
+		}
+		return errors.New("simulated disk full")
+	})
+	if writeErr == nil || !strings.Contains(writeErr.Error(), "simulated disk full") {
+		t.Fatalf("writeStagedFile error = %v, want simulated disk full", writeErr)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "last-good-checkpoint" {
+		t.Fatalf("existing checkpoint was modified: %q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "checkpoint.bin" {
+		t.Fatalf("leftover temp files in dir: %v", entries)
 	}
 }

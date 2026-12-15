@@ -1080,3 +1080,407 @@ func TestWaitForHelperPodPhaseRunning(t *testing.T) {
 		t.Fatal("expected error when helper pod exited early before Running")
 	}
 }
+
+func TestHelperJobYAML_StreamHelperHasNoHardDeadline(t *testing.T) {
+	out, err := helperJobYAML(helperPodSpec{
+		Name:      "tau-dl-run-123",
+		Namespace: "team-a",
+		LabelApp:  "tau-pvc-stream",
+		Image:     pvcHelperImage,
+		PVCName:   "blob-training",
+		Script:    pvcStreamWatchdogScript(),
+		ScriptArgs: []string{
+			pvcStreamLockFile,
+			strconv.Itoa(int(pvcStreamIdleTimeout.Seconds())),
+		},
+	}, int(pvcStreamJobTTLAfterFinished.Seconds()))
+	if err != nil {
+		t.Fatalf("helperJobYAML: %v", err)
+	}
+	if strings.Contains(string(out), "activeDeadlineSeconds:") {
+		t.Fatalf("streaming helper job must not set activeDeadlineSeconds:\n%s", out)
+	}
+	var got helperJobObject
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("re-parse: %v\n%s", err, out)
+	}
+	if got.APIVersion != "batch/v1" || got.Kind != "Job" {
+		t.Fatalf("apiVersion/kind = %q/%q, want batch/v1 Job", got.APIVersion, got.Kind)
+	}
+	if got.Spec.BackoffLimit != 0 || got.Spec.TTLSecondsAfterFinished != int(pvcStreamJobTTLAfterFinished.Seconds()) {
+		t.Fatalf("job spec = %+v", got.Spec)
+	}
+	if got.Spec.Template.Spec.RestartPolicy != "Never" {
+		t.Fatalf("restartPolicy = %q, want Never", got.Spec.Template.Spec.RestartPolicy)
+	}
+	if len(got.Spec.Template.Spec.Containers) != 1 || got.Spec.Template.Spec.Containers[0].Name != "helper" {
+		t.Fatalf("containers = %+v", got.Spec.Template.Spec.Containers)
+	}
+}
+
+func TestWaitForHelperJobPodRunning(t *testing.T) {
+	reads := 0
+	runner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+		if strings.Join(args, " ") != "get pods -n team-a -l job-name=tau-dl-run -o json" {
+			t.Fatalf("unexpected kubectl args: %v", args)
+		}
+		reads++
+		switch reads {
+		case 1:
+			return `{"items":[]}`, nil
+		case 2:
+			return `{"items":[{"metadata":{"name":"tau-dl-run-abcde"},"status":{"phase":"Pending"}}]}`, nil
+		default:
+			return `{"items":[{"metadata":{"name":"tau-dl-run-abcde"},"status":{"phase":"Running"}}]}`, nil
+		}
+	})
+	podName, err := waitForHelperJobPodRunningWithInterval(context.Background(), runner, "team-a", "tau-dl-run", 2*time.Second, 5*time.Millisecond)
+	if err != nil || podName != "tau-dl-run-abcde" {
+		t.Fatalf("waitForHelperJobPodRunning = (%q, %v), want (tau-dl-run-abcde, nil)", podName, err)
+	}
+
+	failedRunner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+		if len(args) > 1 && args[1] == "pods" {
+			return `{"items":[{"metadata":{"name":"tau-dl-run-fail"},"status":{"phase":"Failed"}}]}`, nil
+		}
+		return `{"items":[{"type":"Warning","reason":"FailedMount","message":"mount error"}]}`, nil
+	})
+	if _, err := waitForHelperJobPodRunningWithInterval(context.Background(), failedRunner, "team-a", "tau-dl-run", 2*time.Second, 5*time.Millisecond); err == nil || !strings.Contains(err.Error(), "FailedMount") {
+		t.Fatalf("failed job pod error = %v", err)
+	}
+
+	earlySucceededRunner := rawRunnerFunc(func(_ context.Context, _ []string, _ []byte) (string, error) {
+		return `{"items":[{"metadata":{"name":"tau-dl-run-done"},"status":{"phase":"Succeeded"}}]}`, nil
+	})
+	if _, err := waitForHelperJobPodRunningWithInterval(context.Background(), earlySucceededRunner, "team-a", "tau-dl-run", 2*time.Second, 5*time.Millisecond); err == nil {
+		t.Fatal("expected error when job pod exited early with Succeeded")
+	}
+
+	timeoutRunner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+		if len(args) > 1 && args[1] == "pods" {
+			return `{"items":[]}`, nil
+		}
+		return `{"items":[{"type":"Warning","reason":"FailedCreate","message":"quota exceeded"}]}`, nil
+	})
+	if _, err := waitForHelperJobPodRunningWithInterval(context.Background(), timeoutRunner, "team-a", "tau-dl-run", 25*time.Millisecond, 5*time.Millisecond); err == nil || !strings.Contains(err.Error(), "quota exceeded") {
+		t.Fatalf("timeout job event diagnostic = %v", err)
+	}
+}
+
+func TestPVCFileHelperScriptEmitsFramedByteCount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	dir := t.TempDir()
+	binFile := filepath.Join(dir, "weights.bin")
+	wantBin := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'T', 'A', 'U'}
+	if err := os.WriteFile(binFile, wantBin, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", binFile)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("pvcFileHelperScript failed: %v", err)
+	}
+	got, err := decodePVCFileLogs(binFile, "test-pvc", string(out))
+	if err != nil {
+		t.Fatalf("decodePVCFileLogs: %v", err)
+	}
+	if !bytes.Equal(got, wantBin) {
+		t.Fatalf("decoded = %v, want %v", got, wantBin)
+	}
+
+	emptyFile := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyOut, err := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", emptyFile).Output()
+	if err != nil {
+		t.Fatalf("empty file script failed: %v", err)
+	}
+	gotEmpty, err := decodePVCFileLogs(emptyFile, "test-pvc", string(emptyOut))
+	if err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("empty decode = (%v, %v), want empty", gotEmpty, err)
+	}
+
+	missingCmd := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", filepath.Join(dir, "missing.bin"))
+	var missingStderr bytes.Buffer
+	missingCmd.Stderr = &missingStderr
+	if err := missingCmd.Run(); err == nil || !strings.Contains(missingStderr.String(), pvcHelperNotFoundMarker) {
+		t.Fatalf("missing file result: err=%v stderr=%q", err, missingStderr.String())
+	}
+}
+
+func TestPVCStreamWatchdogKeepsActiveTransferAliveAndCleansUpIdle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	realSleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	fakeSleep := filepath.Join(binDir, "sleep")
+	if err := os.WriteFile(fakeSleep, []byte("#!/bin/sh\nexec \"$TAU_TEST_REAL_SLEEP\" 0.05\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := append(
+		os.Environ(),
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"TAU_TEST_REAL_SLEEP="+realSleep,
+	)
+
+	lockDir := t.TempDir()
+	lockFile := filepath.Join(lockDir, "tau-stream.active")
+
+	holder := exec.Command(realSleep, "30")
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if holder.Process != nil {
+			_ = holder.Process.Kill()
+			_ = holder.Wait()
+		}
+	}()
+	if err := os.WriteFile(lockFile, []byte(strconv.Itoa(holder.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	watchdog := exec.Command("sh", "-c", pvcStreamWatchdogScript(), "helper", lockFile, "2")
+	watchdog.Env = env
+	if err := watchdog.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- watchdog.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("watchdog exited prematurely while transfer was active: %v", err)
+	case <-time.After(350 * time.Millisecond):
+	}
+
+	if err := holder.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = holder.Wait()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("watchdog exited with error after transfer finished: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = watchdog.Process.Kill()
+		t.Fatal("watchdog did not exit after active transfer ended")
+	}
+	if _, err := os.Lstat(lockFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale lock file was not cleaned up: err=%v", err)
+	}
+
+	abandonedLock := filepath.Join(lockDir, "abandoned.active")
+	abandoned := exec.Command("sh", "-c", pvcStreamWatchdogScript(), "helper", abandonedLock, "2")
+	abandoned.Env = env
+	if err := abandoned.Run(); err != nil {
+		t.Fatalf("abandoned watchdog exited with error: %v", err)
+	}
+}
+
+func TestPVCStreamHelperRetriesAfterDelayedBlobFuseVisibility(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	root := t.TempDir()
+	realFind, err := exec.LookPath("find")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	findState := filepath.Join(stateDir, "find-state")
+	sleepState := filepath.Join(stateDir, "sleep-state")
+
+	fakeFind := filepath.Join(binDir, "find")
+	findScript := `#!/bin/sh
+if [ ! -e "$TAU_TEST_FIND_STATE" ]; then
+  : >"$TAU_TEST_FIND_STATE"
+  exit 0
+fi
+if [ ! -e "$TAU_TEST_SLEEP_STATE" ]; then
+  exit 8
+fi
+exec "$TAU_TEST_REAL_FIND" "$@"
+`
+	if err := os.WriteFile(fakeFind, []byte(findScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeSleep := filepath.Join(binDir, "sleep")
+	sleepScript := `#!/bin/sh
+printf '{"visible":true}' >"$TAU_TEST_ROOT/artifact.json"
+: >"$TAU_TEST_SLEEP_STATE"
+`
+	if err := os.WriteFile(fakeSleep, []byte(sleepScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	lockFile := filepath.Join(stateDir, "stream.active")
+	execCtx, cancelExec := context.WithCancel(context.Background())
+	defer cancelExec()
+	cmd := exec.CommandContext(execCtx, "sh", "-c", pvcStreamHelperScript(), "helper", root, "12", lockFile)
+	cmd.Env = append(
+		os.Environ(),
+		"COPYFILE_DISABLE=1",
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"TAU_TEST_FIND_STATE="+findState,
+		"TAU_TEST_SLEEP_STATE="+sleepState,
+		"TAU_TEST_REAL_FIND="+realFind,
+		"TAU_TEST_ROOT="+root,
+	)
+
+	dest := filepath.Join(t.TempDir(), "downloaded")
+	files, total, err := streamTarCommandToDest(cancelExec, cmd, root, "blob-training", dest)
+	if err != nil {
+		t.Fatalf("streamTarCommandToDest: %v", err)
+	}
+	if files != 1 || total != int64(len(`{"visible":true}`)) {
+		t.Fatalf("got (%d files, %d bytes), want (1, %d)", files, total, len(`{"visible":true}`))
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "artifact.json"))
+	if err != nil || string(got) != `{"visible":true}` {
+		t.Fatalf("artifact.json = %q, err=%v", got, err)
+	}
+	if _, err := os.Lstat(lockFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stream lock file was not cleaned up: err=%v", err)
+	}
+
+	missingCtx, cancelMissing := context.WithCancel(context.Background())
+	defer cancelMissing()
+	missingPath := filepath.Join(t.TempDir(), "does-not-exist")
+	missingCmd := exec.CommandContext(missingCtx, "sh", "-c", pvcStreamHelperScript(), "helper", missingPath, "0", lockFile)
+	if _, _, err := streamTarCommandToDest(cancelMissing, missingCmd, missingPath, "blob-training", filepath.Join(t.TempDir(), "missing-dest")); err == nil || !strings.Contains(err.Error(), "result directory not found") {
+		t.Fatalf("missing dir error = %v", err)
+	}
+}
+
+func TestExtractTarStreamPreservesExistingCheckpointOnFailure(t *testing.T) {
+	dest := t.TempDir()
+	ckptPath := filepath.Join(dest, "checkpoint", "weights.bin")
+	if err := os.MkdirAll(filepath.Dir(ckptPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ckptPath, []byte("last-good-checkpoint"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fullArchive := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "checkpoint/weights.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: bytes.Repeat([]byte("A"), 4096)},
+	})
+	truncated := fullArchive[:1024]
+	if _, _, err := extractTarStream(bytes.NewReader(truncated), dest); err == nil {
+		t.Fatal("expected error for truncated tar stream")
+	}
+	got, err := os.ReadFile(ckptPath)
+	if err != nil || string(got) != "last-good-checkpoint" {
+		t.Fatalf("checkpoint destroyed by truncated stream: %q err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tau-stage-") {
+			t.Fatalf("leftover staging directory after failure: %s", entry.Name())
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		archiveFile := filepath.Join(t.TempDir(), "partial.tar")
+		if err := os.WriteFile(archiveFile, fullArchive, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		execCtx, cancelExec := context.WithCancel(context.Background())
+		defer cancelExec()
+		cmd := exec.CommandContext(execCtx, "sh", "-c", "cat \"$1\" && exit 1", "helper", archiveFile)
+		if _, _, err := streamTarCommandToDest(cancelExec, cmd, "/data/run", "blob-training", dest); err == nil {
+			t.Fatal("expected error when remote tar exits non-zero")
+		}
+		got, err = os.ReadFile(ckptPath)
+		if err != nil || string(got) != "last-good-checkpoint" {
+			t.Fatalf("checkpoint overwritten despite remote tar failure: %q err=%v", got, err)
+		}
+		entries, err = os.ReadDir(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".tau-stage-") {
+				t.Fatalf("leftover staging directory after remote failure: %s", entry.Name())
+			}
+		}
+	}
+}
+
+func TestExtractTarStreamRejectsPathCollisions(t *testing.T) {
+	caseCollisionArchive := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "rank-A.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("upper")},
+		{hdr: tar.Header{Name: "rank-a.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("lower")},
+	})
+
+	destForced := t.TempDir()
+	existing := filepath.Join(destForced, "keep.txt")
+	if err := os.WriteFile(existing, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := extractTarStreamWithCaseSensitivity(bytes.NewReader(caseCollisionArchive), destForced, true); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("case-insensitive collision error = %v, want collision error", err)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "keep" {
+		t.Fatalf("existing file modified on collision: %q err=%v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(destForced, "rank-A.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial file committed despite collision: err=%v", err)
+	}
+
+	nestedCaseCollision := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "Sub/rank.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("one")},
+		{hdr: tar.Header{Name: "sub/rank.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("two")},
+	})
+	if _, _, err := extractTarStreamWithCaseSensitivity(bytes.NewReader(nestedCaseCollision), t.TempDir(), true); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("nested case-insensitive collision error = %v", err)
+	}
+
+	exactDuplicate := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "rank-a.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("first")},
+		{hdr: tar.Header{Name: "rank-a.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("second")},
+	})
+	if _, _, err := extractTarStream(bytes.NewReader(exactDuplicate), t.TempDir()); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("exact duplicate error = %v, want collision error", err)
+	}
+
+	probeDir := t.TempDir()
+	probeRoot, err := os.OpenRoot(probeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostCaseInsensitive, err := isCaseInsensitiveRoot(probeRoot)
+	_ = probeRoot.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostDest := t.TempDir()
+	files, _, err := extractTarStream(bytes.NewReader(caseCollisionArchive), hostDest)
+	if hostCaseInsensitive {
+		if err == nil || !strings.Contains(err.Error(), "collision") {
+			t.Fatalf("case-insensitive host error = %v, want collision error", err)
+		}
+	} else {
+		if err != nil || files != 2 {
+			t.Fatalf("case-sensitive host result = (%d, %v), want (2, nil)", files, err)
+		}
+	}
+}

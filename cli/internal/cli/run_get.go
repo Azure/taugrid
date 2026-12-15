@@ -6,7 +6,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -312,10 +314,50 @@ func saveRunGetFile(cmd *cobra.Command, output, dest, remotePath, pvc string, ra
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(target, raw, 0o644); err != nil {
+	if err := writeFileAtomically(target, raw, 0o644); err != nil {
 		return err
 	}
 	return writeRunGetSaved(cmd, output, remotePath, pvc, target, 0, int64(len(raw)), false)
+}
+
+func writeFileAtomically(target string, raw []byte, mode os.FileMode) error {
+	return writeStagedFile(target, mode, func(w io.Writer) error {
+		_, err := w.Write(raw)
+		return err
+	})
+}
+
+func writeStagedFile(target string, mode os.FileMode, writeFn func(io.Writer) error) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".tau-get-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	writeErr := writeFn(tmp)
+	var chmodErr error
+	if writeErr == nil {
+		chmodErr = tmp.Chmod(mode)
+	}
+	var syncErr error
+	if writeErr == nil && chmodErr == nil {
+		syncErr = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, chmodErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func writeRunGetSaved(cmd *cobra.Command, output, remotePath, pvc, savedPath string, fileCount int, totalBytes int64, isDir bool) error {
