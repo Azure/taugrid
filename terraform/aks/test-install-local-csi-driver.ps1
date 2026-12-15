@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $scriptPath = Join-Path $PSScriptRoot "Install-LocalCsiDriver.ps1"
 $ownerLabel = "tau.azure.com/managed-by=terraform-aks"
-$helmArguments = "local-csi-driver oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver --version 0.4.1 --namespace kube-system --labels $ownerLabel --values values.yaml --wait --timeout 15m"
+$helmArguments = "local-csi-driver oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver --version 0.4.1 --namespace local-csi-driver --labels $ownerLabel --values values.yaml --wait --timeout 15m"
 $storageClassApply = "kubectl apply -f storage-class.yaml"
 
 function Invoke-InstallerCase {
@@ -87,7 +87,7 @@ $v1 = "secret/sh.helm.release.v1.local-csi-driver.v1"
 $v2 = "secret/sh.helm.release.v1.local-csi-driver.v2"
 $driver = "csidriver.storage.k8s.io/localdisk.csi.acstor.io"
 
-Invoke-InstallerCase -Name "A fresh cluster must get a new labelled release" -ExpectedCalls @("helm install $helmArguments", $storageClassApply)
+Invoke-InstallerCase -Name "A fresh cluster must get a new labelled release" -ExpectedCalls @("helm install $helmArguments --create-namespace", $storageClassApply)
 Invoke-InstallerCase -Name "A release installed by this module must be upgraded in place" -ReleaseRevisions @($v1, $v2) -OwnedRevisions @($v1, $v2) -RegisteredDriver $driver -ExpectedCalls @("helm upgrade $helmArguments", $storageClassApply)
 Invoke-InstallerCase -Name "Helm 4 must upgrade with client-side apply so it doesn't conflict with the driver's webhook certificate" -ReleaseRevisions @($v1, $v2) -OwnedRevisions @($v1, $v2) -RegisteredDriver $driver -HelmVersion "v4.1.1" -ExpectedCalls @("helm upgrade $helmArguments --server-side=false", $storageClassApply)
 Invoke-InstallerCase -Name "A failed first install by this module must be retried as an upgrade" -ReleaseRevisions @($v1) -OwnedRevisions @($v1) -ExpectedCalls @("helm upgrade $helmArguments", $storageClassApply)

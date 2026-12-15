@@ -13,7 +13,7 @@ values_file="$6"
 storage_class_manifest="$7"
 owner_label="$8"
 release="local-csi-driver"
-namespace="kube-system"
+namespace="local-csi-driver"
 chart="oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver"
 csi_driver="localdisk.csi.acstor.io"
 
@@ -52,7 +52,7 @@ else
     echo "CSIDriver $csi_driver is already registered by an install that this module didn't create, for example Azure Container Storage. Only one copy of the driver can run per cluster. Set local_nvme_enabled = false and reuse that install's StorageClass." >&2
     exit 1
   fi
-  helm install "${helm_arguments[@]}"
+  helm install "${helm_arguments[@]}" --create-namespace
 fi
 
 kubectl apply -f "$storage_class_manifest"

@@ -25,7 +25,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $release = "local-csi-driver"
-$namespace = "kube-system"
+$namespace = "local-csi-driver"
 $chart = "oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver"
 $csiDriver = "localdisk.csi.acstor.io"
 
@@ -69,7 +69,7 @@ else {
     if ($registeredDriver) {
         throw "CSIDriver $csiDriver is already registered by an install that this module didn't create, for example Azure Container Storage. Only one copy of the driver can run per cluster. Set local_nvme_enabled = false and reuse that install's StorageClass."
     }
-    Invoke-Native helm (@("install") + $helmArguments)
+    Invoke-Native helm (@("install") + $helmArguments + @("--create-namespace"))
 }
 
 Invoke-Native kubectl @("apply", "-f", $StorageClassManifest)

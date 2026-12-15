@@ -406,18 +406,23 @@ default `Standard_NC24ads_A100_v4` has one. Terraform then:
    this module didn't install, for example from Azure Container Storage. Only
    one copy of the driver can run per cluster. Reuse that install's
    StorageClass in the profile instead. Before every Helm write, Terraform
-   checks ownership again: it upgrades the `kube-system/local-csi-driver`
-   release only if every revision carries the
-   `tau.azure.com/managed-by=terraform-aks` label, and otherwise runs
+   checks ownership again: it upgrades the
+   `local-csi-driver/local-csi-driver` release only if every revision carries
+   the `tau.azure.com/managed-by=terraform-aks` label, and otherwise runs
    `helm install` only when no such release or CSIDriver exists. So a retried
    or re-enabled apply upgrades this module's own install in place and never
    takes over another one. With Helm 4, both commands use client-side apply,
    because the driver rewrites its webhook certificate Secret after install
    and a server-side apply upgrade would conflict with it.
 2. Installs the [Azure local-csi-driver](https://github.com/Azure/local-csi-driver)
-   Helm chart, pinned by `local_csi_driver_chart_version`, into `kube-system`.
-   Its node DaemonSet runs only on the GPU pool and never on AKS Flex nodes.
-   The driver stripes each node's NVMe disks into one LVM volume group.
+   Helm chart, pinned by `local_csi_driver_chart_version`, into its own
+   `local-csi-driver` namespace. The chart lets the driver read and write every
+   Secret in its namespace to rotate its webhook certificate, so the namespace
+   holds nothing else. The node pods are privileged, so a policy that blocks
+   privileged containers outside system namespaces, such as the Azure Policy
+   built-in for AKS, must exclude `local-csi-driver`. The node DaemonSet runs
+   only on the GPU pool and never on AKS Flex nodes. The driver stripes each
+   node's NVMe disks into one LVM volume group.
 3. Creates the StorageClass `local` with `WaitForFirstConsumer`.
 
 Each GPU node then publishes a `CSIStorageCapacity` object for `local`, which
@@ -472,12 +477,13 @@ provisioned is gone. Other StorageClasses may use the same driver besides
    kubectl get pv -o jsonpath='{range .items[?(@.spec.csi.driver=="localdisk.csi.acstor.io")]}{.metadata.name}{"\n"}{end}'
    ```
 
-5. Remove the driver and its StorageClasses:
+5. Remove the driver, its StorageClasses, and its namespace:
 
    ```bash
    printf '%s\n' "$classes" | xargs kubectl delete storageclass
-   helm uninstall local-csi-driver --namespace kube-system
+   helm uninstall local-csi-driver --namespace local-csi-driver
    kubectl delete csidriver localdisk.csi.acstor.io
+   kubectl delete namespace local-csi-driver
    ```
 
 ## Optional workspace bootstrap

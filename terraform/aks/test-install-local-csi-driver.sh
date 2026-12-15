@@ -39,7 +39,7 @@ run_installer() {
   )
 }
 
-expected_helm_arguments="local-csi-driver oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver --version 0.4.1 --namespace kube-system --labels $owner_label --values values.yaml --wait --timeout 15m"
+expected_helm_arguments="local-csi-driver oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver --version 0.4.1 --namespace local-csi-driver --labels $owner_label --values values.yaml --wait --timeout 15m"
 
 expect_calls() {
   local description="$1"
@@ -67,7 +67,7 @@ expect_refusal() {
 
 run_installer
 expect_calls "A fresh cluster must get a new labelled release and the StorageClass." \
-  "helm install $expected_helm_arguments"$'\n'"kubectl apply -f storage-class.yaml"
+  "helm install $expected_helm_arguments --create-namespace"$'\n'"kubectl apply -f storage-class.yaml"
 
 RELEASE_REVISIONS=$'secret/sh.helm.release.v1.local-csi-driver.v1\nsecret/sh.helm.release.v1.local-csi-driver.v2'
 OWNED_REVISIONS="$RELEASE_REVISIONS"
