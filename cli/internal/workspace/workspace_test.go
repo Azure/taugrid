@@ -104,3 +104,83 @@ func TestNewQuotaRequestDefaultsNamespaceAndMode(t *testing.T) {
 		t.Fatalf("mutation mode = %q, want ReportOnly", req.Spec.MutationMode)
 	}
 }
+
+func TestParseMetricsOffloadDefaults(t *testing.T) {
+	w, err := Parse([]byte(`{
+	  "apiVersion": "tau.azure.com/v1alpha1",
+	  "kind": "TauWorkspace",
+	  "metadata": {"name": "sample", "namespace": "tau-system", "generation": 1},
+	  "spec": {
+	    "queue": "sample",
+	    "defaults": {
+	      "metricsOffload": {
+	        "enabled": true,
+	        "image": "mcr.microsoft.com/taugrid/collector:0.6.0",
+	        "adxClusterURI": "https://ws.kusto.windows.net",
+	        "adxDatabase": "WsMetrics",
+	        "adxTable": "WsEvents",
+	        "adxMapping": "WsEventsJson",
+	        "adxClientID": "11111111-1111-1111-1111-111111111111",
+	        "out": "/var/run/tau/ws-offload"
+	      }
+	    },
+	    "workloadIdentity": {
+	      "serviceAccountName": "tau-workload",
+	      "clientId": "22222222-2222-2222-2222-222222222222"
+	    }
+	  },
+	  "status": {
+	    "conditions": [{"type": "WorkloadIdentityReady", "status": "True", "reason": "Bound"}]
+	  }
+	}`))
+	if err != nil {
+		t.Fatalf("Parse workspace: %v", err)
+	}
+	mo := w.Spec.Defaults.MetricsOffload
+	if mo == nil || mo.Enabled == nil || !*mo.Enabled ||
+		mo.Image != "mcr.microsoft.com/taugrid/collector:0.6.0" ||
+		mo.ADXClusterURI != "https://ws.kusto.windows.net" ||
+		mo.ADXDatabase != "WsMetrics" ||
+		mo.ADXTable != "WsEvents" ||
+		mo.ADXMapping != "WsEventsJson" ||
+		mo.ADXClientID != "11111111-1111-1111-1111-111111111111" ||
+		mo.Out != "/var/run/tau/ws-offload" {
+		t.Fatalf("unexpected workspace metricsOffload: %#v", mo)
+	}
+	cond, ok := FindCondition(w, ConditionWorkloadIdentityReady)
+	if !ok || cond.Status != "True" {
+		t.Fatalf("FindCondition(WorkloadIdentityReady) = %+v, %v", cond, ok)
+	}
+
+	cluster, err := ParseCluster([]byte(`{
+	  "apiVersion": "tau.azure.com/v1alpha1",
+	  "kind": "TauCluster",
+	  "metadata": {"name": "cluster"},
+	  "spec": {
+	    "workspaceDefaults": {
+	      "metricsOffload": {
+	        "enabled": true,
+	        "image": "mcr.microsoft.com/taugrid/collector:0.5.0",
+	        "adxClusterURI": "https://cluster.kusto.windows.net",
+	        "adxDatabase": "ClusterMetrics",
+	        "adxTable": "ClusterEvents",
+	        "adxMapping": "ClusterEventsJson",
+	        "out": "/var/run/tau/cluster-offload"
+	      }
+	    }
+	  }
+	}`))
+	if err != nil {
+		t.Fatalf("ParseCluster: %v", err)
+	}
+	cmo := cluster.Spec.WorkspaceDefaults.MetricsOffload
+	if cmo == nil || !cmo.Enabled ||
+		cmo.Image != "mcr.microsoft.com/taugrid/collector:0.5.0" ||
+		cmo.ADXClusterURI != "https://cluster.kusto.windows.net" ||
+		cmo.ADXDatabase != "ClusterMetrics" ||
+		cmo.ADXTable != "ClusterEvents" ||
+		cmo.ADXMapping != "ClusterEventsJson" ||
+		cmo.Out != "/var/run/tau/cluster-offload" {
+		t.Fatalf("unexpected cluster metricsOffload: %#v", cmo)
+	}
+}
