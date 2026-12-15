@@ -36,6 +36,9 @@ helm_arguments=(
   --wait
   --timeout 15m
 )
+if [[ "$(helm version --template '{{.Version}}')" != v3.* ]]; then
+  helm_arguments+=(--server-side=false)
+fi
 
 if [[ -n "$release_revisions" ]]; then
   if [[ "$owned_revisions" != "$release_revisions" ]]; then

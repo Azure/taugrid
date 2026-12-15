@@ -53,6 +53,10 @@ Invoke-Native az @("aks", "get-credentials", "--admin", "--subscription", $Subsc
 $releaseRevisions = Get-NativeOutput kubectl @("get", "secret", "--namespace", $namespace, "--selector", "owner=helm,name=$release", "--output=name")
 $ownedRevisions = Get-NativeOutput kubectl @("get", "secret", "--namespace", $namespace, "--selector", "owner=helm,name=$release,$OwnerLabel", "--output=name")
 $helmArguments = @($release, $chart, "--version", $ChartVersion, "--namespace", $namespace, "--labels", $OwnerLabel, "--values", $ValuesFile, "--wait", "--timeout", "15m")
+$helmVersion = Get-NativeOutput helm @("version", "--template", "{{.Version}}")
+if (-not $helmVersion.StartsWith("v3.")) {
+    $helmArguments += "--server-side=false"
+}
 
 if ($releaseRevisions) {
     if ($ownedRevisions -ne $releaseRevisions) {

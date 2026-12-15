@@ -13,7 +13,13 @@ run_installer() {
   : > "$call_log"
   (
     az() { :; }
-    helm() { printf 'helm %s\n' "$*" >> "$call_log"; }
+    helm() {
+      if [[ "$1" == "version" ]]; then
+        printf '%s' "${HELM_VERSION:-v3.19.0}"
+      else
+        printf 'helm %s\n' "$*" >> "$call_log"
+      fi
+    }
     kubectl() {
       if [[ "$1 $2" == "get secret" ]]; then
         if [[ "$*" == *",$owner_label "* ]]; then
@@ -69,6 +75,12 @@ REGISTERED_DRIVER="csidriver.storage.k8s.io/localdisk.csi.acstor.io"
 run_installer
 expect_calls "A release installed by this module must be upgraded in place." \
   "helm upgrade $expected_helm_arguments"$'\n'"kubectl apply -f storage-class.yaml"
+
+HELM_VERSION="v4.1.1"
+run_installer
+expect_calls "Helm 4 must upgrade with client-side apply so it doesn't conflict with the driver's webhook certificate." \
+  "helm upgrade $expected_helm_arguments --server-side=false"$'\n'"kubectl apply -f storage-class.yaml"
+HELM_VERSION=""
 
 RELEASE_REVISIONS="secret/sh.helm.release.v1.local-csi-driver.v1"
 OWNED_REVISIONS="$RELEASE_REVISIONS"

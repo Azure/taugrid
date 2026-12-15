@@ -411,7 +411,9 @@ default `Standard_NC24ads_A100_v4` has one. Terraform then:
    `tau.azure.com/managed-by=terraform-aks` label, and otherwise runs
    `helm install` only when no such release or CSIDriver exists. So a retried
    or re-enabled apply upgrades this module's own install in place and never
-   takes over another one.
+   takes over another one. With Helm 4, both commands use client-side apply,
+   because the driver rewrites its webhook certificate Secret after install
+   and a server-side apply upgrade would conflict with it.
 2. Installs the [Azure local-csi-driver](https://github.com/Azure/local-csi-driver)
    Helm chart, pinned by `local_csi_driver_chart_version`, into `kube-system`.
    Its node DaemonSet runs only on the GPU pool and never on AKS Flex nodes.
@@ -464,7 +466,7 @@ provisioned is gone. Other StorageClasses may use the same driver besides
    claim for 600 seconds unless the run sets `run.ttl_seconds_after_finished`.
 
    ```bash
-   for class in $classes; do
+   printf '%s\n' "$classes" | while read -r class; do
      kubectl get pvc --all-namespaces -o jsonpath="{range .items[?(@.spec.storageClassName==\"$class\")]}{.metadata.namespace}/{.metadata.name}{\"\n\"}{end}"
    done
    kubectl get pv -o jsonpath='{range .items[?(@.spec.csi.driver=="localdisk.csi.acstor.io")]}{.metadata.name}{"\n"}{end}'
@@ -473,7 +475,7 @@ provisioned is gone. Other StorageClasses may use the same driver besides
 5. Remove the driver and its StorageClasses:
 
    ```bash
-   kubectl delete storageclass $classes
+   printf '%s\n' "$classes" | xargs kubectl delete storageclass
    helm uninstall local-csi-driver --namespace kube-system
    kubectl delete csidriver localdisk.csi.acstor.io
    ```
