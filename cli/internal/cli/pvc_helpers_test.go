@@ -1081,7 +1081,7 @@ func TestWaitForHelperPodPhaseRunning(t *testing.T) {
 	}
 }
 
-func TestHelperJobYAML_StreamHelperHasNoHardDeadline(t *testing.T) {
+func TestHelperJobYAML_StreamHelperBoundsStartupOnlyOnJob(t *testing.T) {
 	out, err := helperJobYAML(helperPodSpec{
 		Name:      "tau-dl-run-123",
 		Namespace: "team-a",
@@ -1093,12 +1093,9 @@ func TestHelperJobYAML_StreamHelperHasNoHardDeadline(t *testing.T) {
 			pvcStreamLockFile,
 			strconv.Itoa(int(pvcStreamIdleTimeout.Seconds())),
 		},
-	}, int(pvcStreamJobTTLAfterFinished.Seconds()))
+	}, int(pvcStreamStartupDeadline.Seconds()), int(pvcStreamJobTTLAfterFinished.Seconds()))
 	if err != nil {
 		t.Fatalf("helperJobYAML: %v", err)
-	}
-	if strings.Contains(string(out), "activeDeadlineSeconds:") {
-		t.Fatalf("streaming helper job must not set activeDeadlineSeconds:\n%s", out)
 	}
 	var got helperJobObject
 	if err := yaml.Unmarshal(out, &got); err != nil {
@@ -1110,12 +1107,155 @@ func TestHelperJobYAML_StreamHelperHasNoHardDeadline(t *testing.T) {
 	if got.Spec.BackoffLimit != 0 || got.Spec.TTLSecondsAfterFinished != int(pvcStreamJobTTLAfterFinished.Seconds()) {
 		t.Fatalf("job spec = %+v", got.Spec)
 	}
+	if got.Spec.ActiveDeadlineSeconds != int(pvcStreamStartupDeadline.Seconds()) {
+		t.Fatalf("job activeDeadlineSeconds = %d, want %d", got.Spec.ActiveDeadlineSeconds, int(pvcStreamStartupDeadline.Seconds()))
+	}
+	if got.Spec.Template.Spec.ActiveDeadlineSeconds != 0 {
+		t.Fatalf("pod template activeDeadlineSeconds = %d, want 0 so clearing Job deadline allows unbounded active transfers", got.Spec.Template.Spec.ActiveDeadlineSeconds)
+	}
 	if got.Spec.Template.Spec.RestartPolicy != "Never" {
 		t.Fatalf("restartPolicy = %q, want Never", got.Spec.Template.Spec.RestartPolicy)
 	}
 	if len(got.Spec.Template.Spec.Containers) != 1 || got.Spec.Template.Spec.Containers[0].Name != "helper" {
 		t.Fatalf("containers = %+v", got.Spec.Template.Spec.Containers)
 	}
+}
+
+func TestRunWithPVCStreamHelperJobLifecycleAndCleanup(t *testing.T) {
+	t.Run("happy path clears startup deadline and deletes with cascade=background", func(t *testing.T) {
+		var calls []string
+		var appliedJob helperJobObject
+		podReads := 0
+		runner := rawRunnerFunc(func(_ context.Context, args []string, stdin []byte) (string, error) {
+			joined := strings.Join(args, " ")
+			calls = append(calls, joined)
+			switch {
+			case len(args) >= 2 && args[1] == "team-a" && args[2] == "get" && args[3] == "pvc":
+				return `{"spec":{"storageClassName":"portable"},"status":{"phase":"Pending"}}`, nil
+			case args[0] == "apply":
+				if err := yaml.Unmarshal(stdin, &appliedJob); err != nil {
+					t.Fatalf("unmarshal applied job: %v", err)
+				}
+				return "job.batch/created\n", nil
+			case args[0] == "get" && args[1] == "pods":
+				podReads++
+				if podReads == 1 {
+					return `{"items":[{"metadata":{"name":"helper-pod-1"},"status":{"phase":"Pending"}}]}`, nil
+				}
+				return `{"items":[{"metadata":{"name":"helper-pod-1"},"status":{"phase":"Running"}}]}`, nil
+			case args[0] == "patch" && args[1] == "job":
+				return "job.batch/patched\n", nil
+			case args[0] == "delete" && args[1] == "job":
+				return "job.batch/deleted\n", nil
+			default:
+				t.Fatalf("unexpected kubectl args: %v", args)
+				return "", nil
+			}
+		})
+
+		ranWithPod := ""
+		err := runWithPVCStreamHelperJob(
+			context.Background(), runner, "team-a", "tau-get", "demo", "blob-training", "tau-pvc-get",
+			2*time.Second, 5*time.Millisecond,
+			func(podName string) error {
+				ranWithPod = podName
+				// Patch must already have cleared the startup deadline before transfer starts.
+				if !strings.Contains(calls[len(calls)-1], `patch job -n team-a`) {
+					t.Fatalf("expected deadline patch immediately before transfer, calls=%v", calls)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("runWithPVCStreamHelperJob: %v", err)
+		}
+		if ranWithPod != "helper-pod-1" {
+			t.Fatalf("ranWithPod = %q, want helper-pod-1", ranWithPod)
+		}
+		if appliedJob.Kind != "Job" || appliedJob.Spec.ActiveDeadlineSeconds != int(pvcStreamStartupDeadline.Seconds()) || appliedJob.Spec.Template.Spec.ActiveDeadlineSeconds != 0 {
+			t.Fatalf("applied job = %+v", appliedJob)
+		}
+		patchCall := calls[len(calls)-2]
+		if !strings.Contains(patchCall, `--type=merge -p {"spec":{"activeDeadlineSeconds":null}}`) {
+			t.Fatalf("patch call = %q", patchCall)
+		}
+		deleteCall := calls[len(calls)-1]
+		if !strings.Contains(deleteCall, "--cascade=background") || strings.Contains(deleteCall, "--propagation-policy") {
+			t.Fatalf("delete call = %q, want --cascade=background without --propagation-policy", deleteCall)
+		}
+	})
+
+	t.Run("startup timeout deletes job and reports cleanup error", func(t *testing.T) {
+		var calls []string
+		runner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+			joined := strings.Join(args, " ")
+			calls = append(calls, joined)
+			switch {
+			case len(args) >= 4 && args[2] == "get" && args[3] == "pvc":
+				return `{"spec":{"storageClassName":"portable"},"status":{"phase":"Pending"}}`, nil
+			case args[0] == "apply":
+				return "job.batch/created\n", nil
+			case args[0] == "get" && args[1] == "pods":
+				return `{"items":[{"metadata":{"name":"helper-pod-pending"},"status":{"phase":"Pending"}}]}`, nil
+			case args[0] == "get" && args[1] == "events":
+				return `{"items":[]}`, nil
+			case args[0] == "delete" && args[1] == "job":
+				return "", errors.New("delete forbidden")
+			default:
+				t.Fatalf("unexpected kubectl args: %v", args)
+				return "", nil
+			}
+		})
+
+		err := runWithPVCStreamHelperJob(
+			context.Background(), runner, "team-a", "tau-dl", "demo", "blob-training", "tau-pvc-stream",
+			25*time.Millisecond, 5*time.Millisecond,
+			func(string) error {
+				t.Fatal("transfer must not start after startup timeout")
+				return nil
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "context deadline exceeded") || !strings.Contains(err.Error(), "delete forbidden") {
+			t.Fatalf("expected both startup timeout and cleanup error, got: %v", err)
+		}
+		for _, c := range calls {
+			if strings.HasPrefix(c, "patch job") {
+				t.Fatalf("startup deadline must not be cleared on timeout: %v", calls)
+			}
+		}
+		if !strings.Contains(calls[len(calls)-1], "--cascade=background") {
+			t.Fatalf("expected --cascade=background delete on startup timeout, calls=%v", calls)
+		}
+	})
+
+	t.Run("cleanup error reported even after successful transfer", func(t *testing.T) {
+		runner := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+			switch {
+			case len(args) >= 4 && args[2] == "get" && args[3] == "pvc":
+				return `{"spec":{"storageClassName":"portable"},"status":{"phase":"Pending"}}`, nil
+			case args[0] == "apply":
+				return "job.batch/created\n", nil
+			case args[0] == "get" && args[1] == "pods":
+				return `{"items":[{"metadata":{"name":"helper-pod-1"},"status":{"phase":"Running"}}]}`, nil
+			case args[0] == "patch" && args[1] == "job":
+				return "job.batch/patched\n", nil
+			case args[0] == "delete" && args[1] == "job":
+				return "", errors.New("apiserver unavailable")
+			default:
+				t.Fatalf("unexpected kubectl args: %v", args)
+				return "", nil
+			}
+		})
+
+		err := runWithPVCStreamHelperJob(
+			context.Background(), runner, "team-a", "tau-get", "demo", "blob-training", "tau-pvc-get",
+			2*time.Second, 5*time.Millisecond,
+			func(string) error { return nil },
+		)
+		if err == nil || !strings.Contains(err.Error(), "apiserver unavailable") {
+			t.Fatalf("expected cleanup error to be surfaced, got: %v", err)
+		}
+	})
 }
 
 func TestWaitForHelperJobPodRunning(t *testing.T) {
@@ -1167,48 +1307,95 @@ func TestWaitForHelperJobPodRunning(t *testing.T) {
 	}
 }
 
-func TestPVCFileHelperScriptEmitsFramedByteCount(t *testing.T) {
+func TestPVCFileStreamHelperScriptStreamsBinaryEmptyAndLargeFiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test executes a POSIX shell script")
 	}
-	dir := t.TempDir()
-	binFile := filepath.Join(dir, "weights.bin")
+	srcDir := t.TempDir()
+	lockDir := t.TempDir()
+	lockFile := filepath.Join(lockDir, "file-stream.active")
+
+	binFile := filepath.Join(srcDir, "weights.bin")
 	wantBin := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'T', 'A', 'U'}
+	wantBin = append(wantBin, []byte("\n"+pvcHelperGetEndMarker+"\n")...)
 	if err := os.WriteFile(binFile, wantBin, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", binFile)
-	out, err := cmd.Output()
+	execCtx, cancelExec := context.WithCancel(context.Background())
+	defer cancelExec()
+	cmd := exec.CommandContext(execCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", binFile, lockFile)
+	var buf bytes.Buffer
+	n, err := streamPVCFileCommand(cancelExec, cmd, binFile, "test-pvc", &buf)
 	if err != nil {
-		t.Fatalf("pvcFileHelperScript failed: %v", err)
+		t.Fatalf("streamPVCFileCommand: %v", err)
 	}
-	got, err := decodePVCFileLogs(binFile, "test-pvc", string(out))
-	if err != nil {
-		t.Fatalf("decodePVCFileLogs: %v", err)
+	if n != int64(len(wantBin)) || !bytes.Equal(buf.Bytes(), wantBin) {
+		t.Fatalf("streamed = (%d, %v), want (%d, %v)", n, buf.Bytes(), len(wantBin), wantBin)
 	}
-	if !bytes.Equal(got, wantBin) {
-		t.Fatalf("decoded = %v, want %v", got, wantBin)
+	if _, err := os.Lstat(lockFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file was not cleaned up: err=%v", err)
 	}
 
-	emptyFile := filepath.Join(dir, "empty.bin")
+	// Stream a multi-MiB binary file directly to a destination directory (no log rotation limit).
+	largeFile := filepath.Join(srcDir, "large-ckpt.bin")
+	wantLarge := bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef, '\n', 0x00, 0x7f, 0x80}, 256*1024) // 2 MiB
+	if err := os.WriteFile(largeFile, wantLarge, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	destDir := t.TempDir()
+	largeCtx, cancelLarge := context.WithCancel(context.Background())
+	defer cancelLarge()
+	largeCmd := exec.CommandContext(largeCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", largeFile, lockFile)
+	savedPath, totalBytes, err := streamPVCFileCommandToDest(cancelLarge, largeCmd, "/data/run/large-ckpt.bin", "test-pvc", destDir)
+	if err != nil {
+		t.Fatalf("streamPVCFileCommandToDest(large): %v", err)
+	}
+	if savedPath != filepath.Join(destDir, "large-ckpt.bin") || totalBytes != int64(len(wantLarge)) {
+		t.Fatalf("saved = (%q, %d), want (%q, %d)", savedPath, totalBytes, filepath.Join(destDir, "large-ckpt.bin"), len(wantLarge))
+	}
+	gotLarge, err := os.ReadFile(savedPath)
+	if err != nil || !bytes.Equal(gotLarge, wantLarge) {
+		t.Fatalf("large file mismatch: len=%d err=%v", len(gotLarge), err)
+	}
+
+	// Empty file.
+	emptyFile := filepath.Join(srcDir, "empty.bin")
 	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	emptyOut, err := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", emptyFile).Output()
-	if err != nil {
-		t.Fatalf("empty file script failed: %v", err)
-	}
-	gotEmpty, err := decodePVCFileLogs(emptyFile, "test-pvc", string(emptyOut))
-	if err != nil || len(gotEmpty) != 0 {
-		t.Fatalf("empty decode = (%v, %v), want empty", gotEmpty, err)
+	emptyCtx, cancelEmpty := context.WithCancel(context.Background())
+	defer cancelEmpty()
+	emptyCmd := exec.CommandContext(emptyCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", emptyFile, lockFile)
+	var emptyBuf bytes.Buffer
+	emptyN, err := streamPVCFileCommand(cancelEmpty, emptyCmd, emptyFile, "test-pvc", &emptyBuf)
+	if err != nil || emptyN != 0 || emptyBuf.Len() != 0 {
+		t.Fatalf("empty stream = (%d, %v, %v), want empty", emptyN, emptyBuf.Bytes(), err)
 	}
 
-	missingCmd := exec.Command("sh", "-c", pvcFileHelperScript(), "helper", filepath.Join(dir, "missing.bin"))
-	var missingStderr bytes.Buffer
-	missingCmd.Stderr = &missingStderr
-	if err := missingCmd.Run(); err == nil || !strings.Contains(missingStderr.String(), pvcHelperNotFoundMarker) {
-		t.Fatalf("missing file result: err=%v stderr=%q", err, missingStderr.String())
+	// Missing file preserves "result artifact not found at " contract.
+	missingCtx, cancelMissing := context.WithCancel(context.Background())
+	defer cancelMissing()
+	missingPath := filepath.Join(srcDir, "missing.bin")
+	missingCmd := exec.CommandContext(missingCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", missingPath, lockFile)
+	if _, err := streamPVCFileCommand(cancelMissing, missingCmd, missingPath, "test-pvc", &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "result artifact not found at ") {
+		t.Fatalf("missing file error = %v", err)
+	}
+
+	// Remote failure mid-stream must preserve existing local file.
+	existingDest := filepath.Join(destDir, "existing.bin")
+	if err := os.WriteFile(existingDest, []byte("last-good"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failCtx, cancelFail := context.WithCancel(context.Background())
+	defer cancelFail()
+	failCmd := exec.CommandContext(failCtx, "sh", "-c", "printf '%s 100\\npartial' \"$1\" && exit 1", "helper", pvcHelperGetBeginMarker)
+	if _, _, err := streamPVCFileCommandToDest(cancelFail, failCmd, "/data/run/existing.bin", "test-pvc", existingDest); err == nil {
+		t.Fatal("expected error for truncated remote file stream")
+	}
+	gotExisting, err := os.ReadFile(existingDest)
+	if err != nil || string(gotExisting) != "last-good" {
+		t.Fatalf("existing file corrupted on failed stream: %q err=%v", gotExisting, err)
 	}
 }
 
@@ -1453,6 +1640,34 @@ func TestExtractTarStreamRejectsPathCollisions(t *testing.T) {
 		t.Fatalf("nested case-insensitive collision error = %v", err)
 	}
 
+	dirSpellingCollision := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "Train/weights", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("weights")},
+		{hdr: tar.Header{Name: "train/metrics", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("metrics")},
+	})
+	dirCollisionDest := t.TempDir()
+	if _, _, err := extractTarStreamWithCaseSensitivity(bytes.NewReader(dirSpellingCollision), dirCollisionDest, true); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("directory spelling collision error = %v, want collision error", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dirCollisionDest, "Train")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial directory committed despite spelling collision: err=%v", err)
+	}
+
+	nestedDirSpellingCollision := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "a/Train/weights", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("weights")},
+		{hdr: tar.Header{Name: "a/train/metrics", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("metrics")},
+	})
+	if _, _, err := extractTarStreamWithCaseSensitivity(bytes.NewReader(nestedDirSpellingCollision), t.TempDir(), true); err == nil || !strings.Contains(err.Error(), "collision") {
+		t.Fatalf("nested directory spelling collision error = %v, want collision error", err)
+	}
+
+	sameSpellingDir := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "Train/weights", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("weights")},
+		{hdr: tar.Header{Name: "Train/metrics", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("metrics")},
+	})
+	if files, _, err := extractTarStreamWithCaseSensitivity(bytes.NewReader(sameSpellingDir), t.TempDir(), true); err != nil || files != 2 {
+		t.Fatalf("same-spelling dir files = (%d, %v), want (2, nil)", files, err)
+	}
+
 	exactDuplicate := makeTarArchive(t, []tarTestEntry{
 		{hdr: tar.Header{Name: "rank-a.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("first")},
 		{hdr: tar.Header{Name: "rank-a.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("second")},
@@ -1478,9 +1693,153 @@ func TestExtractTarStreamRejectsPathCollisions(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "collision") {
 			t.Fatalf("case-insensitive host error = %v, want collision error", err)
 		}
+		if _, _, err := extractTarStream(bytes.NewReader(dirSpellingCollision), t.TempDir()); err == nil || !strings.Contains(err.Error(), "collision") {
+			t.Fatalf("case-insensitive host dir spelling error = %v, want collision error", err)
+		}
 	} else {
 		if err != nil || files != 2 {
 			t.Fatalf("case-sensitive host result = (%d, %v), want (2, nil)", files, err)
 		}
+		if files, _, err := extractTarStream(bytes.NewReader(dirSpellingCollision), t.TempDir()); err != nil || files != 2 {
+			t.Fatalf("case-sensitive host dir spelling result = (%d, %v), want (2, nil)", files, err)
+		}
 	}
+}
+
+func TestExtractTarStreamRollsBackEarlierReplacementsOnCommitFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions do not apply on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses read-only directory permission checks")
+	}
+
+	dest := t.TempDir()
+	writableDir := filepath.Join(dest, "checkpoint")
+	readonlyDir := filepath.Join(dest, "readonly-child")
+	if err := os.MkdirAll(writableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(readonlyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shard0 := filepath.Join(writableDir, "shard-0.bin")
+	shard1 := filepath.Join(readonlyDir, "shard-1.bin")
+	if err := os.WriteFile(shard0, []byte("old-shard-0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shard1, []byte("old-shard-1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readonlyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(readonlyDir, 0o755)
+	})
+
+	archive := makeTarArchive(t, []tarTestEntry{
+		{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-0")},
+		{hdr: tar.Header{Name: "newdir/extra.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-extra")},
+		{hdr: tar.Header{Name: "readonly-child/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-1")},
+	})
+	if _, _, err := extractTarStream(bytes.NewReader(archive), dest); err == nil {
+		t.Fatal("expected commit failure on read-only child directory")
+	}
+
+	got0, err := os.ReadFile(shard0)
+	if err != nil || string(got0) != "old-shard-0" {
+		t.Fatalf("shard-0 was not restored after commit failure: %q err=%v", got0, err)
+	}
+	fi0, err := os.Stat(shard0)
+	if err != nil || fi0.Mode().Perm() != 0o600 {
+		t.Fatalf("shard-0 mode after rollback = %v, err=%v, want 0600", fi0, err)
+	}
+	got1, err := os.ReadFile(shard1)
+	if err != nil || string(got1) != "old-shard-1" {
+		t.Fatalf("shard-1 was modified: %q err=%v", got1, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "newdir")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("newly created dir was not rolled back: err=%v", err)
+	}
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".tau-stage-") {
+			t.Fatalf("leftover staging directory after rollback: %s", entry.Name())
+		}
+	}
+}
+
+func TestExtractTarStreamPreservesPrivatePermissionsAndHonorsUmask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions and umask do not apply on Windows")
+	}
+
+	t.Run("refresh does not broaden existing file modes", func(t *testing.T) {
+		setTestUmask(t, 0o022)
+		dest := t.TempDir()
+		if err := os.Chmod(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		privFile := filepath.Join(dest, "weights.bin")
+		privScript := filepath.Join(dest, "run.sh")
+		groupFile := filepath.Join(dest, "metrics.json")
+		if err := os.WriteFile(privFile, []byte("old-w"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(privScript, []byte("old-s"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(groupFile, []byte("old-m"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(groupFile, 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		archive := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "weights.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-w")},
+			{hdr: tar.Header{Name: "run.sh", Typeflag: tar.TypeReg, Mode: 0o755}, body: []byte("new-s")},
+			{hdr: tar.Header{Name: "metrics.json", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-m")},
+			{hdr: tar.Header{Name: "brand-new.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new")},
+		})
+		if _, _, err := extractTarStream(bytes.NewReader(archive), dest); err != nil {
+			t.Fatalf("extractTarStream: %v", err)
+		}
+		for name, wantMode := range map[string]os.FileMode{
+			"weights.bin":   0o600,
+			"run.sh":        0o700,
+			"metrics.json":  0o640,
+			"brand-new.txt": 0o644,
+		} {
+			fi, err := os.Stat(filepath.Join(dest, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != wantMode {
+				t.Fatalf("%s mode = %04o, want %04o", name, fi.Mode().Perm(), wantMode)
+			}
+		}
+	})
+
+	t.Run("new extracted files honor restrictive umask", func(t *testing.T) {
+		setTestUmask(t, 0o077)
+		dest := filepath.Join(t.TempDir(), "out")
+		archive := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "weights.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("w")},
+			{hdr: tar.Header{Name: "run.sh", Typeflag: tar.TypeReg, Mode: 0o755}, body: []byte("s")},
+		})
+		if _, _, err := extractTarStream(bytes.NewReader(archive), dest); err != nil {
+			t.Fatalf("extractTarStream: %v", err)
+		}
+		if fi, err := os.Stat(filepath.Join(dest, "weights.bin")); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("weights.bin mode under umask 0077 = %v, err=%v, want 0600", fi, err)
+		}
+		if fi, err := os.Stat(filepath.Join(dest, "run.sh")); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("run.sh mode under umask 0077 = %v, err=%v, want 0700", fi, err)
+		}
+	})
 }

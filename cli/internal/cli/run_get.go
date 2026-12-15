@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -129,12 +130,16 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 					}
 					filePath = path.Join(resultPath, cleanArtifact)
 				}
+				if dest != "" {
+					savedPath, totalBytes, err := streamPVCFileToDest(cmd.Context(), resolvedContext, ns, name, ref.PVC, filePath, dest)
+					if err != nil {
+						return err
+					}
+					return writeRunGetSaved(cmd, output, filePath, ref.PVC, savedPath, 0, totalBytes, false)
+				}
 				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, filePath)
 				if err != nil {
 					return err
-				}
-				if dest != "" {
-					return saveRunGetFile(cmd, output, dest, filePath, ref.PVC, raw)
 				}
 				return writeRunGet(cmd, output, raw, nil, filePath, ref.PVC, "")
 			}
@@ -299,25 +304,64 @@ func writeRunGet(cmd *cobra.Command, output string, raw []byte, entries []string
 	}
 }
 
+func validateSingleNativeFilename(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("unsafe destination filename %q", name)
+	}
+	if strings.ContainsAny(name, "/\\\x00") || (runtime.GOOS == "windows" && strings.ContainsRune(name, ':')) {
+		return fmt.Errorf("unsafe destination filename %q", name)
+	}
+	if filepath.VolumeName(name) != "" || filepath.IsAbs(name) || !filepath.IsLocal(name) {
+		return fmt.Errorf("unsafe destination filename %q", name)
+	}
+	if filepath.Base(name) != name || filepath.Dir(name) != "." {
+		return fmt.Errorf("unsafe destination filename %q", name)
+	}
+	return nil
+}
+
+func resolveRunGetFileTarget(dest, remotePath string) (dir, name, displayPath string, err error) {
+	if dest == "" {
+		return "", "", "", fmt.Errorf("destination path is empty")
+	}
+	fi, err := os.Lstat(dest)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", "", "", fmt.Errorf("refusing symlink destination %s", dest)
+		}
+		if fi.IsDir() {
+			base := path.Base(remotePath)
+			if err := validateSingleNativeFilename(base); err != nil {
+				return "", "", "", err
+			}
+			return filepath.Clean(dest), base, filepath.Join(dest, base), nil
+		}
+		cleanDest := filepath.Clean(dest)
+		return filepath.Dir(cleanDest), filepath.Base(cleanDest), dest, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", "", "", err
+	}
+	cleanDest := filepath.Clean(dest)
+	base := filepath.Base(cleanDest)
+	if err := validateSingleNativeFilename(base); err != nil {
+		return "", "", "", err
+	}
+	return filepath.Dir(cleanDest), base, dest, nil
+}
+
 func saveRunGetFile(cmd *cobra.Command, output, dest, remotePath, pvc string, raw []byte) error {
-	target := dest
-	if fi, err := os.Lstat(dest); err == nil && fi.IsDir() {
-		target = filepath.Join(dest, path.Base(remotePath))
-	} else if err != nil && !os.IsNotExist(err) {
+	dir, name, displayPath, err := resolveRunGetFileTarget(dest, remotePath)
+	if err != nil {
 		return err
 	}
-	if fi, err := os.Lstat(target); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing symlink destination %s", target)
-	} else if err != nil && !os.IsNotExist(err) {
+	if err := writeStagedFileInDir(dir, name, displayPath, 0o644, func(w io.Writer) error {
+		_, err := w.Write(raw)
+		return err
+	}); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	if err := writeFileAtomically(target, raw, 0o644); err != nil {
-		return err
-	}
-	return writeRunGetSaved(cmd, output, remotePath, pvc, target, 0, int64(len(raw)), false)
+	return writeRunGetSaved(cmd, output, remotePath, pvc, displayPath, 0, int64(len(raw)), false)
 }
 
 func writeFileAtomically(target string, raw []byte, mode os.FileMode) error {
@@ -328,22 +372,78 @@ func writeFileAtomically(target string, raw []byte, mode os.FileMode) error {
 }
 
 func writeStagedFile(target string, mode os.FileMode, writeFn func(io.Writer) error) error {
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".tau-get-*.tmp")
+	cleanTarget := filepath.Clean(target)
+	base := filepath.Base(cleanTarget)
+	if err := validateSingleNativeFilename(base); err != nil {
+		return err
+	}
+	return writeStagedFileInDir(filepath.Dir(cleanTarget), base, target, mode, writeFn)
+}
+
+func writeStagedFileInDir(dir, name, displayPath string, mode os.FileMode, writeFn func(io.Writer) error) (err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
+	defer func() {
+		err = errors.Join(err, root.Close())
+	}()
+	return writeStagedFileInRoot(root, name, displayPath, mode, writeFn)
+}
+
+func writeStagedFileInRoot(root *os.Root, name, displayPath string, mode os.FileMode, writeFn func(io.Writer) error) error {
+	if err := validateSingleNativeFilename(name); err != nil {
+		return err
+	}
+	hasExisting := false
+	var existingPerm os.FileMode
+	if fi, err := root.Lstat(name); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink destination %s", displayPath)
+		}
+		if fi.IsDir() {
+			return fmt.Errorf("refusing directory destination %s", displayPath)
+		}
+		hasExisting = true
+		existingPerm = fi.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	openPerm := mode.Perm()
+	narrowAfterWrite := false
+	if hasExisting && runtime.GOOS != "windows" {
+		effective := mode.Perm() & existingPerm
+		if effective&0o200 == 0 {
+			openPerm = effective | 0o200
+			narrowAfterWrite = true
+		} else {
+			openPerm = effective
+		}
+	}
+
+	tmp, tmpName, err := createTempFileInRoot(root, ".tau-get-", openPerm)
+	if err != nil {
+		return err
+	}
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.Remove(tmpPath)
+			_ = root.Remove(tmpName)
 		}
 	}()
+
 	writeErr := writeFn(tmp)
 	var chmodErr error
-	if writeErr == nil {
-		chmodErr = tmp.Chmod(mode)
+	if writeErr == nil && narrowAfterWrite {
+		if st, statErr := tmp.Stat(); statErr != nil {
+			chmodErr = statErr
+		} else {
+			chmodErr = tmp.Chmod(st.Mode().Perm() & existingPerm)
+		}
 	}
 	var syncErr error
 	if writeErr == nil && chmodErr == nil {
@@ -353,7 +453,7 @@ func writeStagedFile(target string, mode os.FileMode, writeFn func(io.Writer) er
 	if err := errors.Join(writeErr, chmodErr, syncErr, closeErr); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, target); err != nil {
+	if err := root.Rename(tmpName, name); err != nil {
 		return err
 	}
 	committed = true

@@ -6,7 +6,6 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -51,51 +50,55 @@ func TestLooksLikeDirectoryHeuristic(t *testing.T) {
 	}
 }
 
-func TestDecodePVCFileLogsPreservesBinaryArtifacts(t *testing.T) {
+func TestReadFramedPVCFileStreamPreservesBinaryArtifacts(t *testing.T) {
 	want := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}
-	encoded := base64.StdEncoding.EncodeToString(want)
-	wrapped := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(want)) + "\n" +
-		encoded[:8] + "\n" + encoded[8:] + "\n" +
-		pvcHelperGetEndMarker + "\n"
-	got, err := decodePVCFileLogs("/data/run/profile/rank-0.sqlite", "training-nfs", wrapped)
+	want = append(want, []byte("\n"+pvcHelperGetEndMarker+"\n")...)
+	var framed bytes.Buffer
+	framed.WriteString(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(want)) + "\n")
+	framed.Write(want)
+	framed.WriteString("\n" + pvcHelperGetEndMarker + "\n")
+
+	var got bytes.Buffer
+	n, err := readFramedPVCFileStream(&framed, &got, "/data/run/profile/rank-0.sqlite", "training-nfs")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if !bytes.Equal(got, want) {
-		t.Fatalf("decoded bytes=%v want %v", got, want)
+	if n != int64(len(want)) || !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("streamed (%d, %v), want (%d, %v)", n, got.Bytes(), len(want), want)
 	}
 }
 
-func TestDecodePVCFileLogsRejectsRotatedOrTruncatedLogs(t *testing.T) {
+func TestReadFramedPVCFileStreamRejectsTruncatedOrCorruptStream(t *testing.T) {
 	full := bytes.Repeat([]byte("0123456789abcdef"), 8)
-	encoded := base64.StdEncoding.EncodeToString(full)
-	line1 := encoded[:64]
-	line2 := encoded[64:128]
-	line3 := encoded[128:]
 
-	rotatedOnLineBoundary := line2 + "\n" + line3 + "\n" + pvcHelperGetEndMarker + "\n"
-	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", rotatedOnLineBoundary); err == nil {
-		t.Fatal("expected error for log rotated on a complete base64 line boundary")
+	missingBegin := append(append([]byte(nil), full...), []byte("\n"+pvcHelperGetEndMarker+"\n")...)
+	if _, err := readFramedPVCFileStream(bytes.NewReader(missingBegin), io.Discard, "/data/run/ckpt.bin", "blob-training"); err == nil {
+		t.Fatal("expected error for stream missing begin marker")
 	}
 
-	missingEnd := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + line1 + "\n" + line2 + "\n" + line3 + "\n"
-	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", missingEnd); err == nil {
-		t.Fatal("expected error for log missing its end marker")
+	missingEnd := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "\n"
+	if _, err := readFramedPVCFileStream(strings.NewReader(missingEnd), io.Discard, "/data/run/ckpt.bin", "blob-training"); err == nil {
+		t.Fatal("expected error for stream missing end marker")
 	}
 
-	droppedMiddleLine := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + line1 + "\n" + line3 + "\n" + pvcHelperGetEndMarker + "\n"
-	if _, err := decodePVCFileLogs("/data/run/ckpt.bin", "blob-training", droppedMiddleLine); err == nil || !strings.Contains(err.Error(), "decoded") {
-		t.Fatalf("expected byte-count mismatch error for dropped line, got: %v", err)
+	truncated := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full[:len(full)-10])
+	if _, err := readFramedPVCFileStream(strings.NewReader(truncated), io.Discard, "/data/run/ckpt.bin", "blob-training"); err == nil || !strings.Contains(err.Error(), "streamed") {
+		t.Fatalf("expected byte-count mismatch error for truncated stream, got: %v", err)
+	}
+
+	extraBytes := pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "EXTRA\n" + pvcHelperGetEndMarker + "\n"
+	if _, err := readFramedPVCFileStream(strings.NewReader(extraBytes), io.Discard, "/data/run/ckpt.bin", "blob-training"); err == nil {
+		t.Fatal("expected error for stream with extra bytes")
 	}
 
 	emptyFramed := pvcHelperGetBeginMarker + " 0\n\n" + pvcHelperGetEndMarker + "\n"
-	gotEmpty, err := decodePVCFileLogs("/data/run/empty.bin", "blob-training", emptyFramed)
+	var gotEmpty bytes.Buffer
+	n, err := readFramedPVCFileStream(strings.NewReader(emptyFramed), &gotEmpty, "/data/run/empty.bin", "blob-training")
 	if err != nil {
 		t.Fatalf("empty framed artifact error: %v", err)
 	}
-	if len(gotEmpty) != 0 {
-		t.Fatalf("empty framed bytes = %v, want empty", gotEmpty)
+	if n != 0 || gotEmpty.Len() != 0 {
+		t.Fatalf("empty framed bytes = (%d, %v), want empty", n, gotEmpty.Bytes())
 	}
 }
 
@@ -408,4 +411,106 @@ func TestWriteStagedFilePreservesExistingFileOnWriteFailure(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != "checkpoint.bin" {
 		t.Fatalf("leftover temp files in dir: %v", entries)
 	}
+}
+
+func TestSaveRunGetFileRejectsUnsafeBasenameInDirectoryDest(t *testing.T) {
+	parent := t.TempDir()
+	destDir := filepath.Join(parent, "out")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := &cobra.Command{}
+	cmd.SetOut(io.Discard)
+
+	unsafeRemotePaths := []string{
+		`/data/runs/..\..\escape.bin`,
+		`/data/runs/sub\file.bin`,
+		`/data/runs/..`,
+		`/data/runs/.`,
+		`/`,
+		``,
+		"/data/runs/bad\x00name.bin",
+	}
+	if runtime.GOOS == "windows" {
+		unsafeRemotePaths = append(unsafeRemotePaths, `/data/runs/C:escape.bin`, `/data/runs/CON`, `/data/runs/NUL.txt`)
+	}
+	for _, remotePath := range unsafeRemotePaths {
+		if err := saveRunGetFile(cmd, "table", destDir, remotePath, "blob-training", []byte("x")); err == nil {
+			t.Errorf("saveRunGetFile unexpectedly accepted remotePath %q", remotePath)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(parent, "escape.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file escaped destination directory: err=%v", err)
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unexpected files created in destDir: %v", entries)
+	}
+}
+
+func TestWriteStagedFileHonorsUmaskAndDoesNotBroadenExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permissions and umask do not apply on Windows")
+	}
+
+	t.Run("new file honors restrictive umask", func(t *testing.T) {
+		setTestUmask(t, 0o077)
+		dir := t.TempDir()
+		cmd := &cobra.Command{}
+		cmd.SetOut(io.Discard)
+		if err := saveRunGetFile(cmd, "table", dir, "/data/runs/demo/secret.bin", "blob-training", []byte("secret")); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(filepath.Join(dir, "secret.bin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("new file mode under umask 0077 = %04o, want 0600", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("refresh preserves private permissions in shared directory", func(t *testing.T) {
+		setTestUmask(t, 0o022)
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			mode os.FileMode
+		}{
+			{name: "private.bin", mode: 0o600},
+			{name: "group.bin", mode: 0o640},
+			{name: "readonly.bin", mode: 0o400},
+		} {
+			target := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(target, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			cmd := &cobra.Command{}
+			cmd.SetOut(io.Discard)
+			if err := saveRunGetFile(cmd, "table", dir, "/data/runs/demo/"+tc.name, "blob-training", []byte("refreshed")); err != nil {
+				t.Fatalf("refresh %s: %v", tc.name, err)
+			}
+			got, err := os.ReadFile(target)
+			if err != nil || string(got) != "refreshed" {
+				t.Fatalf("%s contents = %q, err=%v", tc.name, got, err)
+			}
+			fi, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != tc.mode {
+				t.Fatalf("%s mode after refresh = %04o, want %04o", tc.name, fi.Mode().Perm(), tc.mode)
+			}
+		}
+	})
 }
