@@ -288,9 +288,9 @@ func TestWaitForJobLogPodWaitsForPodCreation(t *testing.T) {
 		case strings.Contains(joined, "get pods"):
 			podQueries++
 			if podQueries == 1 {
-				return "", nil
+				return `{"items":[]}`, nil
 			}
-			return "pod/empty-job-abc", nil
+			return `{"items":[{"metadata":{"name":"empty-job-abc"},"spec":{"containers":[{"name":"main"}]},"status":{"phase":"Running","containerStatuses":[{"name":"main","state":{"running":{}}}]}}]}`, nil
 		case strings.Contains(joined, "get job empty-job"):
 			return "job.batch/empty-job", nil
 		default:
@@ -298,8 +298,12 @@ func TestWaitForJobLogPodWaitsForPodCreation(t *testing.T) {
 			return "", nil
 		}
 	})
-	if err := waitForJobLogPod(context.Background(), runner, "jobs", "empty-job", time.Millisecond); err != nil {
+	container, err := waitForJobLogPod(context.Background(), runner, "jobs", "empty-job", runLogsOptions{}, time.Millisecond)
+	if err != nil {
 		t.Fatalf("waitForJobLogPod: %v", err)
+	}
+	if container != "" {
+		t.Fatalf("container = %q, want empty for single-container pod", container)
 	}
 	if podQueries != 2 {
 		t.Fatalf("pod queries = %d, want 2", podQueries)
@@ -336,7 +340,8 @@ func TestRunLogsCommand_RouteAwareStatusHint(t *testing.T) {
 func TestLocalJobLogsFollowStreamsWithDetailedFlags(t *testing.T) {
 	r := fakeKubectlRunner(t, `#!/bin/sh
 case "$*" in
-  *"get pods -l job-name=train-001 -o name"*) printf 'pod/train-001-abc\n' ;;
+  *"get pods -l job-name=train-001 -o json"*)
+    printf '%s\n' '{"items":[{"metadata":{"name":"train-001-abc"},"spec":{"containers":[{"name":"trainer"}]},"status":{"phase":"Running","containerStatuses":[{"name":"trainer","state":{"running":{}}}]}}]}' ;;
   *"logs -l job-name=train-001 -c trainer --timestamps=true -f --tail=25"*) printf 'live batch log\n' ;;
   *) echo "unexpected: $*" >&2; exit 3 ;;
 esac
