@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Azure/taugrid/cli/internal/resume"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -808,5 +810,105 @@ func TestAppendRetryEnvDedup(t *testing.T) {
 	}
 	if attemptCount != 1 {
 		t.Errorf("expected exactly 1 TAU_RETRY_ATTEMPT, got %d in %v", attemptCount, got)
+	}
+}
+
+func TestRetryResubmitKeepsPreflightProfileDuringCapacityWaitAndResetsForNextAttempt(t *testing.T) {
+	const generation int64 = 11
+	xlReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xlReady.Name = "azure.research.large-memory.xl"
+	xlReady.Applicability.Namespaces = []string{"research"}
+	xlReady.Applicability.Teams = []string{"research"}
+	xlReady.Applicability.Lanes = []string{"large-memory"}
+	xlReady.Placement = profile.PlacementSameHost
+	xlReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	twoNodeReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	twoNodeReady.Name = "azure.research.large-memory.2node"
+	twoNodeReady.Applicability.Namespaces = []string{"research"}
+	twoNodeReady.Applicability.Teams = []string{"research"}
+	twoNodeReady.Applicability.Lanes = []string{"large-memory"}
+	twoNodeReady.Placement = profile.PlacementSameNetworkDomain
+	twoNodeReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+	twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+	replacementReady := xlReady
+	replacementReady.Name = "azure.research.large-memory.xl-v2"
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.script = "train.py"
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	gpus := 8
+	initialDispatch.jobGPUs = &gpus
+	initialDispatch.jobGPUsExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+
+	calls := 0
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			calls++
+			var provider *profile.Provider
+			switch calls {
+			case 1:
+				provider = clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred)
+			case 2:
+				provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred)
+			case 3:
+				provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady)
+			default:
+				provider = clusterProfileProviderWithConditions(t, generation, replacementReady)
+			}
+			return selectRunWorkloadProfile(ctx, dispatch, provider)
+		},
+	}
+
+	if err := state.prepare(context.Background(), 1, "Preempted"); err != nil {
+		t.Fatalf("attempt 1 prepare: %v", err)
+	}
+	if !state.deferred {
+		t.Fatal("attempt 1 expected deferred hot-volume capacity")
+	}
+	if err := state.awaitCapacity(context.Background()); err != nil {
+		t.Fatalf("attempt 1 awaitCapacity: %v", err)
+	}
+	job := resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.profileName != xlReady.Name || job.Options.nodes != 1 {
+		t.Fatalf("attempt 1 target = %#v, want profile %q (nodes=1)", job, xlReady.Name)
+	}
+	if calls != 3 {
+		t.Fatalf("attempt 1 calls = %d, want 3", calls)
+	}
+
+	if err := state.prepare(context.Background(), 2, "Preempted"); err != nil {
+		t.Fatalf("attempt 2 prepare: %v", err)
+	}
+	if state.deferred {
+		t.Fatal("attempt 2 expected ready replacement profile")
+	}
+	job = resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.profileName != replacementReady.Name || job.Options.nodes != 1 {
+		t.Fatalf("attempt 2 target = %#v, want fresh implicit profile %q", job, replacementReady.Name)
 	}
 }

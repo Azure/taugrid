@@ -43,6 +43,7 @@ type runPlacement struct {
 	workloadProfileSnapshot   string
 	selectedWorkloadProfile   *selectedWorkloadProfile
 	deferHotVolumeCapacity    bool
+	pinnedProfileName         string
 	directJobProfile          *profile.Profile
 	team                      string
 	lane                      string

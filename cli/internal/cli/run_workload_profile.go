@@ -71,7 +71,7 @@ func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOption
 	if err != nil {
 		return o, err
 	}
-	if o.workspaceTeam != "" && !o.profileNameExplicit && o.workloadProfileSnapshot == "" && o.file == "" && o.engine == runconfig.EngineJob {
+	if o.workspaceTeam != "" && !o.profileNameExplicit && strings.TrimSpace(o.pinnedProfileName) == "" && o.workloadProfileSnapshot == "" && o.file == "" && o.engine == runconfig.EngineJob {
 		cluster, err := client.Resource(profile.TauClusterGVR).Get(ctx, profile.TauClusterName, metav1.GetOptions{})
 		if err != nil {
 			return o, fmt.Errorf("resolve direct job capacity policy: %w", err)
@@ -145,7 +145,9 @@ func selectRunWorkloadProfile(
 	provider *profile.Provider,
 ) (unresolvedRunOptions, error) {
 	profileName := o.profileName
-	if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
+	if pinned := strings.TrimSpace(o.pinnedProfileName); pinned != "" {
+		profileName = pinned
+	} else if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
 		profileName = ""
 	}
 	selection, err := provider.Select(ctx, profile.SelectionRequest{
@@ -173,6 +175,16 @@ func hotVolumeCapacityDeferred(o unresolvedRunOptions) bool {
 	return o.selectedWorkloadProfile != nil && o.selectedWorkloadProfile.Selection.HotVolumeCapacityDeferred
 }
 
+func pinDeferredWorkloadProfile(o unresolvedRunOptions, deferred unresolvedRunOptions) unresolvedRunOptions {
+	if !hotVolumeCapacityDeferred(deferred) {
+		return o
+	}
+	if name := strings.TrimSpace(deferred.selectedWorkloadProfile.Selection.Profile.Name); name != "" {
+		o.pinnedProfileName = name
+	}
+	return o
+}
+
 func awaitHotVolumeCapacity(
 	ctx context.Context,
 	w io.Writer,
@@ -181,15 +193,18 @@ func awaitHotVolumeCapacity(
 	timeout, interval time.Duration,
 ) (unresolvedRunOptions, error) {
 	o.deferHotVolumeCapacity = true
+	o = pinDeferredWorkloadProfile(o, o)
 	deadline := time.Now().Add(timeout)
 	for waited := false; ; waited = true {
 		resolved, err := resolve(ctx, o)
+		resolved.pinnedProfileName = ""
 		if err != nil {
 			return resolved, err
 		}
 		if !hotVolumeCapacityDeferred(resolved) {
 			return resolved, nil
 		}
+		o = pinDeferredWorkloadProfile(o, resolved)
 		name := resolved.selectedWorkloadProfile.Selection.Profile.Name
 		if !waited {
 			fmt.Fprintf(w, "waiting up to %s for hot-volume capacity on workload profile %q...\n", timeout, name)

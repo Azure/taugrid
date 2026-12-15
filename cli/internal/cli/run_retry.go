@@ -51,15 +51,18 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 		return err
 	}
 	w := cmd.OutOrStdout()
-	var preparedTarget resolvedRunTarget
-	var preparedExperiment runExperimentMetadata
-	var preparedInput unresolvedRunOptions
-	preparedDeferred := false
 	resolveProfile := func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
 		if strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
 			return resolveSnapshotRunWorkloadProfile(ctx, dispatch)
 		}
 		return resolveClusterRunWorkloadProfile(ctx, dispatch)
+	}
+	state := &retryResubmitState{
+		opts:           opts,
+		w:              w,
+		resolveProfile: resolveProfile,
+		waitTimeout:    hotVolumeCapacityWaitTimeout,
+		pollInterval:   hotVolumeCapacityPollInterval,
 	}
 
 	hooks := retryHooks{
@@ -70,59 +73,18 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			return deleteWorkloadAndWaitForManagerCleanup(cmd.Context(), r, opts.name, ns, w, opts.cleanup, newManagerCleanupHooks(r, ns, opts.name))
 		},
 		prepareResubmit: func(attempt int, reason string) error {
-			checkpointDir := opts.checkpointPath
-			if checkpointDir == "" {
-				checkpointDir = storage.DurableFinetuneDir(opts.name)
-			}
-			retryDispatch := opts.dispatch
-			retryDispatch.env = appendRetryEnv(retryDispatch.env, checkpointDir, attempt, opts.maxRetries, reason)
-			retryDispatch.artifactPublicationID = ""
-			retryDispatch.submissionID = ""
-			retryDispatch.nameFromConfig = true
-			retryDispatch.deferHotVolumeCapacity = true
-			preparedInput = retryDispatch
-			var err error
-			retryDispatch, err = resolveProfile(cmd.Context(), retryDispatch)
-			if err != nil {
-				return fmt.Errorf("resolving current workload profile for retry: %w", err)
-			}
-			if err := validateRunDispatchOptions(retryDispatch); err != nil {
-				return fmt.Errorf("validating retry dispatch: %w", err)
-			}
-			preparedTarget, err = resolveRunTarget(retryDispatch, opts.name)
-			if err != nil {
-				return err
-			}
-			preparedExperiment = retryDispatch.experiment
-			preparedDeferred = hotVolumeCapacityDeferred(retryDispatch)
-			return nil
+			return state.prepare(cmd.Context(), attempt, reason)
 		},
 		awaitCapacity: func() error {
-			if !preparedDeferred {
-				return nil
-			}
-			retryDispatch, err := awaitHotVolumeCapacity(cmd.Context(), w, resolveProfile, preparedInput,
-				hotVolumeCapacityWaitTimeout, hotVolumeCapacityPollInterval)
-			if err != nil {
-				return err
-			}
-			if err := validateRunDispatchOptions(retryDispatch); err != nil {
-				return fmt.Errorf("validating retry dispatch: %w", err)
-			}
-			preparedTarget, err = resolveRunTarget(retryDispatch, opts.name)
-			if err != nil {
-				return err
-			}
-			preparedExperiment = retryDispatch.experiment
-			return nil
+			return state.awaitCapacity(cmd.Context())
 		},
 		resubmit: func(attempt int, _ string) error {
-			if preparedTarget == nil {
+			if state.target == nil {
 				return fmt.Errorf("retry replacement workload was not prepared")
 			}
 			captureCommand := fmt.Sprintf("tau run --config %s (retry %d/%d)", opts.configPath, attempt, opts.maxRetries)
-			err := executeRunTarget(cmd, preparedTarget, captureCommand, preparedExperiment)
-			preparedTarget = nil
+			err := executeRunTarget(cmd, state.target, captureCommand, state.experiment)
+			state.target = nil
 			return err
 		},
 		emitEvent: func(attempt int, reason string, message string) error {
@@ -141,6 +103,71 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 	}
 
 	return retryLoopWithHooks(w, opts, hooks)
+}
+
+type retryResubmitState struct {
+	opts           retryLoopOptions
+	w              io.Writer
+	resolveProfile func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
+	waitTimeout    time.Duration
+	pollInterval   time.Duration
+
+	target     resolvedRunTarget
+	experiment runExperimentMetadata
+	input      unresolvedRunOptions
+	deferred   bool
+}
+
+func (s *retryResubmitState) prepare(ctx context.Context, attempt int, reason string) error {
+	checkpointDir := s.opts.checkpointPath
+	if checkpointDir == "" {
+		checkpointDir = storage.DurableFinetuneDir(s.opts.name)
+	}
+	retryDispatch := s.opts.dispatch
+	retryDispatch.env = appendRetryEnv(retryDispatch.env, checkpointDir, attempt, s.opts.maxRetries, reason)
+	retryDispatch.artifactPublicationID = ""
+	retryDispatch.submissionID = ""
+	retryDispatch.nameFromConfig = true
+	retryDispatch.deferHotVolumeCapacity = true
+	s.input = retryDispatch
+	var err error
+	retryDispatch, err = s.resolveProfile(ctx, retryDispatch)
+	if err != nil {
+		return fmt.Errorf("resolving current workload profile for retry: %w", err)
+	}
+	if err := validateRunDispatchOptions(retryDispatch); err != nil {
+		return fmt.Errorf("validating retry dispatch: %w", err)
+	}
+	s.target, err = resolveRunTarget(retryDispatch, s.opts.name)
+	if err != nil {
+		return err
+	}
+	s.experiment = retryDispatch.experiment
+	s.deferred = hotVolumeCapacityDeferred(retryDispatch)
+	if s.deferred {
+		s.input = pinDeferredWorkloadProfile(s.input, retryDispatch)
+	}
+	return nil
+}
+
+func (s *retryResubmitState) awaitCapacity(ctx context.Context) error {
+	if !s.deferred {
+		return nil
+	}
+	retryDispatch, err := awaitHotVolumeCapacity(ctx, s.w, s.resolveProfile, s.input,
+		s.waitTimeout, s.pollInterval)
+	if err != nil {
+		return err
+	}
+	if err := validateRunDispatchOptions(retryDispatch); err != nil {
+		return fmt.Errorf("validating retry dispatch: %w", err)
+	}
+	s.target, err = resolveRunTarget(retryDispatch, s.opts.name)
+	if err != nil {
+		return err
+	}
+	s.experiment = retryDispatch.experiment
+	return nil
 }
 
 func retryLoopWithHooks(w io.Writer, opts retryLoopOptions, hooks retryHooks) error {

@@ -1614,3 +1614,231 @@ func TestAwaitHotVolumeCapacity(t *testing.T) {
 		t.Fatalf("resolution error = %v", err)
 	}
 }
+
+func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
+	const generation int64 = 11
+	newPair := func() (profile.ResolvedWorkloadProfile, profile.ResolvedWorkloadProfile) {
+		xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+		xl.Name = "azure.research.large-memory.xl"
+		xl.Applicability.Namespaces = []string{"research"}
+		xl.Applicability.Teams = []string{"research"}
+		xl.Applicability.Lanes = []string{"large-memory"}
+		xl.Placement = profile.PlacementSameHost
+		xl.LocalQueues = []profile.ResolvedLocalQueue{{
+			Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+		}}
+		twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+		twoNode.Name = "azure.research.large-memory.2node"
+		twoNode.Applicability.Namespaces = []string{"research"}
+		twoNode.Applicability.Teams = []string{"research"}
+		twoNode.Applicability.Lanes = []string{"large-memory"}
+		twoNode.Placement = profile.PlacementSameNetworkDomain
+		twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+			Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+		}}
+		return xl, twoNode
+	}
+
+	baseInput := func() unresolvedRunOptions {
+		options := defaultRunDispatchOptions()
+		options.engine = runconfig.EngineJob
+		options.namespace = "research"
+		options.team = "research"
+		options.lane = "large-memory"
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.deferHotVolumeCapacity = true
+		return options
+	}
+
+	t.Run("preflight single-worker profile stays selected when two-worker profile becomes ready first", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflightProvider := clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred)
+		preflight, err := selectRunWorkloadProfile(context.Background(), input, preflightProvider)
+		if err != nil {
+			t.Fatalf("preflight selectRunWorkloadProfile: %v", err)
+		}
+		if preflight.profileName != xlReady.Name || !hotVolumeCapacityDeferred(preflight) {
+			t.Fatalf("preflight = %q (deferred=%t), want %q (deferred=true)", preflight.profileName, hotVolumeCapacityDeferred(preflight), xlReady.Name)
+		}
+
+		polls := 0
+		var out bytes.Buffer
+		got, err := awaitHotVolumeCapacity(
+			context.Background(),
+			&out,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				var provider *profile.Provider
+				if polls == 1 {
+					provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred)
+				} else {
+					provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady)
+				}
+				return selectRunWorkloadProfile(ctx, o, provider)
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("awaitHotVolumeCapacity: %v", err)
+		}
+		if polls != 2 {
+			t.Fatalf("polls = %d, want 2", polls)
+		}
+		if got.profileName != xlReady.Name || got.nodes != 1 || hotVolumeCapacityDeferred(got) {
+			t.Fatalf("resolved = %q (nodes=%d, deferred=%t), want %q (nodes=1, deferred=false)", got.profileName, got.nodes, hotVolumeCapacityDeferred(got), xlReady.Name)
+		}
+		if got.pinnedProfileName != "" {
+			t.Fatalf("pinnedProfileName = %q, want empty after capacity wait", got.pinnedProfileName)
+		}
+	})
+
+	t.Run("unpinned await pins first deferred selection for subsequent polls", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		polls := 0
+		got, err := awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				switch polls {
+				case 1:
+					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred))
+				case 2:
+					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred))
+				default:
+					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
+				}
+			},
+			baseInput(),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("awaitHotVolumeCapacity: %v", err)
+		}
+		if polls != 3 || got.profileName != xlReady.Name || got.nodes != 1 {
+			t.Fatalf("got = %q (nodes=%d, polls=%d), want %q (nodes=1, polls=3)", got.profileName, got.nodes, polls, xlReady.Name)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately when authorization is revoked", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		xlUnauthorized := xlDeferred
+		xlUnauthorized.Applicability.Teams = []string{"other-team"}
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlUnauthorized))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "does not authorize team") {
+			t.Fatalf("error = %v, want authorization error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately on non-capacity NotReady condition", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		xlBroken := xlDeferred
+		xlBroken.Conditions = append([]metav1.Condition(nil), xlDeferred.Conditions...)
+		xlBroken.Conditions[2].Reason = "HotVolumeMisconfigured"
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlBroken))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "condition Ready is False") {
+			t.Fatalf("error = %v, want readiness error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately if removed while waiting", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "is unavailable") {
+			t.Fatalf("error = %v, want unavailable error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+}

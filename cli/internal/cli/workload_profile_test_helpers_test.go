@@ -237,6 +237,95 @@ func readyClusterProfileClientForProfiles(
 	return client
 }
 
+func clusterProfileProviderWithConditions(
+	t *testing.T,
+	generation int64,
+	profiles ...profile.ResolvedWorkloadProfile,
+) *profile.Provider {
+	t.Helper()
+	copied := make([]profile.ResolvedWorkloadProfile, len(profiles))
+	for i, item := range profiles {
+		item.Conditions = append([]metav1.Condition(nil), item.Conditions...)
+		copied[i] = item
+	}
+	hash, err := profile.ProfileSetHash(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&profile.ProfileSetStatus{
+		ObservedGeneration: generation,
+		Observed:           int32(len(copied)),
+		Ready:              int32(len(copied)),
+		ProfileSetHash:     hash,
+		Profiles:           copied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
+		Conditions []metav1.Condition `json:"conditions"`
+	}{Conditions: []metav1.Condition{{
+		Type:               profile.ConditionWorkloadProfilesReady,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: generation,
+		Reason:             "WorkloadProfilesReady",
+		Message:            "ready",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "tau.azure.com/v1alpha1",
+		"kind":       "TauCluster",
+		"metadata": map[string]any{
+			"name":       profile.TauClusterName,
+			"generation": generation,
+		},
+		"status": map[string]any{
+			"workloadProfiles": status,
+			"conditions":       conditions["conditions"],
+		},
+	}}
+	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	if _, err := client.Resource(profile.TauClusterGVR).Create(
+		context.Background(),
+		cluster,
+		metav1.CreateOptions{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	return profile.NewClusterProvider(client)
+}
+
+func hotVolumeCapacityDeferredProfile(
+	base profile.ResolvedWorkloadProfile,
+	generation int64,
+) profile.ResolvedWorkloadProfile {
+	base.Conditions = []metav1.Condition{
+		{
+			Type:               profile.ConditionReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             profile.ReasonHotVolumeCapacityUnavailable,
+			Message:            "no free hot-volume capacity",
+		},
+		{
+			Type:               profile.ConditionExecutionReady,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: generation,
+			Reason:             "Ready",
+		},
+		{
+			Type:               profile.ConditionHotVolumeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             profile.ReasonHotVolumeCapacityUnavailable,
+			Message:            "no free hot-volume capacity",
+		},
+	}
+	return base
+}
+
 func runConfigProfileForTest(t *testing.T, configPath string) profile.ResolvedWorkloadProfile {
 	t.Helper()
 	cfg, err := runconfig.Load(configPath)
