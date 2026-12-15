@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -256,6 +257,9 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 	}
 	cliEnv, err := parseEnvKV(o.env)
 	if err != nil {
+		return err
+	}
+	if err := validateManagedWorkflowEnvConflicts(m, cliEnv); err != nil {
 		return err
 	}
 	var cliVars []envspec.Var
@@ -532,6 +536,32 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 		return withRunSubmissionCleanup(activationErr, submissionRunner, cleanupSubmissions...)
 	}
 	printManagedWorkflowSubmission(stdout, m, namespace, kubeContext, workloadKind, resolvedProfileName, extras)
+	return nil
+}
+
+func validateManagedWorkflowEnvConflicts(m *manifest.Manifest, cliEnv map[string]string) error {
+	if m == nil || len(cliEnv) == 0 {
+		return nil
+	}
+	secretKeys := make(map[string]struct{}, len(m.Runtime.Env))
+	for _, entry := range m.Runtime.Env {
+		if entry.ValueFrom != nil && entry.ValueFrom.SecretKeyRef != nil {
+			secretKeys[entry.Name] = struct{}{}
+		}
+	}
+	keys := make([]string, 0, len(cliEnv))
+	for key := range cliEnv {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if _, ok := m.Runtime.EnvKV[key]; ok {
+			return fmt.Errorf("runtime.env_kv.%s conflicts with --env %s; set each env var in only one place", key, key)
+		}
+		if _, ok := secretKeys[key]; ok {
+			return fmt.Errorf("runtime.env secretKeyRef %s conflicts with --env %s; set each env var in only one place", key, key)
+		}
+	}
 	return nil
 }
 
