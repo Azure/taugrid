@@ -304,11 +304,30 @@ func writeRunGet(cmd *cobra.Command, output string, raw []byte, entries []string
 	}
 }
 
+func isWindowsReservedFilename(name string) bool {
+	if strings.HasSuffix(name, " ") || strings.HasSuffix(name, ".") {
+		return true
+	}
+	stem, _, _ := strings.Cut(name, ".")
+	upper := strings.ToUpper(stem)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		d := upper[3]
+		if d >= '1' && d <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func validateSingleNativeFilename(name string) error {
 	if name == "" || name == "." || name == ".." {
 		return fmt.Errorf("unsafe destination filename %q", name)
 	}
-	if strings.ContainsAny(name, "/\\\x00") || (runtime.GOOS == "windows" && strings.ContainsRune(name, ':')) {
+	if strings.ContainsAny(name, "/\\\x00") || (runtime.GOOS == "windows" && (strings.ContainsRune(name, ':') || isWindowsReservedFilename(name))) {
 		return fmt.Errorf("unsafe destination filename %q", name)
 	}
 	if filepath.VolumeName(name) != "" || filepath.IsAbs(name) || !filepath.IsLocal(name) {
@@ -362,13 +381,6 @@ func saveRunGetFile(cmd *cobra.Command, output, dest, remotePath, pvc string, ra
 		return err
 	}
 	return writeRunGetSaved(cmd, output, remotePath, pvc, displayPath, 0, int64(len(raw)), false)
-}
-
-func writeFileAtomically(target string, raw []byte, mode os.FileMode) error {
-	return writeStagedFile(target, mode, func(w io.Writer) error {
-		_, err := w.Write(raw)
-		return err
-	})
 }
 
 func writeStagedFile(target string, mode os.FileMode, writeFn func(io.Writer) error) error {

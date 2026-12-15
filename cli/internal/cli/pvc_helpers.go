@@ -1570,10 +1570,6 @@ func waitForHelperPodPhase(ctx context.Context, r kubeRawRunner, namespace, podN
 	}
 }
 
-func waitForHelperJobPodRunning(ctx context.Context, r kubeRawRunner, namespace, jobName string, timeout time.Duration) (string, error) {
-	return waitForHelperJobPodRunningWithInterval(ctx, r, namespace, jobName, timeout, 1*time.Second)
-}
-
 func waitForHelperJobPodRunningWithInterval(
 	ctx context.Context,
 	r kubeRawRunner,
