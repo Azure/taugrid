@@ -402,10 +402,13 @@ Set `local_nvme_enabled = true` to give workload profiles a node-local NVMe
 StorageClass for `hotVolume`. `gpu_vm_size` must have local NVMe disks; the
 default `Standard_NC24ads_A100_v4` has one. Terraform then:
 
-1. Fails, the first time the setting is turned on, if a
-   `localdisk.csi.acstor.io` driver is already registered in the cluster, for
+1. Fails, when the setting is turned on, if a `localdisk.csi.acstor.io` driver
+   that this module didn't install is already registered in the cluster, for
    example from Azure Container Storage. Only one copy of the driver can run per
-   cluster. Reuse that install's StorageClass in the profile instead.
+   cluster. Reuse that install's StorageClass in the profile instead. A driver
+   that this module installed earlier is recognized by the
+   `tau.azure.com/managed-by=terraform-aks` label on its Helm release, so
+   turning the setting off and on again upgrades it in place.
 2. Installs the [Azure local-csi-driver](https://github.com/Azure/local-csi-driver)
    Helm chart, pinned by `local_csi_driver_chart_version`, into `kube-system`.
    Its node DaemonSet runs only on the GPU pool and never on AKS Flex nodes.
@@ -422,20 +425,42 @@ hotVolume:
   maxSize: 800Gi
 ```
 
+A profile with `hotVolume` is `Ready` only while at least one of its GPU nodes
+exists and reports free `local` capacity. TauGrid rejects new submissions to an
+unready profile before it creates a Pod, so a GPU pool scaled to zero is never
+scaled up by a hot-volume run. With `gpu_auto_scaling_enabled = true`, keep
+`gpu_min_count` at 1 or more, or scale the pool up some other way before
+submitting.
+
 Choose `maxSize` so that the hot-volume pods on one node fit in its NVMe
 capacity. Each volume is a logical volume of the requested size, so writes past
 it fail with `ENOSPC`. Data on the volume is lost when the pod is deleted or the
 VM is deallocated.
 
-Setting `local_nvme_enabled` back to `false` doesn't uninstall the driver. To
-remove it, first remove `hotVolume` from the profiles that use `local` and wait
-for their pods to finish, then run:
+Setting `local_nvme_enabled` back to `false` doesn't uninstall the driver. The
+driver deletes a volume's logical volume when its PV is reclaimed, so it must
+keep running until every `local` volume is gone. To remove it:
 
-```bash
-kubectl delete storageclass local
-helm uninstall local-csi-driver --namespace kube-system
-kubectl delete csidriver localdisk.csi.acstor.io
-```
+1. Remove `hotVolume` from the profiles that use `local`.
+2. Wait for queued and running runs submitted with those profiles to finish, or
+   stop them with `tau run cancel`. Runs submitted before the profile change
+   still create hot claims.
+3. Wait until both commands print nothing. A finished direct Job keeps its pod
+   and claim for 600 seconds unless the run sets
+   `run.ttl_seconds_after_finished`.
+
+   ```bash
+   kubectl get pvc --all-namespaces -o jsonpath='{range .items[?(@.spec.storageClassName=="local")]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+   kubectl get pv -o jsonpath='{range .items[?(@.spec.storageClassName=="local")]}{.metadata.name}{"\n"}{end}'
+   ```
+
+4. Remove the driver:
+
+   ```bash
+   kubectl delete storageclass local
+   helm uninstall local-csi-driver --namespace kube-system
+   kubectl delete csidriver localdisk.csi.acstor.io
+   ```
 
 ## Optional workspace bootstrap
 
