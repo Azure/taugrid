@@ -165,6 +165,10 @@ grep -Fq 'if ! scripts/ci/taugrid-managed-control-plane-preflight.sh \' "$PIPELI
   fail "managed control-plane postflight failures must enter deployment recovery"
 grep -Fq 'recover_failed_deployment "managed control-plane postflight failed"' "$PIPELINE" ||
   fail "managed control-plane postflight recovery must record its failure reason"
+grep -Fq -- '--request-timeout=' "$MANAGED_PREFLIGHT" ||
+  fail "managed control-plane readiness check must bound kubectl request latency"
+grep -Fq 'TAUGRID_MANAGED_PREFLIGHT_TIMEOUT_SECONDS:-120' "$MANAGED_PREFLIGHT" ||
+  fail "managed control-plane readiness check must enforce a default deadline that leaves time for recovery"
 if grep -Eq -- '--take-ownership|kubectl .*(label|annotate|delete).*crd' "$PIPELINE" "$MANAGED_PREFLIGHT"; then
   fail "nightly must never adopt, relabel, or delete externally managed CRDs"
 fi
