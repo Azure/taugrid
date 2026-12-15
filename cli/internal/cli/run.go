@@ -236,15 +236,16 @@ See: tau run explain-config`,
 			if err != nil {
 				return err
 			}
-			if err := executeRunTarget(cmd, target, captureCommand, targetOptions.experiment); err != nil {
+			result, err := executeRunTargetWithResult(cmd, target, captureCommand, targetOptions.experiment)
+			if err != nil {
 				return err
 			}
 			if targetOptions.maxRetries > 0 && targetOptions.dryRun == "" {
-				retryDispatch := retryDispatchOptions(targetOptions, target)
-				retryNS := retryDispatch.namespace
+				retryDispatch := targetOptions
+				retryDispatch.namespace = target.namespace()
 				return retryLoop(cmd, retryLoopOptions{
 					name:           name,
-					namespace:      retryNS,
+					namespace:      retryDispatch.namespace,
 					kubeContext:    targetOptions.kubeContext,
 					configPath:     resolvedConfigPath,
 					maxRetries:     targetOptions.maxRetries,
@@ -256,7 +257,8 @@ See: tau run explain-config`,
 						Timeout:  defaultManagerCleanupTimeout,
 						Interval: defaultManagerCleanupInterval,
 					},
-					dispatch: retryDispatch,
+					dispatch:       retryDispatch,
+					preparedSource: result.preparedSource,
 				})
 			}
 			return nil
@@ -279,13 +281,11 @@ See: tau run explain-config`,
 	return cmd
 }
 
-func retryDispatchOptions(base unresolvedRunOptions, submitted resolvedRunTarget) unresolvedRunOptions {
-	retryDispatch := base
-	retryDispatch.namespace = submitted.namespace()
-	if job, ok := submitted.(*runJobRequest); ok && job.Options.source != nil {
-		retryDispatch.source = cloneRunSource(job.Options.source)
+func resolveRunTargetWithSource(o unresolvedRunOptions, name string, preparedSource *runconfig.Source) (resolvedRunTarget, error) {
+	if preparedSource != nil {
+		o.source = cloneRunSource(preparedSource)
 	}
-	return retryDispatch
+	return resolveRunTarget(o, name)
 }
 
 func resolveRunTarget(o unresolvedRunOptions, name string) (resolvedRunTarget, error) {
@@ -533,9 +533,14 @@ func dispatchIntent(o unresolvedRunOptions) string {
 }
 
 func executeRunTarget(parent *cobra.Command, target resolvedRunTarget, captureCommand string, experiment runExperimentMetadata) error {
+	_, err := executeRunTargetWithResult(parent, target, captureCommand, experiment)
+	return err
+}
+
+func executeRunTargetWithResult(parent *cobra.Command, target resolvedRunTarget, captureCommand string, experiment runExperimentMetadata) (runExecutionResult, error) {
 	ctx := withRunExperimentMetadata(parent.Context(), experiment)
 	if target == nil {
-		return fmt.Errorf("resolved run target has no executor")
+		return runExecutionResult{}, fmt.Errorf("resolved run target has no executor")
 	}
 	return target.execute(ctx, parent.OutOrStdout(), parent.ErrOrStderr(), captureCommand)
 }

@@ -1672,9 +1672,12 @@ func TestResumeSourceDirRegistryFailureDoesNotDeleteOldJob(t *testing.T) {
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
 		return "", errors.New("registry unavailable")
 	}
 
@@ -1739,10 +1742,94 @@ func TestResumeSourceDirRegistryFailureDoesNotDeleteOldJob(t *testing.T) {
 	}
 }
 
+func TestResumeSourceDirRejectsMetricsCollectorEnvOverrideBeforeCleanup(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAU_METRICS_OFFLOAD_IMAGE", "example.azurecr.io/rl-src:dev")
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
+		t.Fatal("buildAndPushSourceImage must not run when push target collides with TAU_METRICS_OFFLOAD_IMAGE")
+		return "", nil
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.metricsOffloadEnabled = true
+	targetOptions.metricsOffloadImage = "example.azurecr.io/taugrid/collector:v0.9.0"
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&targetOptions)
+	setAuthoritativeProfileCardinalityForTest(&targetOptions, 0, 1)
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	deleteCalls := 0
+	executeCalls := 0
+	err := runResumeCommand(
+		command,
+		"resume-metrics-collision",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-metrics-collision")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "metrics collector image") {
+		t.Fatalf("resume error = %v, want metrics collector image collision", err)
+	}
+	if deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("metrics collector image collision must not delete or submit: delete=%d execute=%d", deleteCalls, executeCalls)
+	}
+}
+
 func TestResumeSourceDirPreparesBeforeCleanupAndSubmitsValidatedDigest(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wantDigest := "sha256:" + strings.Repeat("e", 64)
@@ -1752,11 +1839,11 @@ func TestResumeSourceDirPreparesBeforeCleanupAndSubmitsValidatedDigest(t *testin
 	buildCalls := 0
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath string) (string, error) {
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath, entrypoint string) (string, error) {
 		buildCalls++
 		calls = append(calls, "build")
-		if buildDir != srcDir || image != "example.azurecr.io/rl-src:dev" || sourcePath != "/opt/rl" {
-			t.Fatalf("builder args = (%q, %q, %q)", buildDir, image, sourcePath)
+		if buildDir != srcDir || image != "example.azurecr.io/rl-src:dev" || sourcePath != "/opt/rl" || entrypoint != "train.py" {
+			t.Fatalf("builder args = (%q, %q, %q, %q)", buildDir, image, sourcePath, entrypoint)
 		}
 		return wantDigest, nil
 	}
@@ -1842,5 +1929,105 @@ func TestResumeSourceDirPreparesBeforeCleanupAndSubmitsValidatedDigest(t *testin
 	}
 	if submittedSource == nil || submittedSource.Dir != "" || submittedSource.Image != wantPinned || submittedSource.Path != "/opt/rl" {
 		t.Fatalf("submittedSource = %+v, want pinned %q at /opt/rl with empty dir", submittedSource, wantPinned)
+	}
+}
+
+func TestResumeSourceDirPreservesPreparedSourceAcrossHotVolumeCapacityRefresh(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := "sha256:" + strings.Repeat("f", 64)
+	wantPinned := "example.azurecr.io/rl-src@" + wantDigest
+
+	buildCalls := 0
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, _, _, _, _ string) (string, error) {
+		buildCalls++
+		return wantDigest, nil
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	profileCalls := 0
+	var submittedSource *runconfig.Source
+	err := runResumeCommand(
+		command,
+		"resume-source-hot",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-source-hot")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			resolveProfile: func(_ context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+				profileCalls++
+				attachAuthoritativeProfileForTest(&options)
+				setAuthoritativeProfileCardinalityForTest(&options, 0, 1)
+				selected := *options.selectedWorkloadProfile
+				selected.Selection.HotVolumeCapacityDeferred = profileCalls == 1
+				options.selectedWorkloadProfile = &selected
+				return options, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				return nil
+			},
+			validateTarget: func(_ *cobra.Command, _ resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return os.RemoveAll(srcDir)
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil {
+					t.Fatalf("expected job target, got %T", target)
+				}
+				submittedSource = cloneRunSource(job.Options.source)
+				return nil
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("runResumeCommand: %v", err)
+	}
+	if profileCalls != 2 {
+		t.Fatalf("profileCalls = %d, want 2 (initial deferred + refreshed ready)", profileCalls)
+	}
+	if buildCalls != 1 {
+		t.Fatalf("buildCalls = %d, want 1", buildCalls)
+	}
+	if submittedSource == nil || submittedSource.Dir != "" || submittedSource.Image != wantPinned || submittedSource.Path != "/opt/rl" {
+		t.Fatalf("submittedSource after capacity refresh = %+v, want pinned %q at /opt/rl with empty dir", submittedSource, wantPinned)
 	}
 }

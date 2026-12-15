@@ -548,6 +548,11 @@ func (c Config) ValidateDirect() error {
 	if err := c.Run.Source.ValidatePushTarget(firstNonEmpty(c.Runtime.Image, c.Run.Image, c.Image)); err != nil {
 		return err
 	}
+	if c.Metrics.Offload.Enabled {
+		if err := c.Run.Source.ValidatePushTargetAgainst("metrics collector image", c.Metrics.Offload.Image); err != nil {
+			return err
+		}
+	}
 	if err := c.Runtime.ValidateEnvSecrets(); err != nil {
 		return err
 	}
@@ -645,8 +650,15 @@ func (s *Source) Validate() error {
 	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
 		return err
 	}
-	if s.Dir != "" && strings.ContainsAny(sourcePath, " \t\r\n\\\x00") {
-		return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
+	if s.Dir != "" {
+		if strings.ContainsAny(sourcePath, " \t\r\n\\\x00") {
+			return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
+		}
+		for _, reserved := range []string{"/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys"} {
+			if imageAssetPathsOverlap(sourcePath, reserved) {
+				return fmt.Errorf("run.source.path %q overlaps source image system path %s when run.source.dir is set", sourcePath, reserved)
+			}
+		}
 	}
 	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
 		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
@@ -666,30 +678,36 @@ func validateSourceDirExcludes(source *Source, excludes []string) error {
 }
 
 func (s *Source) ValidatePushTarget(runtimeImage string) error {
+	return s.ValidatePushTargetAgainst("Job runtime image", runtimeImage)
+}
+
+func (s *Source) ValidatePushTargetAgainst(role, targetImage string) error {
 	if s == nil || s.Dir == "" {
 		return nil
 	}
-	runtimeImage = strings.TrimSpace(runtimeImage)
-	if runtimeImage == "" {
+	targetImage = strings.TrimSpace(targetImage)
+	if targetImage == "" {
 		return nil
 	}
 	srcNamed, err := reference.ParseNormalizedNamed(s.Image)
 	if err != nil {
 		return fmt.Errorf("run.source.image %q: %w", s.Image, err)
 	}
-	rtNamed, err := reference.ParseNormalizedNamed(runtimeImage)
+	targetNamed, err := reference.ParseNormalizedNamed(targetImage)
 	if err != nil {
 		return nil
 	}
 	srcTagged, srcHasTag := reference.TagNameOnly(srcNamed).(reference.NamedTagged)
-	rtTagged, rtHasTag := reference.TagNameOnly(rtNamed).(reference.NamedTagged)
-	if srcHasTag && rtHasTag && srcTagged.Name() == rtTagged.Name() && srcTagged.Tag() == rtTagged.Tag() {
+	targetTagged, targetHasTag := reference.TagNameOnly(targetNamed).(reference.NamedTagged)
+	if srcHasTag && targetHasTag && srcTagged.Name() == targetTagged.Name() && srcTagged.Tag() == targetTagged.Tag() {
 		return fmt.Errorf(
-			"run.source.image %q targets the same image tag (%s:%s) as the Job runtime image %q; pushing the source image would overwrite the runtime image; use a dedicated source repository or tag",
+			"run.source.image %q targets the same image tag (%s:%s) as the %s %q; pushing the source image would overwrite the %s; use a dedicated source repository or tag",
 			s.Image,
 			srcTagged.Name(),
 			srcTagged.Tag(),
-			runtimeImage,
+			role,
+			targetImage,
+			role,
 		)
 	}
 	return nil

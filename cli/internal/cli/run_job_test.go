@@ -994,7 +994,10 @@ func TestClientDryRunPlaceholderWarningNamesOnlySubstitutedFields(t *testing.T) 
 func TestRunSourceDirClientDryRunSkipsDockerAndPinsPlaceholder(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(srcDir, "kernels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "kernels", "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	configPath := filepath.Join(dir, "tau.yaml")
@@ -1026,7 +1029,7 @@ run:
 
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
 		t.Fatal("docker buildx must not run during --dry-run=client")
 		return "", nil
 	}
@@ -1076,6 +1079,9 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var submitted []byte
 	origRunner := newRunJobKubeRunner
 	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
@@ -1101,11 +1107,11 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	}
 
 	wantDigest := "sha256:" + strings.Repeat("a", 64)
-	var gotDir, gotImage, gotPath string
+	var gotDir, gotImage, gotPath, gotEntrypoint string
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath string) (string, error) {
-		gotDir, gotImage, gotPath = buildDir, image, sourcePath
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath, entrypoint string) (string, error) {
+		gotDir, gotImage, gotPath, gotEntrypoint = buildDir, image, sourcePath, entrypoint
 		return wantDigest, nil
 	}
 
@@ -1133,14 +1139,18 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 		Name:    "rl-live",
 		Options: resolveRunJobOptions(o),
 	}
-	if err := executeRunJob(context.Background(), &stdout, &stderr, request, "tau run --config tau.yaml"); err != nil {
-		t.Fatalf("executeRunJob live: %v\nstderr:\n%s", err, stderr.String())
+	preparedSource, err := executeRunJobSubmission(context.Background(), &stdout, &stderr, request, "tau run --config tau.yaml")
+	if err != nil {
+		t.Fatalf("executeRunJobSubmission live: %v\nstderr:\n%s", err, stderr.String())
 	}
-	if gotDir != srcDir || gotImage != "example.azurecr.io/rl-src:dev" || gotPath != "/opt/rl" {
-		t.Fatalf("builder args = (%q, %q, %q), want (%q, %q, %q)", gotDir, gotImage, gotPath, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
+	if gotDir != srcDir || gotImage != "example.azurecr.io/rl-src:dev" || gotPath != "/opt/rl" || gotEntrypoint != "train.py" {
+		t.Fatalf("builder args = (%q, %q, %q, %q), want (%q, %q, %q, %q)", gotDir, gotImage, gotPath, gotEntrypoint, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl", "train.py")
 	}
-	if request.Options.source == nil || request.Options.source.Dir != "" || request.Options.source.Image != "example.azurecr.io/rl-src@"+wantDigest || request.Options.source.Path != "/opt/rl" {
-		t.Fatalf("submitted request.Options.source = %+v, want pinned digest with empty dir", request.Options.source)
+	if preparedSource == nil || preparedSource.Dir != "" || preparedSource.Image != "example.azurecr.io/rl-src@"+wantDigest || preparedSource.Path != "/opt/rl" {
+		t.Fatalf("preparedSource = %+v, want pinned digest with empty dir", preparedSource)
+	}
+	if request.Options.source == nil || request.Options.source.Dir != srcDir || request.Options.source.Image != "example.azurecr.io/rl-src:dev" {
+		t.Fatalf("request.Options.source should remain unmutated, got %+v", request.Options.source)
 	}
 	if len(submitted) == 0 {
 		t.Fatal("expected submitted manifest to be captured")
@@ -1161,6 +1171,9 @@ func TestRunSourceDirRetryReusesSubmittedDigestWithoutRebuilding(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "cuda-rl")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var submittedManifests []string
@@ -1191,7 +1204,7 @@ func TestRunSourceDirRetryReusesSubmittedDigestWithoutRebuilding(t *testing.T) {
 	buildCalls := 0
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, _, _, _ string) (string, error) {
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, _, _, _, _ string) (string, error) {
 		buildCalls++
 		if buildCalls > 1 {
 			t.Fatal("automatic retry must not rebuild run.source.dir")
@@ -1223,23 +1236,27 @@ func TestRunSourceDirRetryReusesSubmittedDigestWithoutRebuilding(t *testing.T) {
 		t.Fatalf("resolveRunTarget initial: %v", err)
 	}
 	var stdout, stderr bytes.Buffer
-	if err := initialTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml"); err != nil {
+	result, err := initialTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml")
+	if err != nil {
 		t.Fatalf("initial execute: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if result.preparedSource == nil || result.preparedSource.Dir != "" || result.preparedSource.Image != "example.azurecr.io/rl-src@"+wantDigest || result.preparedSource.Path != "/opt/rl" {
+		t.Fatalf("result.preparedSource = %+v, want pinned digest without dir", result.preparedSource)
 	}
 
 	if err := os.RemoveAll(srcDir); err != nil {
 		t.Fatal(err)
 	}
-	retryDispatch := retryDispatchOptions(o, initialTarget)
-	if retryDispatch.source == nil || retryDispatch.source.Dir != "" || retryDispatch.source.Image != "example.azurecr.io/rl-src@"+wantDigest || retryDispatch.source.Path != "/opt/rl" {
-		t.Fatalf("retryDispatch.source = %+v, want pinned digest without dir", retryDispatch.source)
-	}
+	retryDispatch := o
 	retryDispatch.submissionID = ""
-	retryTarget, err := resolveRunTarget(retryDispatch, "rl-retry")
+	retryTarget, _, err := finalizeRetryTarget(retryDispatch, "rl-retry", result.preparedSource)
 	if err != nil {
-		t.Fatalf("resolveRunTarget retry: %v", err)
+		t.Fatalf("finalizeRetryTarget: %v", err)
 	}
-	if err := retryTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml (retry 1/2)"); err != nil {
+	if o.source.Dir != srcDir {
+		t.Fatalf("base dispatch source was mutated: %+v", o.source)
+	}
+	if _, err := retryTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml (retry 1/2)"); err != nil {
 		t.Fatalf("retry execute: %v\nstderr:\n%s", err, stderr.String())
 	}
 	if buildCalls != 1 {
@@ -1261,6 +1278,9 @@ func TestRunSourceDirServerDryRunSkipsPushAndUsesPlaceholder(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1301,7 +1321,7 @@ func TestRunSourceDirServerDryRunSkipsPushAndUsesPlaceholder(t *testing.T) {
 
 			origBuilder := buildAndPushSourceImage
 			t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-			buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+			buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
 				t.Fatal("docker buildx must not push during --dry-run=server")
 				return "", nil
 			}
@@ -1356,6 +1376,9 @@ func TestRunSourceDirRejectsProfileDefaultRuntimeImageCollisionBeforePush(t *tes
 	if err := os.MkdirAll(srcDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	origRunner := newRunJobKubeRunner
 	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
@@ -1375,7 +1398,7 @@ func TestRunSourceDirRejectsProfileDefaultRuntimeImageCollisionBeforePush(t *tes
 
 	origBuilder := buildAndPushSourceImage
 	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
-	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
 		t.Fatal("buildAndPushSourceImage must not run when push target collides with profile runtime image")
 		return "", nil
 	}
@@ -1406,6 +1429,99 @@ func TestRunSourceDirRejectsProfileDefaultRuntimeImageCollisionBeforePush(t *tes
 	}, "tau run --config tau.yaml")
 	if err == nil || !strings.Contains(err.Error(), "same image tag") {
 		t.Fatalf("error = %v, want same image tag collision", err)
+	}
+}
+
+func TestRunSourceDirRejectsMetricsCollectorImageCollisionBeforePush(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name        string
+		configImage string
+		envImage    string
+		sourceImage string
+	}{
+		{
+			name:        "config metrics collector image",
+			configImage: "example.azurecr.io/taugrid/collector:v1.0.0",
+			sourceImage: "example.azurecr.io/taugrid/collector:v1.0.0",
+		},
+		{
+			name:        "env override metrics collector image",
+			configImage: "example.azurecr.io/taugrid/collector:v0.9.0",
+			envImage:    "example.azurecr.io/taugrid/collector:v2.0.0",
+			sourceImage: "example.azurecr.io/taugrid/collector:v2.0.0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TAU_METRICS_OFFLOAD_IMAGE", tt.envImage)
+			t.Setenv("TAU_METRICS_OFFLOAD_ADX_CLUSTER_URI", "https://example.kusto.windows.net")
+			t.Setenv("TAU_METRICS_OFFLOAD_ADX_DATABASE", "TauGrid")
+			t.Setenv("TAU_METRICS_OFFLOAD_ADX_CLIENT_ID", "00000000-0000-0000-0000-000000000001")
+
+			origRunner := newRunJobKubeRunner
+			t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+			newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+				return testRunJobCleanupRunner{
+					raw: func(_ context.Context, args []string, _ []byte) (string, error) {
+						joined := strings.Join(args, " ")
+						if strings.Contains(joined, "get localqueue") {
+							return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+						}
+						return "{}\n", nil
+					},
+				}
+			}
+
+			origBuilder := buildAndPushSourceImage
+			t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+			buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
+				t.Fatal("buildAndPushSourceImage must not run when push target collides with metrics collector image")
+				return "", nil
+			}
+
+			zeroGPUs := 0
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = "tau-cpu-smoke"
+			o.workspace = "research-workspace"
+			o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+			o.script = "train.py"
+			o.jobGPUs = &zeroGPUs
+			o.namespace = "test-workspace"
+			o.queue = "jobqueue"
+			o.dataPVC = "research-pvc"
+			o.output = "/data/research-workspace/rl-metrics-collision"
+			o.metricsOffloadEnabled = true
+			o.metricsOffloadImage = tt.configImage
+			o.metricsSessionID = "session-collision"
+			o.disableDefaultPriorities = true
+			o.source = &runconfig.Source{
+				Dir:   srcDir,
+				Image: tt.sourceImage,
+			}
+			attachAuthoritativeProfileForTest(&o)
+			setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+			o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+			var stdout, stderr bytes.Buffer
+			err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+				Name:    "rl-metrics-collision",
+				Options: resolveRunJobOptions(o),
+			}, "tau run --config tau.yaml")
+			if err == nil || !strings.Contains(err.Error(), "metrics collector image") {
+				t.Fatalf("error = %v, want metrics collector image collision", err)
+			}
+		})
 	}
 }
 
@@ -1516,6 +1632,14 @@ func TestRunSourceDirMissingOrNotDirectoryFails(t *testing.T) {
 	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	emptyDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirEntrypointRoot := filepath.Join(dir, "dir-entrypoint")
+	if err := os.MkdirAll(filepath.Join(dirEntrypointRoot, "train.py"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name      string
 		sourceDir string
@@ -1523,6 +1647,8 @@ func TestRunSourceDirMissingOrNotDirectoryFails(t *testing.T) {
 	}{
 		{name: "missing", sourceDir: filepath.Join(dir, "does-not-exist"), want: "run.source.dir"},
 		{name: "file", sourceDir: regularFile, want: "not a directory"},
+		{name: "missing entrypoint", sourceDir: emptyDir, want: `run.entrypoint "train.py"`},
+		{name: "directory entrypoint", sourceDir: dirEntrypointRoot, want: "is a directory"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1582,14 +1708,14 @@ func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
 	}
 
 	var stderr bytes.Buffer
-	gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace")
+	gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace", "train.py")
 	if err != nil {
 		t.Fatalf("buildAndPushSourceImage: %v", err)
 	}
 	if gotDigest != wantDigest {
 		t.Fatalf("digest = %q, want %q", gotDigest, wantDigest)
 	}
-	wantDockerfile, err := sourceImageDockerfile("/workspace")
+	wantDockerfile, err := sourceImageDockerfile("/workspace", "train.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1611,7 +1737,7 @@ func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
 	}
 
 	fakeDigest = " "
-	if _, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace"); err == nil || !strings.Contains(err.Error(), "missing containerimage.digest") {
+	if _, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace", "train.py"); err == nil || !strings.Contains(err.Error(), "missing containerimage.digest") {
 		t.Fatalf("expected missing digest error, got %v", err)
 	}
 }
@@ -1655,17 +1781,17 @@ func TestBuildAndPushSourceImageCrossArchitectureBuilderAndWorker(t *testing.T) 
 					return err
 				}
 				df := string(dfBytes)
-				if !strings.Contains(df, "FROM --platform=$BUILDPLATFORM "+sourceImageBase+" AS stage") {
-					t.Fatalf("Dockerfile missing native build-platform stage:\n%s", df)
+				if !strings.Contains(df, "FROM --platform=$BUILDPLATFORM "+sourceImageBase+" AS stage\nCOPY . "+sourceImageStagePath+"\n") {
+					t.Fatalf("Dockerfile must stage checkout in isolated directory %s:\n%s", sourceImageStagePath, df)
 				}
-				if !strings.Contains(df, "\nFROM "+sourceImageBase+"\nCOPY --from=stage /opt/rl /opt/rl\n") {
-					t.Fatalf("Dockerfile missing target-platform final stage:\n%s", df)
+				if !strings.Contains(df, "\nFROM "+sourceImageBase+"\nCOPY --from=stage "+sourceImageStagePath+" /opt/rl\n") {
+					t.Fatalf("Dockerfile missing target-platform final stage copying from isolated staging dir:\n%s", df)
 				}
 				return os.WriteFile(metaPath, []byte(fmt.Sprintf(`{"containerimage.digest":%q}`+"\n", wantDigest)), 0o600)
 			}
 
 			var stderr bytes.Buffer
-			gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
+			gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl", "train.py")
 			if err != nil {
 				t.Fatalf("buildAndPushSourceImage: %v", err)
 			}
@@ -1677,7 +1803,7 @@ func TestBuildAndPushSourceImageCrossArchitectureBuilderAndWorker(t *testing.T) 
 }
 
 func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.T) {
-	df, err := sourceImageDockerfile("/workspace")
+	df, err := sourceImageDockerfile("/workspace", "private/helper.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1689,13 +1815,13 @@ func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.
 		}
 	}
 	if runLine == "" {
-		t.Fatalf("Dockerfile missing RUN chmod instruction:\n%s", df)
+		t.Fatalf("Dockerfile missing RUN instruction:\n%s", df)
 	}
 	var argv []string
 	if err := json.Unmarshal([]byte(runLine), &argv); err != nil {
 		t.Fatalf("parse RUN JSON exec form %q: %v", runLine, err)
 	}
-	if len(argv) != 5 || argv[0] != "/bin/sh" || argv[1] != "-c" || argv[4] != "/workspace" {
+	if len(argv) != 6 || argv[0] != "/bin/sh" || argv[1] != "-c" || argv[4] != sourceImageStagePath || argv[5] != "private/helper.py" {
 		t.Fatalf("unexpected RUN argv = %q", argv)
 	}
 	if runtime.GOOS == "windows" {
@@ -1732,9 +1858,9 @@ func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(argv[0], argv[1], argv[2], argv[3], root)
+	cmd := exec.Command(argv[0], argv[1], argv[2], argv[3], root, argv[5])
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("chmod script failed: %v\noutput:\n%s", err, string(out))
+		t.Fatalf("stage script failed: %v\noutput:\n%s", err, string(out))
 	}
 
 	checkMode := func(p string, wantPerm os.FileMode) {
@@ -1751,6 +1877,30 @@ func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.
 	checkMode(secretFile, 0o644)
 	checkMode(nestedFile, 0o644)
 	checkMode(execFile, 0o755)
+
+	// Simulate .dockerignore excluding the configured entrypoint from the copied build context.
+	excludedRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(excludedRoot, "other.py"), []byte("z = 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	excludedCmd := exec.Command(argv[0], argv[1], argv[2], argv[3], excludedRoot, argv[5])
+	out, err := excludedCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected stage script to fail when entrypoint is excluded from build context; output:\n%s", string(out))
+	}
+	if !strings.Contains(string(out), ".dockerignore") || !strings.Contains(string(out), "private/helper.py") {
+		t.Fatalf("stage script error = %q, want entrypoint and .dockerignore guidance", string(out))
+	}
+
+	// Entrypoint path resolving to a directory in the build context must also fail.
+	dirEntrypointRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dirEntrypointRoot, "private", "helper.py"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirCmd := exec.Command(argv[0], argv[1], argv[2], argv[3], dirEntrypointRoot, argv[5])
+	if out, err := dirCmd.CombinedOutput(); err == nil {
+		t.Fatalf("expected stage script to reject directory entrypoint; output:\n%s", string(out))
+	}
 }
 
 func writeShmSizeConfig(t *testing.T, engine string, gpus int, shmSize string) string {

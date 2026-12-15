@@ -506,6 +506,26 @@ func TestSourceDirFailsClosed(t *testing.T) {
 			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/my project"},
 			want: "whitespace",
 		},
+		{
+			name: "bin system path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/bin"},
+			want: "system path /bin",
+		},
+		{
+			name: "bin subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/bin/app"},
+			want: "system path /bin",
+		},
+		{
+			name: "usr subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/usr/local/src"},
+			want: "system path /usr",
+		},
+		{
+			name: "etc subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/etc/app"},
+			want: "system path /etc",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -636,6 +656,79 @@ func TestSourceDirRejectsRuntimeImageCollision(t *testing.T) {
 			err := cfg.ValidateDirect()
 			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "same image tag")) {
 				t.Fatalf("ValidateDirect error = %v, want image tag collision error", err)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("ValidateDirect unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestSourceDirRejectsMetricsCollectorImageCollision(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	tests := []struct {
+		name           string
+		enabled        bool
+		sourceImage    string
+		collectorImage string
+		wantErr        bool
+	}{
+		{
+			name:           "exact tag match when enabled",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "implicit latest matches explicit latest when enabled",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector",
+			collectorImage: "example.azurecr.io/collector:latest",
+			wantErr:        true,
+		},
+		{
+			name:           "same tag allowed when metrics offload disabled",
+			enabled:        false,
+			sourceImage:    "example.azurecr.io/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        false,
+		},
+		{
+			name:           "distinct tag allowed",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:source",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        false,
+		},
+		{
+			name:           "digest-only collector image allowed",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:source",
+			collectorImage: "example.azurecr.io/collector@sha256:" + digest,
+			wantErr:        false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Entrypoint: "train.py",
+				Experiment: Experiment{Project: "pretraining", Name: "rl-exp"},
+				Runtime:    Runtime{Image: "example.azurecr.io/trainer:v1"},
+				Metrics: Metrics{
+					History: []string{"metrics.jsonl"},
+					Offload: MetricsOffload{
+						Enabled: tt.enabled,
+						Image:   tt.collectorImage,
+					},
+				},
+				Run: Run{
+					Source: &Source{Dir: "./src", Image: tt.sourceImage, Path: DefaultSourcePath},
+				},
+			}
+			err := cfg.ValidateDirect()
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "metrics collector image")) {
+				t.Fatalf("ValidateDirect error = %v, want metrics collector image collision error", err)
 			}
 			if !tt.wantErr && err != nil {
 				t.Fatalf("ValidateDirect unexpected error: %v", err)

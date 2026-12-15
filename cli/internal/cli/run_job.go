@@ -42,6 +42,7 @@ const (
 	clientDryRunSourceDigestPlaceholder = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	sourceImageBase                     = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 	sourceImagePlatforms                = "linux/amd64,linux/arm64"
+	sourceImageStagePath                = "/tau-stage"
 )
 
 var newRunJobKubeRunner = func(kubeContext string) runSubmissionCleanupRunner {
@@ -55,13 +56,17 @@ var runSourceImageDocker = func(ctx context.Context, stdout, stderr io.Writer, a
 	return cmd.Run()
 }
 
-func sourceImageDockerfile(sourcePath string) (string, error) {
+func sourceImageDockerfile(sourcePath, entrypoint string) (string, error) {
+	if strings.TrimSpace(entrypoint) == "" {
+		return "", fmt.Errorf("run.source.dir requires entrypoint")
+	}
 	runArgs, err := json.Marshal([]string{
 		"/bin/sh",
 		"-c",
-		`find "$1" -type d -exec chmod a+rx {} + && find "$1" -type f -exec chmod a+r {} + && find "$1" -type f -perm -0100 -exec chmod a+x {} +`,
-		"tau-source-chmod",
-		sourcePath,
+		`set -e; if [ ! -f "$1/$2" ]; then echo "run.source.dir build context is missing entrypoint $2 (check run.entrypoint and .dockerignore)" >&2; exit 1; fi; find "$1" -type d -exec chmod a+rx {} +; find "$1" -type f -exec chmod a+r {} +; find "$1" -type f -perm -0100 -exec chmod a+x {} +`,
+		"tau-source-stage",
+		sourceImageStagePath,
+		entrypoint,
 	})
 	if err != nil {
 		return "", err
@@ -69,21 +74,21 @@ func sourceImageDockerfile(sourcePath string) (string, error) {
 	return fmt.Sprintf(
 		"FROM --platform=$BUILDPLATFORM %s AS stage\nCOPY . %s\nRUN %s\nFROM %s\nCOPY --from=stage %s %s\n",
 		sourceImageBase,
-		sourcePath,
+		sourceImageStagePath,
 		string(runArgs),
 		sourceImageBase,
-		sourcePath,
+		sourceImageStagePath,
 		sourcePath,
 	), nil
 }
 
-var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, image, sourcePath string) (string, error) {
+var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, image, sourcePath, entrypoint string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "tau-source-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp dir for run.source build: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
-	dockerfile, err := sourceImageDockerfile(sourcePath)
+	dockerfile, err := sourceImageDockerfile(sourcePath, entrypoint)
 	if err != nil {
 		return "", fmt.Errorf("render run.source Dockerfile: %w", err)
 	}
@@ -117,16 +122,24 @@ func prepareRunJobSource(
 	ctx context.Context,
 	stderr io.Writer,
 	source *runconfig.Source,
+	entrypoint string,
 	runtimeImage string,
+	metricsCollectorImage string,
 	dryRun string,
 ) (*runconfig.Source, error) {
 	if source == nil || source.Dir == "" {
-		return source, nil
+		return cloneRunSource(source), nil
 	}
 	if err := source.Validate(); err != nil {
 		return nil, err
 	}
+	if err := source.ValidateEntrypoint(entrypoint); err != nil {
+		return nil, err
+	}
 	if err := source.ValidatePushTarget(runtimeImage); err != nil {
+		return nil, err
+	}
+	if err := source.ValidatePushTargetAgainst("metrics collector image", metricsCollectorImage); err != nil {
 		return nil, err
 	}
 	if info, err := os.Stat(source.Dir); err != nil {
@@ -134,11 +147,17 @@ func prepareRunJobSource(
 	} else if !info.IsDir() {
 		return nil, fmt.Errorf("run.source.dir %q is not a directory", source.Dir)
 	}
+	entrypointPath := filepath.Join(source.Dir, filepath.FromSlash(entrypoint))
+	if info, err := os.Stat(entrypointPath); err != nil {
+		return nil, fmt.Errorf("run.entrypoint %q inside run.source.dir %q: %w", entrypoint, source.Dir, err)
+	} else if info.IsDir() {
+		return nil, fmt.Errorf("run.entrypoint %q inside run.source.dir %q is a directory", entrypoint, source.Dir)
+	}
 	sourcePath := firstNonEmpty(source.Path, runconfig.DefaultSourcePath)
 	digest := clientDryRunSourceDigestPlaceholder
 	if dryRun == "" {
 		var err error
-		digest, err = buildAndPushSourceImage(ctx, stderr, source.Dir, source.Image, sourcePath)
+		digest, err = buildAndPushSourceImage(ctx, stderr, source.Dir, source.Image, sourcePath, entrypoint)
 		if err != nil {
 			return nil, err
 		}
@@ -148,6 +167,16 @@ func prepareRunJobSource(
 		return nil, err
 	}
 	return &runconfig.Source{Image: pinned, Path: sourcePath}, nil
+}
+
+func effectiveRunJobMetricsCollectorImage(enabled bool, configuredImage string) string {
+	if !enabled {
+		return ""
+	}
+	if envImage := strings.TrimSpace(os.Getenv("TAU_METRICS_OFFLOAD_IMAGE")); envImage != "" {
+		return envImage
+	}
+	return strings.TrimSpace(configuredImage)
 }
 
 func effectiveRunJobRuntimeImage(o unresolvedRunOptions) string {
@@ -206,38 +235,43 @@ func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest,
 }
 
 func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJobRequest, captureCommand string) error {
+	_, err := executeRunJobSubmission(ctx, stdout, stderr, request, captureCommand)
+	return err
+}
+
+func executeRunJobSubmission(ctx context.Context, stdout, stderr io.Writer, request *runJobRequest, captureCommand string) (*runconfig.Source, error) {
 	if err := ensureSubmissionIDValue(request.Options.dryRun, &request.Options.submissionID); err != nil {
-		return err
+		return nil, err
 	}
 	o := request.Options
 	kubeContext := firstNonEmpty(o.kubeContext, defaultKubeContext())
 	if o.dryRun != "" && o.dryRun != "client" && o.dryRun != "server" {
-		return fmt.Errorf("--dry-run must be one of: client, server")
+		return nil, fmt.Errorf("--dry-run must be one of: client, server")
 	}
 	if o.script != "" && o.source == nil {
 		if _, err := os.Stat(o.script); err != nil {
-			return fmt.Errorf("run.entrypoint: %w", err)
+			return nil, fmt.Errorf("run.entrypoint: %w", err)
 		}
 	}
 
 	profiler, err := validateProfiler(o.profiler)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	profileWarmup, err := parseRunJobDuration("profiler.warmup", o.profileWarmup)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	profileDuration, err := parseRunJobDuration("profiler.duration", o.profileDuration)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if profiler != "nsys" {
 		if strings.TrimSpace(o.profileWarmup) != "" {
-			return fmt.Errorf("profiler.warmup currently applies only to profiler.mode=nsys")
+			return nil, fmt.Errorf("profiler.warmup currently applies only to profiler.mode=nsys")
 		}
 		if strings.TrimSpace(o.profileDuration) != "" {
-			return fmt.Errorf("profiler.duration currently applies only to profiler.mode=nsys")
+			return nil, fmt.Errorf("profiler.duration currently applies only to profiler.mode=nsys")
 		}
 	} else if strings.TrimSpace(o.profileDuration) == "" {
 		profileDuration = 2 * time.Minute
@@ -250,7 +284,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	expectedClusterQueue := o.workspaceClusterQueue
 	if selected != nil {
 		if err := validateSelectedWorkloadProfileMode(selected, o.dryRun); err != nil {
-			return err
+			return nil, err
 		}
 		p = selected.Render
 		resolvedProfileName = selected.Selection.Profile.Name
@@ -258,13 +292,13 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	} else if o.directJobProfile != nil {
 		p = *o.directJobProfile
 	} else {
-		return fmt.Errorf("no TauCluster workload profile or verified direct job capacity policy was resolved")
+		return nil, fmt.Errorf("no TauCluster workload profile or verified direct job capacity policy was resolved")
 	}
 	warnings := []string{}
 
 	jobGPUCount, err := resolveDirectJobGPUCount(o.jobGPUs, topo.shape)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	namespaceExplicit := strings.TrimSpace(o.namespace) != ""
 	ns := o.namespace
@@ -273,23 +307,23 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	env, err := parseEnvKV(o.env)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	envSecrets, err := parseEnvSecretKV(o.envSecrets)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	nodeSelector, err := parseRunJobNodeSelectors(o.nodeSelectors)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	annotations, outputDir, outputWritable, err := buildRunJobOutputAnnotations(request.Name, o.output, pvcMount, volumes, volumeMounts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	artifactPublication := artifactpublish.Runtime{
 		Mode:          o.outputPublish,
@@ -299,10 +333,10 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	if artifactPublication.Enabled() {
 		if !outputWritable {
-			return fmt.Errorf("storage.publish=staged requires storage.output backed by a writable PVC")
+			return nil, fmt.Errorf("storage.publish=staged requires storage.output backed by a writable PVC")
 		}
 		if err := artifactPublication.Validate(); err != nil {
-			return err
+			return nil, err
 		}
 		if annotations == nil {
 			annotations = map[string]string{}
@@ -321,7 +355,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			annotations = map[string]string{}
 		}
 		if outputDir == "" || annotations[workloadmeta.AnnotationResultPVC] == "" {
-			return fmt.Errorf("profiler requires durable PVC output; configure storage.data_pvc, storage.volumes/mounts, or profile spec.resources.persistence")
+			return nil, fmt.Errorf("profiler requires durable PVC output; configure storage.data_pvc, storage.volumes/mounts, or profile spec.resources.persistence")
 		}
 		for k, v := range buildRunJobProfileAnnotations(outputDir, annotations[workloadmeta.AnnotationResultPVC], profileOptions) {
 			annotations[k] = v
@@ -336,7 +370,6 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		ServiceAccountName:      o.serviceAccountName,
 		AzureWorkloadIdentity:   o.azureWorkloadIdentity,
 		ScriptPath:              o.script,
-		Source:                  o.source,
 		WorkingDir:              o.workingDir,
 		Launcher:                o.launcher,
 		ProcessesPerNode:        o.processesPerNode,
@@ -371,7 +404,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		return resolvedRunTopologyFieldSet(o.runPlacement, flag)
 	}, o.workspaceQueueResolved)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if jobGPUCount > 0 {
 		configureGPUQueueModeWithChanged("device-plugin", &opts, func(string) bool { return false })
@@ -383,13 +416,13 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if o.dryRun != "client" {
 		runner = newRunJobKubeRunner(kubeContext)
 		if runner == nil {
-			return fmt.Errorf("run job Kubernetes runner is required")
+			return nil, fmt.Errorf("run job Kubernetes runner is required")
 		}
 	}
 	allowImplicitAuto := false
 	resolveWarnings, err := resolveAccessibleQueueNamespace(ctx, runner, namespaceExplicit, &ns, &opts, o.dryRun, "jobs.batch", allowImplicitAuto)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if o.dryRun == "client" {
 		var unresolved []string
@@ -407,7 +440,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	ns, err = requireWorkloadNamespace(ns)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	opts.Namespace = ns
 	request.Options.namespace = ns
@@ -415,13 +448,13 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	explicitAuto, implicitAuto := prepareAutoQueueRender(&opts, allowImplicitAuto, o.dryRun)
 	if o.dryRun != "client" {
 		if err := secretpreflight.ValidateRequiredEnv(ctx, runner, ns, envSecrets); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if o.metricsOffloadEnabled {
 		runtime, err := resolveResolvedMetricsOffload(o.resolvedDirectRunOptions, request.Name, ns, kubeContext, outputDir, outputWritable, annotations)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		opts.MetricsOffload = runtime
 		if opts.Annotations == nil {
@@ -439,22 +472,29 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		}
 	}
 
-	if o.source != nil && o.source.Dir != "" {
+	preparedSource := cloneRunSource(o.source)
+	if preparedSource != nil && preparedSource.Dir != "" {
 		if o.dryRun == "server" {
-			warnings = append(warnings, fmt.Sprintf("warning: --dry-run=server skipped building and pushing run.source.dir %q to %q and validated with a placeholder digest", o.source.Dir, o.source.Image))
+			warnings = append(warnings, fmt.Sprintf("warning: --dry-run=server skipped building and pushing run.source.dir %q to %q and validated with a placeholder digest", preparedSource.Dir, preparedSource.Image))
 		}
-		pinnedSource, err := prepareRunJobSource(ctx, stderr, o.source, firstNonEmpty(o.image, p.Runtime.Image), o.dryRun)
+		preparedSource, err = prepareRunJobSource(
+			ctx,
+			stderr,
+			preparedSource,
+			o.script,
+			firstNonEmpty(o.image, p.Runtime.Image),
+			effectiveRunJobMetricsCollectorImage(o.metricsOffloadEnabled, firstNonEmpty(opts.MetricsOffload.Image, o.metricsOffloadImage)),
+			o.dryRun,
+		)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		o.source = pinnedSource
-		request.Options.source = pinnedSource
-		opts.Source = pinnedSource
 	}
+	opts.Source = preparedSource
 
-	payloadKey, payloadDigest, err := directJobPayloadAnnotation(o.script, o.source)
+	payloadKey, payloadDigest, err := directJobPayloadAnnotation(o.script, preparedSource)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if opts.Annotations == nil {
 		opts.Annotations = map[string]string{}
@@ -491,7 +531,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			selected,
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	renderJob := func() ([]byte, error) {
@@ -499,22 +539,22 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	manifest, err := renderJob()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	autoWarnings, err := topo.resolveAutoQueueFromManifest(ctx, runner, ns, &opts, manifest, o.dryRun, explicitAuto, implicitAuto)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if explicitAuto || implicitAuto {
 		manifest, err = renderJob()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	warnings = append(warnings, autoWarnings...)
 	if o.dryRun != "client" {
 		if err := validateRenderedPodPreemptionPolicy(ctx, runner, manifest, o.podPreemptionPolicy); err != nil {
-			return err
+			return nil, err
 		}
 		manifest, err = prepareGeneratedQueueTopology(
 			ctx,
@@ -526,7 +566,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			renderJob,
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, warning := range warnings {
@@ -535,11 +575,11 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 
 	if o.dryRun == "client" {
 		_, err := stdout.Write(manifest)
-		return err
+		return preparedSource, err
 	}
 	if o.nodes > 1 && o.dryRun == "" {
 		if err := createMultiNodeRunJobManifest(ctx, runner, manifest, ns, request.Name, o.submissionID, stdout); err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		result, err := submitRunWorkload(ctx, runner, runSubmission{
@@ -552,7 +592,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		})
 		fmt.Fprint(stdout, result.Output)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -562,7 +602,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			fmt.Fprintf(stdout, "profile artifacts: stored under %s on PVC %s\n", outputDir, annotations[workloadmeta.AnnotationResultPVC])
 		}
 	}
-	return nil
+	return preparedSource, nil
 }
 
 func resolveDirectJobGPUCount(explicit *int, shape string) (int, error) {

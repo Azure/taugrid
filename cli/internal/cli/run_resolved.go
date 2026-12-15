@@ -181,31 +181,39 @@ func resolveRunManagedWorkflowOptions(o unresolvedRunOptions) resolvedRunManaged
 	}
 }
 
+type runExecutionResult struct {
+	preparedSource *runconfig.Source
+}
+
 type resolvedRunRequest interface {
-	execute(context.Context, io.Writer, io.Writer, string) error
+	execute(context.Context, io.Writer, io.Writer, string) (runExecutionResult, error)
 	namespace() string
 }
 
 type resolvedRunTarget = resolvedRunRequest
 
-func (r *runJobRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) error {
-	return executeRunJob(ctx, stdout, stderr, r, captureCommand)
+func (r *runJobRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) (runExecutionResult, error) {
+	preparedSource, err := executeRunJobSubmission(ctx, stdout, stderr, r, captureCommand)
+	if err != nil {
+		return runExecutionResult{}, err
+	}
+	return runExecutionResult{preparedSource: preparedSource}, nil
 }
 
 func (r *runJobRequest) namespace() string {
 	return r.Options.namespace
 }
 
-func (r *runRayJobRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) error {
-	return executeRunRayJob(ctx, stdout, stderr, r, captureCommand)
+func (r *runRayJobRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) (runExecutionResult, error) {
+	return runExecutionResult{}, executeRunRayJob(ctx, stdout, stderr, r, captureCommand)
 }
 
 func (r *runRayJobRequest) namespace() string {
 	return r.Options.namespace
 }
 
-func (r *runManagedWorkflowRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) error {
-	return executeRunManagedWorkflow(ctx, stdout, stderr, r, captureCommand)
+func (r *runManagedWorkflowRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) (runExecutionResult, error) {
+	return runExecutionResult{}, executeRunManagedWorkflow(ctx, stdout, stderr, r, captureCommand)
 }
 
 func (r *runManagedWorkflowRequest) namespace() string {
