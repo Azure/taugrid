@@ -193,11 +193,7 @@ func workspacePriorityTier(priority string) string {
 }
 
 func managedWorkspaceClusterQueueName(workspace string) string {
-	workspace = strings.TrimSpace(workspace)
-	if workspace == "" {
-		return ""
-	}
-	return "tau-ws-" + workspace
+	return tauworkspace.ManagedQueueName(workspace)
 }
 
 func applyWorkspaceTeam(o *unresolvedRunOptions) error {

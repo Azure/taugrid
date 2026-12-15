@@ -652,7 +652,7 @@ policy:
 		resolved.LocalQueues = []profile.ResolvedLocalQueue{{
 			Namespace:    "ns-b",
 			Name:         "queue-b",
-			ClusterQueue: "gpu-cq",
+			ClusterQueue: "queue-b-cq",
 		}}
 		var executed resolvedRunJobOptions
 		command := newResumeTestCommand(
@@ -1321,6 +1321,282 @@ policy:
 		}
 		if deleteCalls != 0 {
 			t.Fatalf("queue verification failure deleted workload %d times", deleteCalls)
+		}
+	})
+
+	t.Run("rejects changed policy.queue instead of verifying it over recorded launch queue", func(t *testing.T) {
+		changedConfig := filepath.Join(repoDir, "tau-changed-queue.yaml")
+		writeRunRoutingFile(t, changedConfig, `name: resume-job
+engine: job
+entrypoint: train.sh
+runtime:
+  image: busybox:1.36
+compute:
+  gpus: 1
+policy:
+  queue: queue-b
+  lane: training
+`)
+		var verifiedQueues []string
+		deleteCalls := 0
+		command := newResumeTestCommand(
+			func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+			resumeCommandHooks{
+				fetchStatus: func(_ context.Context, _, namespace, name string) (status.Snapshot, error) {
+					snapshot := failedJobSnapshot(name)
+					snapshot.Namespace = namespace
+					snapshot.Labels = map[string]string{
+						workloadmeta.LabelWorkspace: "dev-ws",
+						"kueue.x-k8s.io/queue-name": "queue-a",
+					}
+					snapshot.Events = []status.Event{{Reason: "Evicted"}}
+					return snapshot, nil
+				},
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return currentWorkspace, nil
+				},
+				verifyCompatibleQueue: func(_ context.Context, _, _, _, queue string) (string, error) {
+					verifiedQueues = append(verifiedQueues, queue)
+					return "legacy-cq", nil
+				},
+				resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, options, testRunProviderForResolved(t, 11, resolved))
+				},
+				deleteOld: func(context.Context, string, string, string, io.Writer) error {
+					deleteCalls++
+					return nil
+				},
+			},
+		)
+		command.SetArgs([]string{
+			"resume", "resume-job",
+			"--config", changedConfig,
+			"--context", "repo-context",
+			"-n", "dev-ns",
+		})
+		err := command.Execute()
+		if err == nil ||
+			!strings.Contains(err.Error(), `queue "queue-b" conflicts with TauWorkspace "dev-ws" LocalQueue "queue-a"`) {
+			t.Fatalf("expected changed queue rejection against recorded route, got %v", err)
+		}
+		if len(verifiedQueues) != 1 || verifiedQueues[0] != "queue-a" {
+			t.Fatalf("verified queues = %v, want [queue-a] (must not verify queue-b)", verifiedQueues)
+		}
+		if deleteCalls != 0 {
+			t.Fatalf("changed queue rejection deleted workload %d times", deleteCalls)
+		}
+	})
+
+	t.Run("rejects arbitrary unrecorded policy.queue without verifying it", func(t *testing.T) {
+		changedConfig := filepath.Join(repoDir, "tau-unrecorded-queue.yaml")
+		writeRunRoutingFile(t, changedConfig, `name: resume-job
+engine: job
+entrypoint: train.sh
+runtime:
+  image: busybox:1.36
+compute:
+  gpus: 1
+policy:
+  queue: queue-b
+  lane: training
+`)
+		verifyCalls := 0
+		deleteCalls := 0
+		command := newResumeTestCommand(
+			func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+			resumeCommandHooks{
+				fetchStatus: func(_ context.Context, _, namespace, name string) (status.Snapshot, error) {
+					snapshot := failedJobSnapshot(name)
+					snapshot.Namespace = namespace
+					snapshot.Labels = map[string]string{workloadmeta.LabelWorkspace: "dev-ws"}
+					snapshot.Events = []status.Event{{Reason: "Evicted"}}
+					return snapshot, nil
+				},
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return currentWorkspace, nil
+				},
+				verifyCompatibleQueue: func(context.Context, string, string, string, string) (string, error) {
+					verifyCalls++
+					return "legacy-cq", nil
+				},
+				deleteOld: func(context.Context, string, string, string, io.Writer) error {
+					deleteCalls++
+					return nil
+				},
+			},
+		)
+		command.SetArgs([]string{
+			"resume", "resume-job",
+			"--config", changedConfig,
+			"--context", "repo-context",
+			"-n", "dev-ns",
+		})
+		err := command.Execute()
+		if err == nil ||
+			!strings.Contains(err.Error(), `queue "queue-b" conflicts with TauWorkspace "dev-ws" LocalQueue "tau-ws-dev-ws"`) {
+			t.Fatalf("expected unrecorded arbitrary queue rejection, got %v", err)
+		}
+		if verifyCalls != 0 {
+			t.Fatalf("verifyCompatibleQueue calls = %d, want 0", verifyCalls)
+		}
+		if deleteCalls != 0 {
+			t.Fatalf("unrecorded queue rejection deleted workload %d times", deleteCalls)
+		}
+	})
+
+	t.Run("rejects retained queue with drifted ClusterQueue backing before deleting workload", func(t *testing.T) {
+		deleteCalls := 0
+		executeCalls := 0
+		command := newResumeTestCommand(
+			func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+			resumeCommandHooks{
+				fetchStatus: func(_ context.Context, _, namespace, name string) (status.Snapshot, error) {
+					snapshot := failedJobSnapshot(name)
+					snapshot.Namespace = namespace
+					snapshot.Labels = map[string]string{
+						workloadmeta.LabelWorkspace: "dev-ws",
+						"kueue.x-k8s.io/queue-name": "jobqueue",
+					}
+					snapshot.Events = []status.Event{{Reason: "Evicted"}}
+					return snapshot, nil
+				},
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return currentWorkspace, nil
+				},
+				verifyCompatibleQueue: func(context.Context, string, string, string, string) (string, error) {
+					return "drifted-cq", nil
+				},
+				resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, options, testRunProviderForResolved(t, 11, resolved))
+				},
+				deleteOld: func(context.Context, string, string, string, io.Writer) error {
+					deleteCalls++
+					return nil
+				},
+				executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+					executeCalls++
+					return nil
+				},
+			},
+		)
+		command.SetArgs([]string{
+			"resume", "resume-job",
+			"--config", config,
+			"--context", "repo-context",
+			"-n", "dev-ns",
+		})
+		err := command.Execute()
+		if err == nil ||
+			!strings.Contains(err.Error(), `"drifted-cq"`) ||
+			!strings.Contains(err.Error(), `"legacy-cq"`) {
+			t.Fatalf("expected drifted ClusterQueue rejection, got %v", err)
+		}
+		if deleteCalls != 0 || executeCalls != 0 {
+			t.Fatalf("drifted ClusterQueue deleted=%d executed=%d, want 0/0", deleteCalls, executeCalls)
+		}
+	})
+
+	t.Run("preserves managed workspace ClusterQueue exception on retained queue matching profile name", func(t *testing.T) {
+		var executed resolvedRunJobOptions
+		command := newResumeTestCommand(
+			func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+			resumeCommandHooks{
+				fetchStatus: func(_ context.Context, _, namespace, name string) (status.Snapshot, error) {
+					snapshot := failedJobSnapshot(name)
+					snapshot.Namespace = namespace
+					snapshot.Labels = map[string]string{
+						workloadmeta.LabelWorkspace: "dev-ws",
+						"kueue.x-k8s.io/queue-name": "jobqueue",
+					}
+					snapshot.Events = []status.Event{{Reason: "Evicted"}}
+					return snapshot, nil
+				},
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return currentWorkspace, nil
+				},
+				verifyCompatibleQueue: func(context.Context, string, string, string, string) (string, error) {
+					return "tau-ws-dev-ws", nil
+				},
+				resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, options, testRunProviderForResolved(t, 11, resolved))
+				},
+				executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+					job := resolvedJobRequestForTest(target)
+					if job == nil {
+						t.Fatal("resume did not resolve a Job target")
+					}
+					executed = job.Options
+					return nil
+				},
+			},
+		)
+		command.SetArgs([]string{
+			"resume", "resume-job",
+			"--config", config,
+			"--context", "repo-context",
+			"-n", "dev-ns",
+			"--dry-run=client",
+		})
+		if err := command.Execute(); err != nil {
+			t.Fatalf("managed workspace ClusterQueue exception failed: %v", err)
+		}
+		if executed.queue != "jobqueue" ||
+			executed.workspaceClusterQueue != "tau-ws-dev-ws" ||
+			executed.selectedWorkloadProfile == nil ||
+			executed.selectedWorkloadProfile.ClusterQueue != "tau-ws-dev-ws" {
+			t.Fatalf("executed options = %#v", executed)
+		}
+	})
+
+	t.Run("does not retain queue alias when team workspace defaulted to a non-managed queue", func(t *testing.T) {
+		defaultedWorkspace := readyTestWorkspace("dev-ws", "dev-uid", "dev-ns", "default-b")
+		defaultedWorkspace.Spec.Queue = ""
+		defaultedWorkspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		defaultedWorkspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+			LocalQueue:   "default-b",
+			ClusterQueue: "default-b",
+		}
+		verifyCalls := 0
+		deleteCalls := 0
+		command := newResumeTestCommand(
+			func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+			resumeCommandHooks{
+				fetchStatus: func(_ context.Context, _, namespace, name string) (status.Snapshot, error) {
+					snapshot := failedJobSnapshot(name)
+					snapshot.Namespace = namespace
+					snapshot.Labels = map[string]string{
+						workloadmeta.LabelWorkspace: "dev-ws",
+						"kueue.x-k8s.io/queue-name": "jobqueue",
+					}
+					snapshot.Events = []status.Event{{Reason: "Evicted"}}
+					return snapshot, nil
+				},
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return defaultedWorkspace, nil
+				},
+				verifyCompatibleQueue: func(context.Context, string, string, string, string) (string, error) {
+					verifyCalls++
+					return "legacy-cq", nil
+				},
+				deleteOld: func(context.Context, string, string, string, io.Writer) error {
+					deleteCalls++
+					return nil
+				},
+			},
+		)
+		command.SetArgs([]string{
+			"resume", "resume-job",
+			"--config", config,
+			"--context", "repo-context",
+			"-n", "dev-ns",
+		})
+		err := command.Execute()
+		if err == nil ||
+			!strings.Contains(err.Error(), `queue "jobqueue" conflicts with TauWorkspace "dev-ws" LocalQueue "default-b"`) {
+			t.Fatalf("expected defaulted team queue conflict, got %v", err)
+		}
+		if verifyCalls != 0 || deleteCalls != 0 {
+			t.Fatalf("defaulted team queue called verify=%d delete=%d, want 0/0", verifyCalls, deleteCalls)
 		}
 	})
 }

@@ -256,7 +256,7 @@ func applySelectedWorkloadProfile(
 		}
 		workspaceClusterQueue := strings.TrimSpace(o.workspaceClusterQueue)
 		managedWorkspaceClusterQueue := managedWorkspaceClusterQueueName(o.workspace)
-		if workspaceQueue == profileQueue && workspaceClusterQueue != managedWorkspaceClusterQueue {
+		if workspaceQueue == profileQueue && workspaceClusterQueue == "" {
 			workspaceClusterQueue = strings.TrimSpace(profileClusterQueue)
 		}
 		if workspaceClusterQueue == "" {
@@ -268,7 +268,9 @@ func applySelectedWorkloadProfile(
 			)
 		}
 		if workspaceClusterQueue != strings.TrimSpace(profileClusterQueue) &&
-			(workspaceQueue != profileQueue || workspaceClusterQueue != managedWorkspaceClusterQueue) {
+			(workspaceQueue != profileQueue ||
+				managedWorkspaceClusterQueue == "" ||
+				workspaceClusterQueue != managedWorkspaceClusterQueue) {
 			return o, fmt.Errorf(
 				"verified TauWorkspace LocalQueue %q resolves to ClusterQueue %q and cannot replace %s workload profile %q queue %q bound to ClusterQueue %q",
 				workspaceQueue,

@@ -769,22 +769,17 @@ func revalidateResumeWorkspaceConnection(
 	if workspaceNamespace == "" || (routing.Namespace != "" && routing.Namespace != workspaceNamespace) {
 		return connection, nil
 	}
-	defaultQueue := firstNonEmpty(currentWorkspace.Status.Queue.LocalQueue, currentWorkspace.Spec.Queue)
-	specQueue := strings.TrimSpace(currentWorkspace.Spec.Queue)
-	queueExplicit := specQueue != "" && specQueue == defaultQueue
-	queueDefaulted := specQueue == "" && defaultQueue != managedWorkspaceClusterQueueName(currentWorkspace.Metadata.Name)
-	if queueExplicit || queueDefaulted {
+	queueRoute := tauworkspace.ClassifyQueueRoute(currentWorkspace)
+	if !queueRoute.AllowsCompatibleAlias() {
 		return connection, nil
 	}
 	requestedQueue := strings.TrimSpace(targetOptions.queue)
-	if strings.EqualFold(requestedQueue, "auto") {
-		return connection, nil
-	}
-	candidateQueue := requestedQueue
+	candidateQueue := resumeCandidateCompatibleQueue(
+		queueRoute,
+		requestedQueue,
+		snapshot.EffectiveLocalQueue(),
+	)
 	if candidateQueue == "" {
-		candidateQueue = strings.TrimSpace(snapshot.Labels["kueue.x-k8s.io/queue-name"])
-	}
-	if candidateQueue == "" || candidateQueue == defaultQueue {
 		return connection, nil
 	}
 	clusterQueue, err := hooks.verifyQueue(
@@ -795,14 +790,14 @@ func revalidateResumeWorkspaceConnection(
 		candidateQueue,
 	)
 	if err != nil {
-		if requestedQueue != "" {
+		if requestedQueue == candidateQueue {
 			return connection, fmt.Errorf("LocalQueue %s/%s: %w", workspaceNamespace, candidateQueue, err)
 		}
 		return connection, nil
 	}
 	clusterQueue = strings.TrimSpace(clusterQueue)
 	if clusterQueue == "" {
-		if requestedQueue != "" {
+		if requestedQueue == candidateQueue {
 			return connection, fmt.Errorf("LocalQueue %s/%s has no backing ClusterQueue", workspaceNamespace, candidateQueue)
 		}
 		return connection, nil
@@ -812,6 +807,31 @@ func revalidateResumeWorkspaceConnection(
 	connection.ClusterQueue = clusterQueue
 	connection.QueueVerified = true
 	return connection, nil
+}
+
+func resumeCandidateCompatibleQueue(
+	queueRoute tauworkspace.QueueRouteClassification,
+	requestedQueue, recordedQueue string,
+) string {
+	requestedQueue = strings.TrimSpace(requestedQueue)
+	if strings.EqualFold(requestedQueue, "auto") {
+		return ""
+	}
+	defaultQueue := queueRoute.LocalQueue
+	if requestedQueue == defaultQueue {
+		return ""
+	}
+	recordedQueue = strings.TrimSpace(recordedQueue)
+	if recordedQueue != "" {
+		if recordedQueue == defaultQueue {
+			return ""
+		}
+		return recordedQueue
+	}
+	if requestedQueue != "" && requestedQueue == queueRoute.SpecQueue {
+		return queueRoute.SpecQueue
+	}
+	return ""
 }
 
 func applyResumeOverrides(o *unresolvedRunOptions, ns, kubeContext, dryRun string) {
