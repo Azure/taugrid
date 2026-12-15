@@ -47,6 +47,8 @@ jobs:
           pwsh -File terraform/aks/test-lifecycle-recorder-upgrade-plan.ps1
           bash terraform/aks/test-wait-for-adx-functions-ready.sh
           pwsh -File terraform/aks/test-wait-for-adx-functions-ready.ps1
+          bash terraform/aks/test-install-local-csi-driver.sh
+          pwsh -File terraform/aks/test-install-local-csi-driver.ps1
 
       - name: Validate AKS Flex Terraform roots
         run: |

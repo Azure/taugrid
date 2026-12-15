@@ -112,6 +112,8 @@ locals {
   typed_experiment_telemetry_enabled = var.install_taugrid && var.enable_lifecycle_recorder
   adx_functions_command              = local.command_interpreter_is_powershell ? "& '${path.module}/Wait-ForAdxFunctionsReady.ps1' -SubscriptionId '${var.subscription_id}' -ResourceGroup '${azurerm_resource_group.this.name}' -ClusterName '${azurerm_kubernetes_cluster.this.name}' -Kubeconfig '${local.kubeconfig_path}' -ChartPath '${path.module}/../../charts/adx-mon' -BaseValuesFile '${path.module}/../../charts/adx-mon/values-ai-runtime.yaml' -EnvironmentValuesFile '${local.adx_mon_values_path}' -TypedExperimentTelemetryEnabled '${local.typed_experiment_telemetry_enabled}'" : "bash '${path.module}/wait-for-adx-functions-ready.sh' '${var.subscription_id}' '${azurerm_resource_group.this.name}' '${azurerm_kubernetes_cluster.this.name}' '${local.kubeconfig_path}' '${path.module}/../../charts/adx-mon' '${path.module}/../../charts/adx-mon/values-ai-runtime.yaml' '${local.adx_mon_values_path}' '${local.typed_experiment_telemetry_enabled}'"
   local_csi_driver_owner_label       = "tau.azure.com/managed-by=terraform-aks"
+  local_csi_driver_values_path       = "${local.generated_directory}/local-csi-driver-values.yaml"
+  local_csi_driver_command           = local.command_interpreter_is_powershell ? "& '${path.module}/Install-LocalCsiDriver.ps1' -SubscriptionId '${var.subscription_id}' -ResourceGroup '${azurerm_resource_group.this.name}' -ClusterName '${azurerm_kubernetes_cluster.this.name}' -Kubeconfig '${local.kubeconfig_path}' -ChartVersion '${var.local_csi_driver_chart_version}' -ValuesFile '${local.local_csi_driver_values_path}' -StorageClassManifest '${path.module}/local-nvme-storage-class.yaml' -OwnerLabel '${local.local_csi_driver_owner_label}'" : "bash '${path.module}/install-local-csi-driver.sh' '${var.subscription_id}' '${azurerm_resource_group.this.name}' '${azurerm_kubernetes_cluster.this.name}' '${local.kubeconfig_path}' '${var.local_csi_driver_chart_version}' '${local.local_csi_driver_values_path}' '${path.module}/local-nvme-storage-class.yaml' '${local.local_csi_driver_owner_label}'"
   helm_dcgm_repository_command       = local.command_interpreter_is_powershell ? "& { New-Item -ItemType Directory -Force -Path $env:HELM_CONFIG_HOME, $env:HELM_CACHE_HOME, $env:HELM_DATA_HOME | Out-Null; helm repo add dcgm-exporter https://nvidia.github.io/dcgm-exporter/helm-charts --force-update; $repoAddExitCode = $LASTEXITCODE; $repositories = helm repo list --output json | ConvertFrom-Json; $repoListExitCode = $LASTEXITCODE; $expectedRepository = @($repositories | Where-Object { $_.name -eq 'dcgm-exporter' -and $_.url -eq 'https://nvidia.github.io/dcgm-exporter/helm-charts' }); if ($repoAddExitCode -ne 0) { Write-Warning 'helm repo add returned a non-zero exit code; continuing only because the repository state is verified below.' }; if ($repoListExitCode -ne 0 -or $expectedRepository.Count -ne 1) { Write-Error 'The isolated Helm repository list does not contain the expected dcgm-exporter repository.'; exit 1 }; helm show chart dcgm-exporter/dcgm-exporter --version '${var.dcgm_exporter_chart_version}' | Out-Null; if ($LASTEXITCODE -ne 0) { Write-Error 'The expected dcgm-exporter chart version is not resolvable from the verified repository.'; exit 1 } }" : "mkdir -p \"$HELM_CONFIG_HOME\" \"$HELM_CACHE_HOME\" \"$HELM_DATA_HOME\" && { helm repo add dcgm-exporter https://nvidia.github.io/dcgm-exporter/helm-charts --force-update || echo 'helm repo add returned a non-zero exit code; validating repository state.'; repositories=$(helm repo list --output json) && case \"$repositories\" in *dcgm-exporter*https://nvidia.github.io/dcgm-exporter/helm-charts*) ;; *) echo 'The isolated Helm repository list does not contain the expected dcgm-exporter repository.' >&2; exit 1 ;; esac && helm show chart dcgm-exporter/dcgm-exporter --version '${var.dcgm_exporter_chart_version}' >/dev/null; }"
   taugrid_values = templatefile("${path.module}/taugrid-values.yaml.tftpl", {
     gpu_quota                    = local.gpu_quota
@@ -522,35 +524,11 @@ resource "terraform_data" "install_dcgm_exporter" {
 
 resource "local_file" "local_csi_driver_values" {
   count           = var.local_nvme_enabled ? 1 : 0
-  filename        = "${local.generated_directory}/local-csi-driver-values.yaml"
+  filename        = local.local_csi_driver_values_path
   file_permission = "0600"
   content = templatefile("${path.module}/local-csi-driver-values.yaml.tftpl", {
     gpu_node_pool_name = var.gpu_node_pool_name
   })
-}
-
-resource "terraform_data" "require_no_local_csi_driver" {
-  count = var.local_nvme_enabled ? 1 : 0
-
-  triggers_replace = [
-    azurerm_kubernetes_cluster.this.id,
-  ]
-
-  provisioner "local-exec" {
-    working_dir = path.module
-    interpreter = var.command_interpreter
-    environment = {
-      KUBECONFIG = abspath(local.kubeconfig_path)
-    }
-    command = "az aks get-credentials --admin --subscription '${var.subscription_id}' --resource-group '${azurerm_resource_group.this.name}' --name '${azurerm_kubernetes_cluster.this.name}' --file '${local.kubeconfig_path}' --overwrite-existing && kubectl wait --for=delete csidriver/localdisk.csi.acstor.io --timeout=10s || kubectl wait secret --namespace kube-system --selector 'owner=helm,name=local-csi-driver,${local.local_csi_driver_owner_label}' '--for=jsonpath={.type}=helm.sh/release.v1' --timeout=10s"
-  }
-
-  depends_on = [
-    azurerm_kubernetes_cluster_node_pool.gpu,
-    terraform_data.install_nvidia_device_plugin,
-    terraform_data.normalize_gpu_mig,
-    terraform_data.install_dcgm_exporter,
-  ]
 }
 
 resource "terraform_data" "install_local_csi_driver" {
@@ -560,6 +538,8 @@ resource "terraform_data" "install_local_csi_driver" {
     azurerm_kubernetes_cluster_node_pool.gpu.id,
     local_file.local_csi_driver_values[0].content_sha256,
     filesha256("${path.module}/local-nvme-storage-class.yaml"),
+    filesha256("${path.module}/Install-LocalCsiDriver.ps1"),
+    filesha256("${path.module}/install-local-csi-driver.sh"),
     var.local_csi_driver_chart_version,
     join(" ", var.command_interpreter),
   ]
@@ -573,12 +553,15 @@ resource "terraform_data" "install_local_csi_driver" {
       HELM_CACHE_HOME  = local.helm_cache_home
       HELM_DATA_HOME   = local.helm_data_home
     }
-    command = "az aks get-credentials --admin --subscription '${var.subscription_id}' --resource-group '${azurerm_resource_group.this.name}' --name '${azurerm_kubernetes_cluster.this.name}' --file '${local.kubeconfig_path}' --overwrite-existing && helm upgrade --install local-csi-driver oci://localcsidriver.azurecr.io/acstor/charts/local-csi-driver --version '${var.local_csi_driver_chart_version}' --namespace kube-system --labels '${local.local_csi_driver_owner_label}' --values '${local_file.local_csi_driver_values[0].filename}' --wait --timeout 15m && kubectl apply -f local-nvme-storage-class.yaml"
+    command = local.local_csi_driver_command
   }
 
   depends_on = [
+    azurerm_kubernetes_cluster_node_pool.gpu,
+    terraform_data.install_nvidia_device_plugin,
+    terraform_data.normalize_gpu_mig,
+    terraform_data.install_dcgm_exporter,
     local_file.local_csi_driver_values,
-    terraform_data.require_no_local_csi_driver,
   ]
 }
 

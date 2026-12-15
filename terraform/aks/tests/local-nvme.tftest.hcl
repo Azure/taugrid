@@ -19,7 +19,6 @@ run "disabled_by_default" {
   assert {
     condition = (
       length(local_file.local_csi_driver_values) == 0 &&
-      length(terraform_data.require_no_local_csi_driver) == 0 &&
       length(terraform_data.install_local_csi_driver) == 0
     )
     error_message = "local_nvme_enabled must default to false and plan no local NVMe resources."
@@ -37,10 +36,9 @@ run "enabled" {
   assert {
     condition = (
       length(local_file.local_csi_driver_values) == 1 &&
-      length(terraform_data.require_no_local_csi_driver) == 1 &&
       length(terraform_data.install_local_csi_driver) == 1
     )
-    error_message = "local_nvme_enabled must plan the values file, the existing-driver check, and the install."
+    error_message = "local_nvme_enabled must plan the values file and the install."
   }
 
   assert {
@@ -68,5 +66,30 @@ run "enabled" {
   assert {
     condition     = contains(terraform_data.install_local_csi_driver[0].triggers_replace, "0.4.1")
     error_message = "Changing the pinned chart version must reinstall the driver."
+  }
+
+  assert {
+    condition = (
+      startswith(local.local_csi_driver_command, "& './Install-LocalCsiDriver.ps1' ") &&
+      endswith(local.local_csi_driver_command, " -OwnerLabel 'tau.azure.com/managed-by=terraform-aks'")
+    )
+    error_message = "PowerShell must install the driver through Install-LocalCsiDriver.ps1 with the module owner label."
+  }
+}
+
+run "enabled_with_bash" {
+  command = plan
+
+  variables {
+    local_nvme_enabled  = true
+    command_interpreter = ["bash", "-c"]
+  }
+
+  assert {
+    condition = (
+      startswith(local.local_csi_driver_command, "bash './install-local-csi-driver.sh' ") &&
+      endswith(local.local_csi_driver_command, " 'tau.azure.com/managed-by=terraform-aks'")
+    )
+    error_message = "Bash must install the driver through install-local-csi-driver.sh with the module owner label."
   }
 }

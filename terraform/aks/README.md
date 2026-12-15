@@ -402,13 +402,16 @@ Set `local_nvme_enabled = true` to give workload profiles a node-local NVMe
 StorageClass for `hotVolume`. `gpu_vm_size` must have local NVMe disks; the
 default `Standard_NC24ads_A100_v4` has one. Terraform then:
 
-1. Fails, when the setting is turned on, if a `localdisk.csi.acstor.io` driver
-   that this module didn't install is already registered in the cluster, for
-   example from Azure Container Storage. Only one copy of the driver can run per
-   cluster. Reuse that install's StorageClass in the profile instead. A driver
-   that this module installed earlier is recognized by the
-   `tau.azure.com/managed-by=terraform-aks` label on its Helm release, so
-   turning the setting off and on again upgrades it in place.
+1. Fails if the cluster already runs a `localdisk.csi.acstor.io` driver that
+   this module didn't install, for example from Azure Container Storage. Only
+   one copy of the driver can run per cluster. Reuse that install's
+   StorageClass in the profile instead. Before every Helm write, Terraform
+   checks ownership again: it upgrades the `kube-system/local-csi-driver`
+   release only if every revision carries the
+   `tau.azure.com/managed-by=terraform-aks` label, and otherwise runs
+   `helm install` only when no such release or CSIDriver exists. So a retried
+   or re-enabled apply upgrades this module's own install in place and never
+   takes over another one.
 2. Installs the [Azure local-csi-driver](https://github.com/Azure/local-csi-driver)
    Helm chart, pinned by `local_csi_driver_chart_version`, into `kube-system`.
    Its node DaemonSet runs only on the GPU pool and never on AKS Flex nodes.
@@ -438,26 +441,39 @@ it fail with `ENOSPC`. Data on the volume is lost when the pod is deleted or the
 VM is deallocated.
 
 Setting `local_nvme_enabled` back to `false` doesn't uninstall the driver. The
-driver deletes a volume's logical volume when its PV is reclaimed, so it must
-keep running until every `local` volume is gone. To remove it:
+driver deletes a volume's logical volume when its PV is reclaimed, and it must
+be running to mount any of its volumes, so keep it until every volume it
+provisioned is gone. Other StorageClasses may use the same driver besides
+`local`. In one shell:
 
-1. Remove `hotVolume` from the profiles that use `local`.
-2. Wait for queued and running runs submitted with those profiles to finish, or
-   stop them with `tau run cancel`. Runs submitted before the profile change
-   still create hot claims.
-3. Wait until both commands print nothing. A finished direct Job keeps its pod
-   and claim for 600 seconds unless the run sets
-   `run.ttl_seconds_after_finished`.
+1. List every StorageClass that uses the driver:
 
    ```bash
-   kubectl get pvc --all-namespaces -o jsonpath='{range .items[?(@.spec.storageClassName=="local")]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
-   kubectl get pv -o jsonpath='{range .items[?(@.spec.storageClassName=="local")]}{.metadata.name}{"\n"}{end}'
+   classes=$(kubectl get storageclass -o jsonpath='{range .items[?(@.provisioner=="localdisk.csi.acstor.io")]}{.metadata.name}{"\n"}{end}')
+   echo "$classes"
    ```
 
-4. Remove the driver:
+2. Remove `hotVolume` from every profile that uses one of those classes, and
+   stop any other workload that mounts them.
+3. Wait for queued and running runs submitted with those profiles to finish, or
+   stop them with `tau run cancel`. Runs submitted before the profile change
+   still create hot claims.
+4. Wait until these commands print nothing. The first lists claims in those
+   classes, and the second lists every volume the driver provisioned, including
+   volumes whose StorageClass is gone. A finished direct Job keeps its pod and
+   claim for 600 seconds unless the run sets `run.ttl_seconds_after_finished`.
 
    ```bash
-   kubectl delete storageclass local
+   for class in $classes; do
+     kubectl get pvc --all-namespaces -o jsonpath="{range .items[?(@.spec.storageClassName==\"$class\")]}{.metadata.namespace}/{.metadata.name}{\"\n\"}{end}"
+   done
+   kubectl get pv -o jsonpath='{range .items[?(@.spec.csi.driver=="localdisk.csi.acstor.io")]}{.metadata.name}{"\n"}{end}'
+   ```
+
+5. Remove the driver and its StorageClasses:
+
+   ```bash
+   kubectl delete storageclass $classes
    helm uninstall local-csi-driver --namespace kube-system
    kubectl delete csidriver localdisk.csi.acstor.io
    ```
