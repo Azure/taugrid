@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -523,7 +522,10 @@ func selectedWorkloadProfileQueueValidationPolicy(selected *selectedWorkloadProf
 	if selected == nil {
 		return queueValidationPolicy{ClusterQueue: fallbackClusterQueue}
 	}
-	policy := queueValidationPolicy{ClusterQueue: selected.ClusterQueue}
+	policy := queueValidationPolicy{
+		ClusterQueue:    selected.ClusterQueue,
+		ExecutionTarget: selected.Selection.Profile.ExecutionTarget,
+	}
 	if selected.Selection.Profile.ExecutionTarget != profile.ExecutionTargetMultiKueue {
 		policy.GPUClassCapabilities = selected.Selection.Profile.GPUClassCapabilities
 	}
@@ -540,14 +542,14 @@ func validateSelectedWorkloadProfileGPUClass(
 	if err != nil {
 		return err
 	}
-	available, published := resolved.GPUClassesFor(clusterQueue, requestedResource)
+	cap, published := resolved.GPUClassCapabilityFor(clusterQueue, requestedResource)
 	if !published {
 		return nil
 	}
-	if slices.Contains(available, gpuClass) {
+	if cap.AllowsGPUClass(gpuClass) {
 		return nil
 	}
-	availableDesc := firstNonEmpty(strings.Join(available, ", "), "none")
+	availableDesc := firstNonEmpty(strings.Join(cap.GPUClasses, ", "), "none")
 	return fmt.Errorf(
 		"policy.gpu_class %q is not available for resource %q on ClusterQueue %q of workload profile %q; available %s values: %s",
 		gpuClass,

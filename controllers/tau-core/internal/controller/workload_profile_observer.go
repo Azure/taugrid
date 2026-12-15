@@ -42,6 +42,55 @@ type profileObservationState struct {
 	condition metav1.Condition
 }
 
+type profileObservationInventory struct {
+	reconciler *TauClusterReconciler
+
+	nodesLoaded bool
+	nodes       corev1.NodeList
+	nodesErr    error
+
+	draNodesLoaded bool
+	draNodes       map[string]bool
+	draNodesErr    error
+
+	csiCapacitiesLoaded bool
+	csiCapacities       storagev1.CSIStorageCapacityList
+	csiCapacitiesErr    error
+}
+
+func (inv *profileObservationInventory) listNodes(ctx context.Context) (*corev1.NodeList, error) {
+	if !inv.nodesLoaded {
+		inv.nodesErr = inv.reconciler.List(ctx, &inv.nodes)
+		inv.nodesLoaded = true
+	}
+	if inv.nodesErr != nil {
+		return nil, inv.nodesErr
+	}
+	return &inv.nodes, nil
+}
+
+func (inv *profileObservationInventory) listDRAGPUNodes(ctx context.Context) (map[string]bool, error) {
+	if !inv.draNodesLoaded {
+		inv.draNodes, inv.draNodesErr = inv.reconciler.listDRAGPUNodes(ctx)
+		inv.draNodesLoaded = true
+	}
+	if inv.draNodesErr != nil {
+		return nil, inv.draNodesErr
+	}
+	return inv.draNodes, nil
+}
+
+func (inv *profileObservationInventory) listCSIStorageCapacities(ctx context.Context) (*storagev1.CSIStorageCapacityList, error) {
+	if !inv.csiCapacitiesLoaded {
+		inv.csiCapacitiesErr = inv.reconciler.List(ctx, &inv.csiCapacities)
+		inv.csiCapacitiesLoaded = true
+	}
+	if inv.csiCapacitiesErr != nil {
+		return nil, inv.csiCapacitiesErr
+	}
+	return &inv.csiCapacities, nil
+}
+
 func (r *TauClusterReconciler) observeWorkloadProfiles(
 	ctx context.Context,
 	cluster *tauv1alpha1.TauCluster,
@@ -54,9 +103,10 @@ func (r *TauClusterReconciler) observeWorkloadProfiles(
 			Profiles:           []profile.ResolvedWorkloadProfile{},
 		},
 	}
+	inventory := &profileObservationInventory{reconciler: r}
 	var observationErr error
 	for _, declared := range cluster.Spec.WorkloadProfiles {
-		resolved, err := r.observeWorkloadProfile(ctx, cluster, declared)
+		resolved, err := r.observeWorkloadProfile(ctx, cluster, declared, inventory)
 		observationErr = errors.Join(observationErr, err)
 		if previous := previousResolvedProfile(cluster.Status.WorkloadProfiles.Profiles, resolved.Name); previous != nil {
 			resolved.Conditions = mergeConditions(previous.Conditions, resolved.Conditions)
@@ -111,6 +161,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 	ctx context.Context,
 	cluster *tauv1alpha1.TauCluster,
 	declared profile.WorkloadProfile,
+	inventory *profileObservationInventory,
 ) (profile.ResolvedWorkloadProfile, error) {
 	generation := cluster.Generation
 	normalized := profile.NormalizeWorkloadProfile(declared)
@@ -359,14 +410,14 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 
 	hotVolumeOK := true
 	if normalized.HotVolume != nil {
-		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups, flavorNodeLabels, generation)
+		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups, flavorNodeLabels, generation, inventory)
 		observationErr = errors.Join(observationErr, err)
 		hotVolumeOK = hotCondition.Status == metav1.ConditionTrue
 		resolved.Conditions = append(resolved.Conditions, hotCondition)
 	}
 
 	if flavorsOK && normalized.ExecutionTarget == profile.ExecutionTargetSingleCluster && normalized.GPUsPerWorker > 0 {
-		capabilities, err := r.observeGPUClassCapabilities(ctx, normalized, clusterQueueGroups, clusterQueueCohorts, flavorNodeLabels)
+		capabilities, err := r.observeGPUClassCapabilities(ctx, normalized, clusterQueueGroups, clusterQueueCohorts, flavorNodeLabels, inventory)
 		observationErr = errors.Join(observationErr, err)
 		if err == nil {
 			resolved.GPUClassCapabilities = capabilities
@@ -640,6 +691,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 	clusterQueueGroups map[string][]clusterQueueResourceGroup,
 	flavorNodeLabels map[string]map[string]string,
 	generation int64,
+	inventory *profileObservationInventory,
 ) (metav1.Condition, error) {
 	hot := workloadProfile.HotVolume
 	notReady := func(message string) metav1.Condition {
@@ -661,8 +713,8 @@ func (r *TauClusterReconciler) observeHotVolume(
 		return notReady("hot volume nodes cannot be resolved until ResourceFlavors are ready"), nil
 	}
 
-	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
+	nodes, err := inventory.listNodes(ctx)
+	if err != nil {
 		return notReady(fmt.Sprintf("cannot list nodes: %v", err)), fmt.Errorf("list nodes: %w", err)
 	}
 	eligibility := make([][][]labels.Selector, 0, len(clusterQueueGroups))
@@ -694,8 +746,8 @@ func (r *TauClusterReconciler) observeHotVolume(
 		return notReady("no nodes satisfy the resource groups of the profile's ClusterQueues"), nil
 	}
 
-	var capacities storagev1.CSIStorageCapacityList
-	if err := r.List(ctx, &capacities); err != nil {
+	capacities, err := inventory.listCSIStorageCapacities(ctx)
+	if err != nil {
 		return notReady(fmt.Sprintf("cannot list CSIStorageCapacities: %v", err)), fmt.Errorf("list CSIStorageCapacities: %w", err)
 	}
 	topologies := make([]labels.Selector, 0)
@@ -983,6 +1035,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 	clusterQueueGroups map[string][]clusterQueueResourceGroup,
 	clusterQueueCohorts map[string]bool,
 	flavorNodeLabels map[string]map[string]string,
+	inventory *profileObservationInventory,
 ) ([]profile.ResolvedGPUClassCapability, error) {
 	cqNames := make([]string, 0, len(clusterQueueGroups))
 	for cqName := range clusterQueueGroups {
@@ -1026,16 +1079,18 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 		cqGPUResources[cqName] = sorted
 	}
 
-	var nodes corev1.NodeList
+	var nodes *corev1.NodeList
 	if needNodes {
-		if err := r.List(ctx, &nodes); err != nil {
+		var err error
+		nodes, err = inventory.listNodes(ctx)
+		if err != nil {
 			return nil, fmt.Errorf("list nodes for workload profile GPU classes: %w", err)
 		}
 	}
 	var draNodes map[string]bool
 	if needDRA {
 		var err error
-		draNodes, err = r.listDRAGPUNodes(ctx)
+		draNodes, err = inventory.listDRAGPUNodes(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1058,6 +1113,19 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 		for _, resourceName := range gpuResources {
 			requestedResources := []string{resourceName}
 			available := make(map[string]struct{})
+			type flavorCapState struct {
+				classes    map[string]struct{}
+				unobserved bool
+			}
+			flavorCaps := make(map[string]*flavorCapState)
+			ensureFlavorCap := func(name string) *flavorCapState {
+				state := flavorCaps[name]
+				if state == nil {
+					state = &flavorCapState{classes: make(map[string]struct{})}
+					flavorCaps[name] = state
+				}
+				return state
+			}
 			for groupIdx, group := range groups {
 				for _, fq := range group.flavors {
 					if !flavorCoversGPUResource(fq, group.coveredResources, resourceName, hasCohort) {
@@ -1070,14 +1138,11 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 					flavorHasNode := false
 					for i := range nodes.Items {
 						node := &nodes.Items[i]
-						if !nodeMatchesExactLabels(node.Labels, fLabels) {
+						if !nodeMatchesExactLabels(node.Labels, fLabels) || !nodeMatchesExactLabels(node.Labels, workloadProfile.NodeSelector) {
 							continue
 						}
 						flavorHasNode = true
 						if !capacityNodeEligible(node) {
-							continue
-						}
-						if !nodeMatchesExactLabels(node.Labels, workloadProfile.NodeSelector) {
 							continue
 						}
 						if !matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
@@ -1097,6 +1162,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 						}
 						if gpuClass, ok := node.Labels[labelkeys.LabelGPUClass]; ok && gpuClass != "" {
 							available[gpuClass] = struct{}{}
+							ensureFlavorCap(fq.name).classes[gpuClass] = struct{}{}
 						}
 					}
 					if !flavorHasNode {
@@ -1104,17 +1170,40 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 						if matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
 							return labelMapsCompatible(combined, otherFlavorLabels)
 						}) {
-							if gpuClass, ok := fLabels[labelkeys.LabelGPUClass]; ok && gpuClass != "" {
-								available[gpuClass] = struct{}{}
+							if gpuClass, ok := combined[labelkeys.LabelGPUClass]; ok {
+								if gpuClass != "" {
+									available[gpuClass] = struct{}{}
+									ensureFlavorCap(fq.name).classes[gpuClass] = struct{}{}
+								}
+							} else {
+								ensureFlavorCap(fq.name).unobserved = true
 							}
 						}
 					}
+				}
+			}
+			flavorNames := make([]string, 0, len(flavorCaps))
+			for flavorName := range flavorCaps {
+				flavorNames = append(flavorNames, flavorName)
+			}
+			sort.Strings(flavorNames)
+			var flavors []profile.ResolvedGPUClassFlavorCapability
+			if len(flavorNames) > 0 {
+				flavors = make([]profile.ResolvedGPUClassFlavorCapability, 0, len(flavorNames))
+				for _, flavorName := range flavorNames {
+					state := flavorCaps[flavorName]
+					flavors = append(flavors, profile.ResolvedGPUClassFlavorCapability{
+						ResourceFlavor: flavorName,
+						GPUClasses:     sortedSet(state.classes),
+						Unobserved:     state.unobserved,
+					})
 				}
 			}
 			capabilities = append(capabilities, profile.ResolvedGPUClassCapability{
 				ClusterQueue: cqName,
 				Resource:     resourceName,
 				GPUClasses:   sortedSet(available),
+				Flavors:      flavors,
 			})
 		}
 	}

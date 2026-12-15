@@ -362,6 +362,17 @@ func TestTauClusterCRDContract(t *testing.T) {
 			t.Fatalf("resolved workload profile schema missing %q", field)
 		}
 	}
+	capProps := resolvedProps["gpuClassCapabilities"].Items.Schema.Properties
+	flavorsSchema, ok := capProps["flavors"]
+	if !ok || flavorsSchema.XListType == nil || *flavorsSchema.XListType != "map" ||
+		len(flavorsSchema.XListMapKeys) != 1 || flavorsSchema.XListMapKeys[0] != "resourceFlavor" {
+		t.Fatalf("gpuClassCapabilities.flavors list semantics = %#v, want map/resourceFlavor", flavorsSchema)
+	}
+	for _, field := range []string{"resourceFlavor", "gpuClasses", "unobserved"} {
+		if _, ok := flavorsSchema.Items.Schema.Properties[field]; !ok {
+			t.Fatalf("gpuClassCapabilities.flavors schema missing %q", field)
+		}
+	}
 }
 
 func TestTauClusterDeepCopyCopiesSharedProfileSlices(t *testing.T) {
@@ -378,6 +389,10 @@ func TestTauClusterDeepCopyCopiesSharedProfileSlices(t *testing.T) {
 					ClusterQueue: "gpu-cq",
 					Resource:     "nvidia.com/gpu",
 					GPUClasses:   []string{"h200-141gb"},
+					Flavors: []profile.ResolvedGPUClassFlavorCapability{{
+						ResourceFlavor: "h200-pool",
+						GPUClasses:     []string{"h200-141gb"},
+					}},
 				}},
 				Conditions: []metav1.Condition{{Type: profile.ConditionReady, Message: "ready"}},
 			}},
@@ -388,10 +403,12 @@ func TestTauClusterDeepCopyCopiesSharedProfileSlices(t *testing.T) {
 	copy.Spec.WorkloadProfiles[0].Applicability.Teams[0] = "other"
 	copy.Status.WorkloadProfiles.Profiles[0].ResourceFlavors[0] = "h200"
 	copy.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].GPUClasses[0] = "a100-80gb"
+	copy.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].Flavors[0].GPUClasses[0] = "a100-80gb"
 	copy.Status.WorkloadProfiles.Profiles[0].Conditions[0].Message = "changed"
 	if cluster.Spec.WorkloadProfiles[0].Applicability.Teams[0] != "research" ||
 		cluster.Status.WorkloadProfiles.Profiles[0].ResourceFlavors[0] != "h100" ||
 		cluster.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].GPUClasses[0] != "h200-141gb" ||
+		cluster.Status.WorkloadProfiles.Profiles[0].GPUClassCapabilities[0].Flavors[0].GPUClasses[0] != "h200-141gb" ||
 		cluster.Status.WorkloadProfiles.Profiles[0].Conditions[0].Message != "ready" {
 		t.Fatal("TauCluster.DeepCopy() shallow-copied imported workload profile data")
 	}

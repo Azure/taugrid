@@ -550,6 +550,25 @@ spec:
                             properties:
                               clusterQueue:
                                 type: string
+                              flavors:
+                                items:
+                                  properties:
+                                    gpuClasses:
+                                      items:
+                                        type: string
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    resourceFlavor:
+                                      type: string
+                                    unobserved:
+                                      type: boolean
+                                  required:
+                                  - resourceFlavor
+                                  type: object
+                                type: array
+                                x-kubernetes-list-map-keys:
+                                - resourceFlavor
+                                x-kubernetes-list-type: map
                               gpuClasses:
                                 items:
                                   type: string

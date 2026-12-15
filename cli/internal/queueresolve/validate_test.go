@@ -1162,6 +1162,9 @@ func TestValidateSelectionAcceptsPoolNamedFlavorWithVerifiedGPUClassCapability(t
 				ClusterQueue: "tau-cq",
 				Resource:     kueueapi.GPUResourceDevicePlugin,
 				GPUClasses:   []string{topology.GPUClassA10080GB},
+				Flavors: []profile.ResolvedGPUClassFlavorCapability{
+					{ResourceFlavor: "a100-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+				},
 			},
 		},
 		NodeSelector:    map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
@@ -1189,6 +1192,9 @@ func TestValidateSelectionAcceptsPoolNamedFlavorWithVerifiedGPUClassCapability(t
 			ClusterQueue: "tau-cq",
 			Resource:     kueueapi.GPUResource,
 			GPUClasses:   []string{topology.GPUClassA10080GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "a100-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+			},
 		},
 	}
 	if _, err := ValidateSelection(context.Background(), runner, otherResource); err == nil {
@@ -1201,6 +1207,9 @@ func TestValidateSelectionAcceptsPoolNamedFlavorWithVerifiedGPUClassCapability(t
 			ClusterQueue: "other-cq",
 			Resource:     kueueapi.GPUResourceDevicePlugin,
 			GPUClasses:   []string{topology.GPUClassA10080GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "a100-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+			},
 		},
 	}
 	if _, err := ValidateSelection(context.Background(), runner, otherQueue); err == nil {
@@ -1237,6 +1246,10 @@ func TestValidateSelectionRejectsConflictingFlavorGPUClassWithVerifiedCapability
 				ClusterQueue: "tau-cq",
 				Resource:     kueueapi.GPUResourceDevicePlugin,
 				GPUClasses:   []string{topology.GPUClassA10080GB},
+				Flavors: []profile.ResolvedGPUClassFlavorCapability{
+					{ResourceFlavor: "h200-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+					{ResourceFlavor: "empty-class-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+				},
 			},
 		},
 		NodeSelector:    map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
@@ -1252,6 +1265,321 @@ func TestValidateSelectionRejectsConflictingFlavorGPUClassWithVerifiedCapability
 	explicitConflict.ResourceFlavor = "h200-pool"
 	if _, err := ValidateSelection(context.Background(), runner, explicitConflict); err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatalf("explicit conflicting flavor error = %v, want conflicting label rejection", err)
+	}
+}
+
+func TestValidateSelectionEnforcesClassQuotaTopologyAndTolerationsOnSameFlavor(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"a100-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4"}]},
+					{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"a100-pool", map[string]string{"pool": "a100-pool"}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h200-pool", map[string]string{"pool": "h200-pool"}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	capabilities := []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "tau-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassA10080GB, topology.GPUClassH200141GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "a100-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+				{ResourceFlavor: "h200-pool", GPUClasses: []string{topology.GPUClassH200141GB}},
+			},
+		},
+	}
+
+	// 8 A100 GPUs must be rejected: a100-pool only has quota 4 and h200-pool only serves H200.
+	_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             8,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	})
+	if err == nil || !strings.Contains(err.Error(), "at most 4") {
+		t.Fatalf("8-A100 error = %v, want quota rejection capped at a100-pool (4)", err)
+	}
+
+	// 4 A100 GPUs fits a100-pool.
+	report, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	})
+	if err != nil {
+		t.Fatalf("4-A100 ValidateSelection: %v", err)
+	}
+	if report.ResourceFlavor != "a100-pool" || report.GPUMax != 4 {
+		t.Fatalf("4-A100 report = %+v, want a100-pool max 4", report)
+	}
+
+	// Untolerated taint or missing topology on a100-pool must NOT fall through to h200-pool.
+	taintedRunner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"a100-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"a100-pool", map[string]string{"pool": "a100-pool"}, "", "dedicated"),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h200-pool", map[string]string{"pool": "h200-pool"}, "default-node-topology", ""),
+		},
+		errors: map[string]error{},
+	}
+	if _, err := ValidateSelection(context.Background(), taintedRunner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		TopologyRequest:      true,
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	}); err == nil {
+		t.Fatal("expected A100 request to fail when a100-pool lacks topology/tolerations and only h200-pool has them")
+	}
+}
+
+func TestValidateSelectionAllowsMultiKueueUnlabeledManagerFlavorAndRejectsConflictsAndQuota(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "team-a", "get", "localqueue.kueue.x-k8s.io", "mk-gpu", "-o", "json"): localQueueObject("mk-gpu", "mk-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "mk-cq", "-o", "json"): `{
+				"metadata":{"name":"mk-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"manager-quota","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "manager-quota", "-o", "json"): resourceFlavorObjectWithLabels(
+				"manager-quota", map[string]string{"tier": "gpu"}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	opts := ValidationOptions{
+		Namespace:       "team-a",
+		QueueName:       "mk-gpu",
+		ClusterQueue:    "mk-cq",
+		ExecutionTarget: profile.ExecutionTargetMultiKueue,
+		GPUClass:        topology.GPUClassH200141GB,
+		NodeSelector:    map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH200141GB},
+		GPUCount:        8,
+		GPUResourceName: kueueapi.GPUResourceDevicePlugin,
+	}
+	report, err := ValidateSelection(context.Background(), runner, opts)
+	if err != nil {
+		t.Fatalf("MultiKueue unlabeled manager flavor should pass: %v", err)
+	}
+	if report.ResourceFlavor != "manager-quota" || report.GPUMax != 8 {
+		t.Fatalf("report = %+v, want manager-quota max 8", report)
+	}
+
+	overQuota := opts
+	overQuota.GPUCount = 16
+	if _, err := ValidateSelection(context.Background(), runner, overQuota); err == nil || !strings.Contains(err.Error(), "at most 8") {
+		t.Fatalf("MultiKueue over-quota error = %v, want manager quota rejection", err)
+	}
+
+	conflictRunner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "team-a", "get", "localqueue.kueue.x-k8s.io", "mk-gpu", "-o", "json"): localQueueObject("mk-gpu", "mk-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "mk-cq", "-o", "json"): `{
+				"metadata":{"name":"mk-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"manager-a100","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "manager-a100", "-o", "json"): resourceFlavorObjectWithLabels(
+				"manager-a100", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+	if _, err := ValidateSelection(context.Background(), conflictRunner, opts); err == nil {
+		t.Fatal("expected MultiKueue manager flavor with explicit conflicting gpu-class label to be rejected")
+	}
+}
+
+func TestValidateSelectionAllowsUnobservedScaleToZeroPoolFlavorWithoutBorrowingObservedPoolQuota(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"a100-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4"}]},
+					{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"a100-pool", map[string]string{"pool": "a100-pool"}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h200-pool", map[string]string{"pool": "h200-pool"}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	capabilities := []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "tau-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassH200141GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "a100-pool", Unobserved: true},
+				{ResourceFlavor: "h200-pool", GPUClasses: []string{topology.GPUClassH200141GB}},
+			},
+		},
+	}
+
+	// 4 A100 GPUs can submit to trigger scale-up on the unobserved a100-pool.
+	report, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	})
+	if err != nil {
+		t.Fatalf("scaled-to-zero unobserved pool should allow 4-A100 submission: %v", err)
+	}
+	if report.ResourceFlavor != "a100-pool" {
+		t.Fatalf("ResourceFlavor = %q, want a100-pool", report.ResourceFlavor)
+	}
+
+	// 8 A100 GPUs must NOT borrow h200-pool's 8-GPU quota when h200-pool is observed as H200-only.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             8,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	}); err == nil || !strings.Contains(err.Error(), "at most 4") {
+		t.Fatalf("8-A100 error = %v, want quota rejection capped at a100-pool (4)", err)
+	}
+}
+
+func TestValidateSelectionChecksRequestedResourceGroupsAndIgnoresUnrequestedCPUGroup(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "split-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "split-cq", "-o", "json"): `{
+				"metadata":{"name":"split-cq"},
+				"spec":{"resourceGroups":[
+					{"coveredResources":["cpu","memory"],"flavors":[
+						{"name":"cpu-a100-only","resources":[
+							{"name":"cpu","nominalQuota":"64"},
+							{"name":"memory","nominalQuota":"256Gi"}
+						]}
+					]},
+					{"coveredResources":["nvidia.com/gpu"],"flavors":[
+						{"name":"shared-gpu","resources":[
+							{"name":"nvidia.com/gpu","nominalQuota":"16"}
+						]}
+					]}
+				]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-a100-only", "-o", "json"): resourceFlavorObjectWithLabels(
+				"cpu-a100-only", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "shared-gpu", "-o", "json"): resourceFlavorObjectWithLabels(
+				"shared-gpu", map[string]string{}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	capabilities := []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "split-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassA10080GB, topology.GPUClassH200141GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "shared-gpu", GPUClasses: []string{topology.GPUClassA10080GB, topology.GPUClassH200141GB}},
+			},
+		},
+	}
+
+	// Managed H200 Job requesting cpu + memory + nvidia.com/gpu must be rejected because cpu-a100-only conflicts with H200.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "split-cq",
+		GPUClass:             topology.GPUClassH200141GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH200141GB},
+		GPUCount:             1,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+		RequestedResources:   []string{"cpu", "memory", kueueapi.GPUResourceDevicePlugin},
+	}); err == nil {
+		t.Fatal("expected managed H200 Job requesting cpu+memory to be rejected when CPU group only allows A100")
+	}
+
+	// Managed A100 Job requesting cpu + memory + nvidia.com/gpu is compatible with both groups.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "split-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             1,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+		RequestedResources:   []string{"cpu", "memory", kueueapi.GPUResourceDevicePlugin},
+	}); err != nil {
+		t.Fatalf("managed A100 Job should satisfy both CPU and GPU resource groups: %v", err)
+	}
+
+	// Direct GPU-only H200 Job requests only nvidia.com/gpu and must still ignore the unrequested CPU group.
+	report, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "split-cq",
+		GPUClass:             topology.GPUClassH200141GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH200141GB},
+		GPUCount:             1,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+		RequestedResources:   []string{kueueapi.GPUResourceDevicePlugin},
+	})
+	if err != nil {
+		t.Fatalf("direct GPU-only H200 Job should ignore unrequested CPU group: %v", err)
+	}
+	if report.ResourceFlavor != "shared-gpu" {
+		t.Fatalf("ResourceFlavor = %q, want shared-gpu", report.ResourceFlavor)
 	}
 }
 

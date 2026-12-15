@@ -12,6 +12,7 @@ import (
 	"github.com/Azure/taugrid/controllers/tau-core/internal/labelkeys"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -403,6 +404,243 @@ func TestWorkloadProfileSkipsManagerGPUClassCapabilitiesForMultiKueue(t *testing
 	}
 	if _, published := state.status.Profiles[0].GPUClassesFor("mk-cq", "nvidia.com/gpu"); published {
 		t.Fatalf("multiKueue profile unexpectedly published manager GPU capabilities: %#v", state.status.Profiles[0].GPUClassCapabilities)
+	}
+}
+
+func TestWorkloadProfileGPUClassCapabilitiesPreservePerFlavorIdentityAndScaleToZeroUnobservedPool(t *testing.T) {
+	p := testWorkloadProfile("pool-named-gpu", []string{"alpha"})
+	p.Placement = profile.PlacementUnconstrained
+	p.NodeSelector = map[string]string{labelkeys.LabelSite: "east"}
+	p.Priorities.DisableDefaultPriorities = true
+	p.Priorities.WorkloadPriorityClassName = ""
+	p.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p})
+	cq := testGPUClusterQueue("pool-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "a100-pool",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "4"},
+					},
+				},
+				map[string]any{
+					"name": "h200-pool",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "west-pool",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+
+	baseObjects := []client.Object{
+		testLocalQueue("alpha", "pool-named-gpu", "pool-cq"),
+		cq,
+		testLabeledResourceFlavor("a100-pool", map[string]string{"pool": "a100-pool"}),
+		testLabeledResourceFlavor("h200-pool", map[string]string{"pool": "h200-pool"}),
+		testLabeledResourceFlavor("west-pool", map[string]string{"pool": "west-pool", labelkeys.LabelSite: "west"}),
+		testGPUNode("h200-0", map[string]string{
+			"pool":                  "h200-pool",
+			labelkeys.LabelSite:     "east",
+			labelkeys.LabelGPUClass: "h200-141gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+	}
+
+	// While a100-pool has a Ready node, each pool flavor carries its own observed GPU class.
+	withA100 := append(slices.Clone(baseObjects), testGPUNode("a100-0", map[string]string{
+		"pool":                  "a100-pool",
+		labelkeys.LabelSite:     "east",
+		labelkeys.LabelGPUClass: "a100-80gb",
+	}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false))
+
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(withA100...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(running) error = %v", err)
+	}
+	cap, published := state.status.Profiles[0].GPUClassCapabilityFor("pool-cq", "nvidia.com/gpu")
+	if !published {
+		t.Fatal("expected published capability for pool-cq")
+	}
+	if !cap.FlavorAllowsGPUClass("a100-pool", "a100-80gb") || cap.FlavorAllowsGPUClass("a100-pool", "h200-141gb") {
+		t.Fatalf("a100-pool capability = %#v, want a100-80gb only", cap.Flavors)
+	}
+	if !cap.FlavorAllowsGPUClass("h200-pool", "h200-141gb") || cap.FlavorAllowsGPUClass("h200-pool", "a100-80gb") {
+		t.Fatalf("h200-pool capability = %#v, want h200-141gb only", cap.Flavors)
+	}
+	if cap.FlavorAllowsGPUClass("west-pool", "a100-80gb") {
+		t.Fatalf("incompatible west-pool should not be included in capabilities: %#v", cap.Flavors)
+	}
+	if cap.HasUnobservedFlavor() {
+		t.Fatalf("expected no unobserved flavors while all compatible pools have nodes: %#v", cap.Flavors)
+	}
+
+	// Once a100-pool scales to zero, it is marked unobserved rather than a known mismatch,
+	// while h200-pool stays observed-only for h200-141gb and west-pool stays excluded.
+	reconcilerZero := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(baseObjects...).Build(),
+	}
+	stateZero, err := reconcilerZero.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(scaled-to-zero) error = %v", err)
+	}
+	capZero, published := stateZero.status.Profiles[0].GPUClassCapabilityFor("pool-cq", "nvidia.com/gpu")
+	if !published {
+		t.Fatal("expected published capability after scale-to-zero")
+	}
+	if !capZero.HasUnobservedFlavor() || !capZero.AllowsGPUClass("a100-80gb") {
+		t.Fatalf("scaled-to-zero pool-named flavor should remain eligible for scale-up: %#v", capZero)
+	}
+	a100Cap, ok := capZero.FlavorCapability("a100-pool")
+	if !ok || !a100Cap.Unobserved || len(a100Cap.GPUClasses) != 0 {
+		t.Fatalf("a100-pool scaled-to-zero capability = (%#v, %v), want Unobserved=true", a100Cap, ok)
+	}
+	if capZero.FlavorAllowsGPUClass("h200-pool", "a100-80gb") || !capZero.FlavorAllowsGPUClass("h200-pool", "h200-141gb") {
+		t.Fatalf("h200-pool capability changed unexpectedly: %#v", capZero.Flavors)
+	}
+	if capZero.FlavorAllowsGPUClass("west-pool", "a100-80gb") {
+		t.Fatalf("incompatible west-pool should remain excluded after scale-to-zero: %#v", capZero.Flavors)
+	}
+}
+
+type countingListClient struct {
+	client.Client
+	nodeLists          int
+	resourceSliceLists int
+	csiCapacityLists   int
+}
+
+func (c *countingListClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	switch typed := list.(type) {
+	case *corev1.NodeList:
+		c.nodeLists++
+	case *storagev1.CSIStorageCapacityList:
+		c.csiCapacityLists++
+	case *unstructured.UnstructuredList:
+		if typed.GroupVersionKind().Kind == "ResourceSliceList" {
+			c.resourceSliceLists++
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func TestWorkloadProfileObservationSharesLazyInventoryAcrossProfilesAndHotVolume(t *testing.T) {
+	p1 := testWorkloadProfile("dra-a", []string{"alpha"})
+	p1.DefaultLocalQueue = "dra-queue"
+	p1.Placement = profile.PlacementUnconstrained
+	p1.Priorities.DisableDefaultPriorities = true
+	p1.Priorities.WorkloadPriorityClassName = ""
+	p1.Priorities.PodPriorityClassName = ""
+	p1.HotVolume = &profile.HotVolume{
+		StorageClassName: "local-nvme",
+		DefaultSize:      "100Gi",
+		MaxSize:          "500Gi",
+	}
+
+	p2 := testWorkloadProfile("dra-b", []string{"alpha"})
+	p2.DefaultLocalQueue = "dra-queue"
+	p2.Placement = profile.PlacementUnconstrained
+	p2.Priorities.DisableDefaultPriorities = true
+	p2.Priorities.WorkloadPriorityClassName = ""
+	p2.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p1, p2})
+	cq := testGPUClusterQueue("dra-cq", []map[string]any{
+		{
+			"coveredResources": []any{"gpu.nvidia.com"},
+			"flavors": []any{
+				map[string]any{
+					"name": "dra-pool",
+					"resources": []any{
+						map[string]any{"name": "gpu.nvidia.com", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+	waitMode := storagev1.VolumeBindingWaitForFirstConsumer
+	freeCap := resource.MustParse("1Ti")
+	objects := []client.Object{
+		testLocalQueue("alpha", "dra-queue", "dra-cq"),
+		cq,
+		testLabeledResourceFlavor("dra-pool", map[string]string{"pool": "dra-pool"}),
+		&storagev1.StorageClass{
+			ObjectMeta:        metav1.ObjectMeta{Name: "local-nvme"},
+			Provisioner:       "local.csi.azure.com",
+			VolumeBindingMode: &waitMode,
+		},
+		&storagev1.CSIStorageCapacity{
+			ObjectMeta:       metav1.ObjectMeta{Name: "cap-0", Namespace: "kube-system"},
+			StorageClassName: "local-nvme",
+			Capacity:         &freeCap,
+			NodeTopology:     &metav1.LabelSelector{MatchLabels: map[string]string{"pool": "dra-pool"}},
+		},
+		testGPUNode("dra-0", map[string]string{
+			"pool":                  "dra-pool",
+			labelkeys.LabelGPUClass: "h100-95gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("0")}, true, false),
+		testResourceSlice("slice-dra-0", "dra-0", "gpu.nvidia.com", []string{"gpu-0"}),
+	}
+
+	counting := &countingListClient{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	reconciler := &TauClusterReconciler{Client: counting}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	if counting.nodeLists != 1 {
+		t.Fatalf("Node List calls = %d, want 1 shared call across two profiles and hot-volume check", counting.nodeLists)
+	}
+	if counting.resourceSliceLists != 1 {
+		t.Fatalf("ResourceSlice List calls = %d, want 1 shared call across two DRA profiles", counting.resourceSliceLists)
+	}
+	if counting.csiCapacityLists != 1 {
+		t.Fatalf("CSIStorageCapacity List calls = %d, want 1", counting.csiCapacityLists)
+	}
+	if len(state.status.Profiles) != 2 {
+		t.Fatalf("observed profiles = %d, want 2", len(state.status.Profiles))
+	}
+	for _, resolved := range state.status.Profiles {
+		got, published := resolved.GPUClassesFor("dra-cq", "gpu.nvidia.com")
+		if !published || !slices.Equal(got, []string{"h100-95gb"}) {
+			t.Fatalf("profile %q GPUClassesFor = (%v, %v), want ([h100-95gb], true)", resolved.Name, got, published)
+		}
+	}
+	hotCond := findCondition(state.status.Profiles[0].Conditions, profile.ConditionHotVolumeReady)
+	if hotCond == nil || hotCond.Status != metav1.ConditionTrue {
+		t.Fatalf("dra-a HotVolumeReady = %#v, want True", hotCond)
+	}
+
+	// Verify inventory remains lazy when no profile needs Nodes or ResourceSlices.
+	cpuOnly := testWorkloadProfile("cpu-only", []string{"alpha"})
+	cpuOnly.DefaultLocalQueue = "dra-queue"
+	cpuOnly.GPUsPerWorker = 0
+	cpuOnly.Priorities.DisableDefaultPriorities = true
+	cpuOnly.Priorities.WorkloadPriorityClassName = ""
+	cpuOnly.Priorities.PodPriorityClassName = ""
+	lazyCounting := &countingListClient{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	lazyReconciler := &TauClusterReconciler{Client: lazyCounting}
+	if _, err := lazyReconciler.observeWorkloadProfiles(context.Background(), testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{cpuOnly})); err != nil {
+		t.Fatalf("observeWorkloadProfiles(cpu-only) error = %v", err)
+	}
+	if lazyCounting.nodeLists != 0 || lazyCounting.resourceSliceLists != 0 || lazyCounting.csiCapacityLists != 0 {
+		t.Fatalf("cpu-only profile eagerly listed inventory: nodes=%d slices=%d csi=%d",
+			lazyCounting.nodeLists, lazyCounting.resourceSliceLists, lazyCounting.csiCapacityLists)
 	}
 }
 

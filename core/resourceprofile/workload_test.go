@@ -435,8 +435,22 @@ func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
 	}
 
 	p.GPUClassCapabilities = []ResolvedGPUClassCapability{
-		{ClusterQueue: "gpu-cq", Resource: "nvidia.com/mig-1g.18gb", GPUClasses: []string{"h200-141gb"}},
-		{ClusterQueue: "gpu-cq", Resource: "nvidia.com/gpu", GPUClasses: []string{"h200-141gb", "H200-141GB", "a100-80gb", "h200-141gb"}},
+		{
+			ClusterQueue: "gpu-cq",
+			Resource:     "nvidia.com/mig-1g.18gb",
+			Flavors: []ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "mig-h200", GPUClasses: []string{"h200-141gb"}},
+			},
+		},
+		{
+			ClusterQueue: "gpu-cq",
+			Resource:     "nvidia.com/gpu",
+			Flavors: []ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "pool-h200", GPUClasses: []string{"h200-141gb", "H200-141GB", "h200-141gb"}},
+				{ResourceFlavor: "pool-a100", GPUClasses: []string{"a100-80gb"}},
+				{ResourceFlavor: "pool-scaled-zero", Unobserved: true},
+			},
+		},
 	}
 	normalized, err := NormalizeResolvedWorkloadProfile(p)
 	if err != nil {
@@ -449,9 +463,29 @@ func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
 	if !slices.Equal(normalized.GPUClassCapabilities[0].GPUClasses, wantExact) {
 		t.Fatalf("exact gpuClasses = %#v, want %#v", normalized.GPUClassCapabilities[0].GPUClasses, wantExact)
 	}
+	if len(normalized.GPUClassCapabilities[0].Flavors) != 3 ||
+		normalized.GPUClassCapabilities[0].Flavors[0].ResourceFlavor != "pool-a100" ||
+		normalized.GPUClassCapabilities[0].Flavors[1].ResourceFlavor != "pool-h200" ||
+		normalized.GPUClassCapabilities[0].Flavors[2].ResourceFlavor != "pool-scaled-zero" {
+		t.Fatalf("normalized flavors = %#v", normalized.GPUClassCapabilities[0].Flavors)
+	}
 	classes, published := normalized.GPUClassesFor("gpu-cq", "nvidia.com/gpu")
 	if !published || !slices.Equal(classes, wantExact) {
 		t.Fatalf("GPUClassesFor(nvidia.com/gpu) = (%v, %v)", classes, published)
+	}
+	cap, published := normalized.GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published || !cap.HasUnobservedFlavor() || !cap.AllowsGPUClass("h100-95gb") {
+		t.Fatalf("GPUClassCapabilityFor(nvidia.com/gpu) = (%#v, %v), want unobserved fallback", cap, published)
+	}
+	if !cap.FlavorAllowsGPUClass("pool-a100", "a100-80gb") || cap.FlavorAllowsGPUClass("pool-a100", "h200-141gb") {
+		t.Fatalf("pool-a100 flavor capability mismatch: %#v", cap.Flavors)
+	}
+	if !cap.FlavorAllowsGPUClass("pool-scaled-zero", "h100-95gb") {
+		t.Fatalf("pool-scaled-zero unobserved flavor should allow scale-up candidate: %#v", cap.Flavors)
+	}
+	migCap, published := normalized.GPUClassCapabilityFor("gpu-cq", "nvidia.com/mig-1g.18gb")
+	if !published || migCap.HasUnobservedFlavor() || migCap.AllowsGPUClass("a100-80gb") {
+		t.Fatalf("mig capability unexpectedly allowed a100-80gb: (%#v, %v)", migCap, published)
 	}
 	missing, published := normalized.GPUClassesFor("gpu-cq", "gpu.nvidia.com")
 	if !published || len(missing) != 0 {
@@ -473,7 +507,9 @@ func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
 	var copied ResolvedWorkloadProfile
 	normalized.DeepCopyInto(&copied)
 	copied.GPUClassCapabilities[0].GPUClasses[0] = "mutated"
-	if normalized.GPUClassCapabilities[0].GPUClasses[0] != "H200-141GB" {
+	copied.GPUClassCapabilities[0].Flavors[0].GPUClasses[0] = "mutated-flavor"
+	if normalized.GPUClassCapabilities[0].GPUClasses[0] != "H200-141GB" ||
+		normalized.GPUClassCapabilities[0].Flavors[0].GPUClasses[0] != "a100-80gb" {
 		t.Fatal("DeepCopyInto shallow-copied gpuClassCapabilities")
 	}
 }

@@ -46,6 +46,22 @@ func (q *Quantity) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (q Quantity) Empty() bool {
+	return strings.TrimSpace(q.raw) == ""
+}
+
+func (q Quantity) Positive() bool {
+	v := strings.TrimSpace(q.raw)
+	if v == "" {
+		return false
+	}
+	parsed, err := resource.ParseQuantity(v)
+	if err != nil {
+		return false
+	}
+	return parsed.Sign() > 0
+}
+
 func (q Quantity) Int64() int64 {
 	v := strings.TrimSpace(q.raw)
 	if v == "" {
@@ -90,6 +106,22 @@ type ClusterQueueList struct {
 	Items []ClusterQueue `json:"items"`
 }
 
+type ClusterQueueResourceQuota struct {
+	Name           string   `json:"name"`
+	NominalQuota   Quantity `json:"nominalQuota"`
+	BorrowingLimit Quantity `json:"borrowingLimit"`
+}
+
+type ClusterQueueFlavorQuota struct {
+	Name      string                      `json:"name"`
+	Resources []ClusterQueueResourceQuota `json:"resources"`
+}
+
+type ClusterQueueResourceGroup struct {
+	CoveredResources []string                  `json:"coveredResources"`
+	Flavors          []ClusterQueueFlavorQuota `json:"flavors"`
+}
+
 type ClusterQueue struct {
 	Metadata struct {
 		Name   string            `json:"name"`
@@ -97,24 +129,52 @@ type ClusterQueue struct {
 	} `json:"metadata"`
 	Spec struct {
 		// Kueue v1beta1 used cohort; v1beta2 uses cohortName.
-		Cohort         string `json:"cohort"`
-		CohortName     string `json:"cohortName"`
-		ResourceGroups []struct {
-			Flavors []struct {
-				Name      string `json:"name"`
-				Resources []struct {
-					Name           string   `json:"name"`
-					NominalQuota   Quantity `json:"nominalQuota"`
-					BorrowingLimit Quantity `json:"borrowingLimit"`
-				} `json:"resources"`
-			} `json:"flavors"`
-		} `json:"resourceGroups"`
+		Cohort         string                      `json:"cohort"`
+		CohortName     string                      `json:"cohortName"`
+		ResourceGroups []ClusterQueueResourceGroup `json:"resourceGroups"`
 	} `json:"spec"`
 	Status struct {
 		Conditions         []Condition    `json:"conditions"`
 		FlavorsReservation []FlavorStatus `json:"flavorsReservation"`
 		FlavorsUsage       []FlavorStatus `json:"flavorsUsage"`
 	} `json:"status"`
+}
+
+func (rg ClusterQueueResourceGroup) CoversResource(resourceName string) bool {
+	for _, covered := range rg.CoveredResources {
+		if strings.TrimSpace(covered) == resourceName {
+			return true
+		}
+	}
+	for _, f := range rg.Flavors {
+		for _, r := range f.Resources {
+			if strings.TrimSpace(r.Name) == resourceName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (cq ClusterQueue) FlavorCoversResource(rg ClusterQueueResourceGroup, f ClusterQueueFlavorQuota, resourceName string) bool {
+	if len(f.Resources) == 0 {
+		for _, covered := range rg.CoveredResources {
+			if strings.TrimSpace(covered) == resourceName {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range f.Resources {
+		if strings.TrimSpace(r.Name) != resourceName {
+			continue
+		}
+		if r.NominalQuota.Positive() || r.BorrowingLimit.Positive() {
+			return true
+		}
+		return r.BorrowingLimit.Empty() && cq.Cohort() != ""
+	}
+	return false
 }
 
 func (cq ClusterQueue) Cohort() string {
@@ -207,7 +267,9 @@ func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool)
 			if f.Name != flavor {
 				continue
 			}
-			return gpuCapacityForFlavor(f, resourceName)
+			if cap, ok := gpuCapacityForFlavor(f, resourceName); ok {
+				return cap, true
+			}
 		}
 	}
 	return 0, false
@@ -243,14 +305,7 @@ func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resource
 	return candidates[0].name, candidates[0].cap, true
 }
 
-func gpuCapacityForFlavor(f struct {
-	Name      string `json:"name"`
-	Resources []struct {
-		Name           string   `json:"name"`
-		NominalQuota   Quantity `json:"nominalQuota"`
-		BorrowingLimit Quantity `json:"borrowingLimit"`
-	} `json:"resources"`
-}, resourceName string) (int64, bool) {
+func gpuCapacityForFlavor(f ClusterQueueFlavorQuota, resourceName string) (int64, bool) {
 	var total int64
 	var found bool
 	for _, r := range f.Resources {
