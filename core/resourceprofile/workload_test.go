@@ -457,6 +457,10 @@ func TestResolvedGPUClassCapabilitiesNormalizeHashAndLookup(t *testing.T) {
 	if !published || len(missing) != 0 {
 		t.Fatalf("GPUClassesFor(gpu.nvidia.com) = (%v, %v), want (nil, true)", missing, published)
 	}
+	unobserved, published := normalized.GPUClassesFor("tau-ws-sample", "nvidia.com/gpu")
+	if published || unobserved != nil {
+		t.Fatalf("GPUClassesFor(unobserved queue) = (%v, %v), want (nil, false)", unobserved, published)
+	}
 
 	withCapHash, err := ProfileSetHash([]ResolvedWorkloadProfile{p})
 	if err != nil {

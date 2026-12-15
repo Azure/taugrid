@@ -287,7 +287,7 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 			namespace,
 			rendered,
 			&topologyHolder,
-			queueValidationPolicy{ClusterQueue: selected.ClusterQueue},
+			selectedWorkloadProfileQueueValidationPolicy(selected, ""),
 			renderRayJob,
 		)
 		if err != nil {

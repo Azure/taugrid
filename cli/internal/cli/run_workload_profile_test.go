@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/taugrid/cli/internal/jobrender"
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
@@ -1910,6 +1911,130 @@ func TestScopedProfileGPUClassCapabilityValidation(t *testing.T) {
 		snapBad.workloadProfileSnapshot = snapshotPath
 		if _, err := resolveSnapshotRunWorkloadProfile(context.Background(), snapBad); err == nil {
 			t.Fatal("expected offline snapshot dry-run to reject unavailable gpu_class")
+		}
+	})
+
+	t.Run("passes verified capability into final queue validation for pool-named flavor while keeping pod selector and rejecting conflicts", func(t *testing.T) {
+		dir := t.TempDir()
+		script := filepath.Join(dir, "train.sh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		opts := baseOptions("ns-east", runtopology.GPUClassA10080GB)
+		opts.script = script
+		opts.image = "busybox:1.36"
+		opts.dryRun = "client"
+
+		selected, err := resolveClusterRunWorkloadProfile(context.Background(), opts)
+		if err != nil {
+			t.Fatalf("resolveClusterRunWorkloadProfile: %v", err)
+		}
+		request, err := newRunJobRequest(selected, "a100-pool-job")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		if err := executeRunJob(context.Background(), &stdout, &stderr, &request, "tau run"); err != nil {
+			t.Fatalf("executeRunJob: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var job batchv1.Job
+		if err := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(stdout.Bytes()), 4096).Decode(&job); err != nil {
+			t.Fatal(err)
+		}
+		if got := job.Spec.Template.Spec.NodeSelector[workloadmeta.NodeLabelGPUClass]; got != runtopology.GPUClassA10080GB {
+			t.Fatalf("Job pod nodeSelector[%s] = %q, want %q", workloadmeta.NodeLabelGPUClass, got, runtopology.GPUClassA10080GB)
+		}
+
+		policy := selectedWorkloadProfileQueueValidationPolicy(selected.selectedWorkloadProfile, "")
+		poolNamedRunner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "ns-east", "get", "localqueue.kueue.x-k8s.io", "research", "-o", "json"): `{"metadata":{"name":"research"},"spec":{"clusterQueue":"east-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "east-cq", "-o", "json"): `{
+					"metadata":{"name":"east-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"a100-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+					]}]},
+					"status":{"conditions":[{"type":"Active","status":"True"}]}
+				}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "a100-pool", "-o", "json"): `{"metadata":{"name":"a100-pool"},"spec":{"nodeLabels":{"pool":"a100-pool"},"topologyName":"default-node-topology"}}`,
+			},
+			errors: map[string]error{},
+		}
+		if err := validateRenderedQueue(context.Background(), poolNamedRunner, "ns-east", stdout.Bytes(), jobrender.Options{}, policy); err != nil {
+			t.Fatalf("final queue validation rejected pool-named flavor despite verified capability: %v", err)
+		}
+
+		conflictingRunner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "ns-east", "get", "localqueue.kueue.x-k8s.io", "research", "-o", "json"): `{"metadata":{"name":"research"},"spec":{"clusterQueue":"east-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "east-cq", "-o", "json"): `{
+					"metadata":{"name":"east-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+					]}]},
+					"status":{"conditions":[{"type":"Active","status":"True"}]}
+				}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): fmt.Sprintf(
+					`{"metadata":{"name":"h200-pool"},"spec":{"nodeLabels":{"pool":"h200-pool",%q:%q},"topologyName":"default-node-topology"}}`,
+					workloadmeta.NodeLabelGPUClass,
+					runtopology.GPUClassH200141GB,
+				),
+				fakeRawKey("-n", "ns-east", "get", "localqueues.kueue.x-k8s.io", "-o", "json"): `{"items":[]}`,
+			},
+			errors: map[string]error{},
+		}
+		if err := validateRenderedQueue(context.Background(), conflictingRunner, "ns-east", stdout.Bytes(), jobrender.Options{}, policy); err == nil {
+			t.Fatal("expected final queue validation to reject conflicting flavor gpu-class label")
+		}
+	})
+
+	t.Run("does not treat unobserved verified workspace backing ClusterQueue as known empty on global profile", func(t *testing.T) {
+		globalProfile := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
+		globalProfile.Name = "global-gpu"
+		globalProfile.Applicability.Namespaces = nil
+		globalProfile.DefaultLocalQueue = "jobqueue"
+		globalProfile.LocalQueues = []profile.ResolvedLocalQueue{
+			{Namespace: "shared", Name: "jobqueue", ClusterQueue: "shared-cq"},
+		}
+		globalProfile.ClusterQueues = []string{"shared-cq"}
+		globalProfile.GPUClassCapabilities = []profile.ResolvedGPUClassCapability{
+			{
+				ClusterQueue: "shared-cq",
+				Resource:     "nvidia.com/gpu",
+				GPUClasses:   []string{runtopology.GPUClassH200141GB},
+			},
+		}
+		provider := testRunProviderForResolved(t, 11, globalProfile)
+
+		workspace := readyWorkspace()
+		workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		workspace.Spec.Queue = "jobqueue"
+		workspace.Status.Target.ResolvedNamespace = "alpha"
+		workspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+			LocalQueue:   "jobqueue",
+			ClusterQueue: "tau-ws-sample",
+		}
+		opts, err := applyWorkspaceDefaults(defaultRunDispatchOptions(), workspace, "train")
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.engine = runconfig.EngineJob
+		opts.team = "research"
+		opts.lane = "training"
+		opts.profileName = globalProfile.Name
+		opts.profileNameExplicit = true
+		opts.gpuClass = runtopology.GPUClassA10080GB
+		opts.explicitPolicyFields = map[string]bool{"gpu_class": true}
+
+		got, err := selectRunWorkloadProfile(context.Background(), opts, provider)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile rejected supported gpu_class on unobserved workspace ClusterQueue: %v", err)
+		}
+		if got.selectedWorkloadProfile == nil || got.selectedWorkloadProfile.ClusterQueue != "tau-ws-sample" {
+			t.Fatalf("selectedWorkloadProfile = %#v, want ClusterQueue tau-ws-sample", got.selectedWorkloadProfile)
+		}
+		if got.gpuClass != runtopology.GPUClassA10080GB {
+			t.Fatalf("gpuClass = %q, want %q", got.gpuClass, runtopology.GPUClassA10080GB)
 		}
 	})
 }

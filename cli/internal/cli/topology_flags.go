@@ -272,6 +272,7 @@ type queueValidationPolicy struct {
 	TopologyName            string
 	CatalogTopologyContract bool
 	ClusterQueue            string
+	GPUClassCapabilities    []profile.ResolvedGPUClassCapability
 }
 
 func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string, manifest []byte, opts jobrender.Options, policy queueValidationPolicy) (queueresolve.ValidationReport, error) {
@@ -305,6 +306,7 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 		Team:                    opts.Team,
 		Lane:                    opts.Lane,
 		GPUClass:                gpuClass,
+		GPUClassCapabilities:    policy.GPUClassCapabilities,
 		NodeSelector:            nodeSelector,
 		PodTolerations:          contract.PodTolerations,
 		GPUCount:                contract.GPUCount,

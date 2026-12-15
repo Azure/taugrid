@@ -581,10 +581,18 @@ func (p ResolvedWorkloadProfile) GPUClassesFor(clusterQueue, resource string) ([
 	}
 	cq := normalizeName(clusterQueue)
 	res := strings.TrimSpace(resource)
+	queueObserved := false
 	for _, entry := range p.GPUClassCapabilities {
-		if normalizeName(entry.ClusterQueue) == cq && strings.TrimSpace(entry.Resource) == res {
+		if normalizeName(entry.ClusterQueue) != cq {
+			continue
+		}
+		queueObserved = true
+		if strings.TrimSpace(entry.Resource) == res {
 			return append([]string(nil), entry.GPUClasses...), true
 		}
+	}
+	if !queueObserved {
+		return nil, false
 	}
 	return nil, true
 }

@@ -222,8 +222,8 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 		clusterQueueGroups[name] = groups
 		clusterQueueCohorts[name] = hasClusterQueueCohort(clusterQueue)
 		for _, group := range groups {
-			for _, flavorName := range group.flavors {
-				flavorNames[flavorName] = struct{}{}
+			for _, flavor := range group.flavors {
+				flavorNames[flavor.name] = struct{}{}
 			}
 		}
 	}
@@ -674,7 +674,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 			}
 			alternatives := make([]labels.Selector, 0, len(group.flavors))
 			for _, flavor := range group.flavors {
-				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
+				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor.name]))
 			}
 			required = append(required, alternatives)
 		}
@@ -801,8 +801,7 @@ func optionalNestedString(obj *unstructured.Unstructured, fields ...string) (str
 
 type clusterQueueResourceGroup struct {
 	coveredResources []string
-	flavors          []string
-	flavorQuotas     []clusterQueueFlavorQuota
+	flavors          []clusterQueueFlavorQuota
 }
 
 type clusterQueueFlavorQuota struct {
@@ -897,17 +896,15 @@ func mergeLabelMaps(a, b map[string]string) map[string]string {
 	return merged
 }
 
-func resourceGroupRequiredForWorkloadResource(group clusterQueueResourceGroup, requestedGPUResource string) bool {
+func resourceGroupCoversRequestedResource(group clusterQueueResourceGroup, requestedResources []string) bool {
 	for _, resourceName := range group.coveredResources {
-		switch resourceName {
-		case string(corev1.ResourceCPU), string(corev1.ResourceMemory), requestedGPUResource:
+		if slices.Contains(requestedResources, resourceName) {
 			return true
 		}
 	}
-	for _, fq := range group.flavorQuotas {
-		for resourceName := range fq.resources {
-			switch resourceName {
-			case string(corev1.ResourceCPU), string(corev1.ResourceMemory), requestedGPUResource:
+	for _, flavor := range group.flavors {
+		for resourceName := range flavor.resources {
+			if slices.Contains(requestedResources, resourceName) {
 				return true
 			}
 		}
@@ -915,50 +912,25 @@ func resourceGroupRequiredForWorkloadResource(group clusterQueueResourceGroup, r
 	return false
 }
 
-func nodeMatchesOtherResourceGroups(
-	nodeLabels map[string]string,
+func matchesRequiredOtherResourceGroups(
 	groups []clusterQueueResourceGroup,
 	skipIndex int,
-	requestedGPUResource string,
+	requestedResources []string,
 	flavorNodeLabels map[string]map[string]string,
+	matchesFlavor func(map[string]string) bool,
 ) bool {
 	for idx, group := range groups {
-		if idx == skipIndex || !resourceGroupRequiredForWorkloadResource(group, requestedGPUResource) || len(group.flavors) == 0 {
+		if idx == skipIndex || !resourceGroupCoversRequestedResource(group, requestedResources) || len(group.flavors) == 0 {
 			continue
 		}
 		matched := false
 		for _, flavor := range group.flavors {
-			if nodeMatchesExactLabels(nodeLabels, flavorNodeLabels[flavor]) {
+			if matchesFlavor(flavorNodeLabels[flavor.name]) {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			return false
-		}
-	}
-	return true
-}
-
-func flavorCompatibleWithOtherResourceGroups(
-	combinedLabels map[string]string,
-	groups []clusterQueueResourceGroup,
-	skipIndex int,
-	requestedGPUResource string,
-	flavorNodeLabels map[string]map[string]string,
-) bool {
-	for idx, group := range groups {
-		if idx == skipIndex || !resourceGroupRequiredForWorkloadResource(group, requestedGPUResource) || len(group.flavors) == 0 {
-			continue
-		}
-		compatible := false
-		for _, flavor := range group.flavors {
-			if labelMapsCompatible(combinedLabels, flavorNodeLabels[flavor]) {
-				compatible = true
-				break
-			}
-		}
-		if !compatible {
 			return false
 		}
 	}
@@ -1033,7 +1005,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 					resSet[res] = struct{}{}
 				}
 			}
-			for _, fq := range group.flavorQuotas {
+			for _, fq := range group.flavors {
 				if len(fq.resources) > 0 {
 					cqDeclaresResources[cqName] = true
 				}
@@ -1084,9 +1056,10 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 		groups := clusterQueueGroups[cqName]
 		hasCohort := clusterQueueCohorts[cqName]
 		for _, resourceName := range gpuResources {
+			requestedResources := []string{resourceName}
 			available := make(map[string]struct{})
 			for groupIdx, group := range groups {
-				for _, fq := range group.flavorQuotas {
+				for _, fq := range group.flavors {
 					if !flavorCoversGPUResource(fq, group.coveredResources, resourceName, hasCohort) {
 						continue
 					}
@@ -1107,7 +1080,9 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 						if !nodeMatchesExactLabels(node.Labels, workloadProfile.NodeSelector) {
 							continue
 						}
-						if !nodeMatchesOtherResourceGroups(node.Labels, groups, groupIdx, resourceName, flavorNodeLabels) {
+						if !matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
+							return nodeMatchesExactLabels(node.Labels, otherFlavorLabels)
+						}) {
 							continue
 						}
 						if resourceName == draGPUResourceName {
@@ -1126,7 +1101,9 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 					}
 					if !flavorHasNode {
 						combined := mergeLabelMaps(fLabels, workloadProfile.NodeSelector)
-						if flavorCompatibleWithOtherResourceGroups(combined, groups, groupIdx, resourceName, flavorNodeLabels) {
+						if matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
+							return labelMapsCompatible(combined, otherFlavorLabels)
+						}) {
 							if gpuClass, ok := fLabels[labelkeys.LabelGPUClass]; ok && gpuClass != "" {
 								available[gpuClass] = struct{}{}
 							}
@@ -1186,9 +1163,7 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 			if !found || strings.TrimSpace(name) == "" {
 				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d].name is required", groupIndex, flavorIndex)
 			}
-			trimmedName := strings.TrimSpace(name)
-			parsed.flavors = append(parsed.flavors, trimmedName)
-			fq := clusterQueueFlavorQuota{name: trimmedName}
+			fq := clusterQueueFlavorQuota{name: strings.TrimSpace(name)}
 			if rawResources, found, err := unstructured.NestedSlice(flavor, "resources"); err == nil && found && len(rawResources) > 0 {
 				fq.resources = make(map[string]flavorResourceQuota, len(rawResources))
 				for _, rawRes := range rawResources {
@@ -1215,7 +1190,7 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 					fq.resources[resName] = rq
 				}
 			}
-			parsed.flavorQuotas = append(parsed.flavorQuotas, fq)
+			parsed.flavors = append(parsed.flavors, fq)
 		}
 		groups = append(groups, parsed)
 	}

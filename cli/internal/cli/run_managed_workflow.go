@@ -444,7 +444,7 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 			namespace,
 			rendered,
 			&topologyHolder,
-			queueValidationPolicy{ClusterQueue: selected.ClusterQueue},
+			selectedWorkloadProfileQueueValidationPolicy(selected, ""),
 			renderManagedWorkflow,
 		)
 		if err != nil {

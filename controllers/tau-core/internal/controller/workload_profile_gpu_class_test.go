@@ -293,6 +293,75 @@ func TestWorkloadProfileGPUClassCapabilitiesIgnoreUnrequestedDisjointResourceGro
 	}
 }
 
+func TestWorkloadProfileGPUClassCapabilitiesIgnoreSeparateCPUOnlyResourceGroup(t *testing.T) {
+	p := testWorkloadProfile("gpu-only-job", []string{"alpha"})
+	p.Placement = profile.PlacementUnconstrained
+	p.Priorities.DisableDefaultPriorities = true
+	p.Priorities.WorkloadPriorityClassName = ""
+	p.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p})
+	cq := testGPUClusterQueue("split-cq", []map[string]any{
+		{
+			"coveredResources": []any{"cpu", "memory"},
+			"flavors": []any{
+				map[string]any{
+					"name": "cpu-only",
+					"resources": []any{
+						map[string]any{"name": "cpu", "nominalQuota": "64"},
+						map[string]any{"name": "memory", "nominalQuota": "256Gi"},
+					},
+				},
+			},
+		},
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "gpu-a100-pool",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "gpu-h200-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+
+	objects := []client.Object{
+		testLocalQueue("alpha", "gpu-only-job", "split-cq"),
+		cq,
+		testLabeledResourceFlavor("cpu-only", map[string]string{"node-type": "cpu"}),
+		testLabeledResourceFlavor("gpu-a100-pool", map[string]string{"node-type": "gpu", "pool": "a100-pool"}),
+		testLabeledResourceFlavor("gpu-h200-zero", map[string]string{
+			"node-type":             "gpu",
+			labelkeys.LabelGPUClass: "h200-141gb",
+		}),
+		testGPUNode("gpu-a100-0", map[string]string{
+			"node-type":             "gpu",
+			"pool":                  "a100-pool",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+	}
+
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	got, published := state.status.Profiles[0].GPUClassesFor("split-cq", "nvidia.com/gpu")
+	if !published || !slices.Equal(got, []string{"a100-80gb", "h200-141gb"}) {
+		t.Fatalf("GPUClassesFor with separate CPU-only group = (%v, %v), want ([a100-80gb h200-141gb], true)", got, published)
+	}
+}
+
 func TestWorkloadProfileSkipsManagerGPUClassCapabilitiesForMultiKueue(t *testing.T) {
 	p := testMultiKueueProfile("mk-gpu", "team-a")
 	p.Priorities.DisableDefaultPriorities = true

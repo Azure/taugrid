@@ -519,6 +519,17 @@ func validateSelectedWorkloadProfileMode(selected *selectedWorkloadProfile, dryR
 	return nil
 }
 
+func selectedWorkloadProfileQueueValidationPolicy(selected *selectedWorkloadProfile, fallbackClusterQueue string) queueValidationPolicy {
+	if selected == nil {
+		return queueValidationPolicy{ClusterQueue: fallbackClusterQueue}
+	}
+	policy := queueValidationPolicy{ClusterQueue: selected.ClusterQueue}
+	if selected.Selection.Profile.ExecutionTarget != profile.ExecutionTargetMultiKueue {
+		policy.GPUClassCapabilities = selected.Selection.Profile.GPUClassCapabilities
+	}
+	return policy
+}
+
 func validateSelectedWorkloadProfileGPUClass(
 	o unresolvedRunOptions,
 	resolved profile.ResolvedWorkloadProfile,

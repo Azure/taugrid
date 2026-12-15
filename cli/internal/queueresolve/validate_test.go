@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Azure/taugrid/core/kueueapi"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/topology"
 )
 
@@ -1129,6 +1130,128 @@ func TestSelectQueueDoesNotRankFlavorNames(t *testing.T) {
 	}
 	if selected.ResourceFlavor != "opaque-large" {
 		t.Fatalf("selected=%+v, want highest-capacity compatible opaque-large", selected)
+	}
+}
+
+func TestValidateSelectionAcceptsPoolNamedFlavorWithVerifiedGPUClassCapability(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"16"}]},
+					{"name":"a100-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h200-pool", map[string]string{"pool": "h200-pool", topology.NodeLabelGPUClass: topology.GPUClassH200141GB}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"a100-pool", map[string]string{"pool": "a100-pool"}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	opts := ValidationOptions{
+		Namespace:    "ray",
+		QueueName:    "jobqueue",
+		ClusterQueue: "tau-cq",
+		GPUClass:     topology.GPUClassA10080GB,
+		GPUClassCapabilities: []profile.ResolvedGPUClassCapability{
+			{
+				ClusterQueue: "tau-cq",
+				Resource:     kueueapi.GPUResourceDevicePlugin,
+				GPUClasses:   []string{topology.GPUClassA10080GB},
+			},
+		},
+		NodeSelector:    map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:        8,
+		GPUResourceName: kueueapi.GPUResourceDevicePlugin,
+	}
+
+	report, err := ValidateSelection(context.Background(), runner, opts)
+	if err != nil {
+		t.Fatalf("ValidateSelection with verified capability: %v", err)
+	}
+	if report.ResourceFlavor != "a100-pool" {
+		t.Fatalf("ResourceFlavor = %q, want a100-pool", report.ResourceFlavor)
+	}
+
+	unverified := opts
+	unverified.GPUClassCapabilities = nil
+	if _, err := ValidateSelection(context.Background(), runner, unverified); err == nil {
+		t.Fatal("expected unverified pool-named flavor without gpu-class label to be rejected")
+	}
+
+	otherResource := opts
+	otherResource.GPUClassCapabilities = []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "tau-cq",
+			Resource:     kueueapi.GPUResource,
+			GPUClasses:   []string{topology.GPUClassA10080GB},
+		},
+	}
+	if _, err := ValidateSelection(context.Background(), runner, otherResource); err == nil {
+		t.Fatal("expected capability verified only for another GPU resource to reject unlabeled flavor")
+	}
+
+	otherQueue := opts
+	otherQueue.GPUClassCapabilities = []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "other-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassA10080GB},
+		},
+	}
+	if _, err := ValidateSelection(context.Background(), runner, otherQueue); err == nil {
+		t.Fatal("expected capability verified only for another ClusterQueue to reject unlabeled flavor")
+	}
+}
+
+func TestValidateSelectionRejectsConflictingFlavorGPUClassWithVerifiedCapability(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"h200-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"empty-class-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h200-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h200-pool", map[string]string{"pool": "h200-pool", topology.NodeLabelGPUClass: topology.GPUClassH200141GB}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "empty-class-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"empty-class-pool", map[string]string{"pool": "empty-class-pool", topology.NodeLabelGPUClass: ""}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	opts := ValidationOptions{
+		Namespace:    "ray",
+		QueueName:    "jobqueue",
+		ClusterQueue: "tau-cq",
+		GPUClass:     topology.GPUClassA10080GB,
+		GPUClassCapabilities: []profile.ResolvedGPUClassCapability{
+			{
+				ClusterQueue: "tau-cq",
+				Resource:     kueueapi.GPUResourceDevicePlugin,
+				GPUClasses:   []string{topology.GPUClassA10080GB},
+			},
+		},
+		NodeSelector:    map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:        8,
+		GPUResourceName: kueueapi.GPUResourceDevicePlugin,
+	}
+
+	if _, err := ValidateSelection(context.Background(), runner, opts); err == nil {
+		t.Fatal("expected conflicting flavor gpu-class labels to be rejected even with verified capability")
+	}
+
+	explicitConflict := opts
+	explicitConflict.ResourceFlavor = "h200-pool"
+	if _, err := ValidateSelection(context.Background(), runner, explicitConflict); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("explicit conflicting flavor error = %v, want conflicting label rejection", err)
 	}
 }
 
