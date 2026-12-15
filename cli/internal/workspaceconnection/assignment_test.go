@@ -196,6 +196,70 @@ func TestAssignmentDiscoveryForBoundaryNoGitFromTauDirectory(t *testing.T) {
 	}
 }
 
+func TestAssignmentDiscoveryForBoundaryNoGitEscapingConfigSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	realOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideConfig := filepath.Join(outside, "pong.yaml")
+	if err := os.WriteFile(outsideConfig, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tauDir := filepath.Join(root, "tau")
+	if err := os.MkdirAll(tauDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkConfig := filepath.Join(tauDir, "pong.yaml")
+	if err := os.Symlink(outsideConfig, linkConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	configDir := t.TempDir()
+	for _, entry := range []struct {
+		lexical   string
+		real      string
+		workspace string
+	}{
+		{lexical: root, real: realRoot, workspace: "parent-ws"},
+		{lexical: outside, real: realOutside, workspace: "outside-ws"},
+	} {
+		scope := AssignmentScope{
+			RepositoryRoot:     entry.lexical,
+			RealRepositoryRoot: entry.real,
+			ProjectRoot:        entry.lexical,
+			RealProjectRoot:    entry.real,
+		}
+		if _, _, err := SaveAssignment(
+			configDir,
+			scope,
+			assignmentTestDescriptor(entry.workspace, "aks-flex"),
+			entry.workspace+"-uid",
+			"cached",
+			false,
+			time.Now(),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	linkBoundary, err := repository.Resolve(linkConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := AssignmentDiscoveryForBoundary(configDir, linkBoundary); !errors.Is(err, ErrAssignmentNotFound) {
+		t.Fatalf("AssignmentDiscoveryForBoundary(%s) error = %v, want ErrAssignmentNotFound", linkConfig, err)
+	}
+}
+
 func assignmentTestDescriptor(workspace, contextName string) Descriptor {
 	return Descriptor{
 		Schema:    DescriptorSchema,

@@ -86,6 +86,16 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 			}
 		} else if !errors.Is(discoverErr, workspaceconnection.ErrDescriptorNotFound) {
 			return workspaceConnectionTarget{}, discoverErr
+		} else if !repository.Boundary.Git && repository.Boundary.LexicalRoot != "" {
+			configDir, configErr := workspaceConnectionConfigDir()
+			if configErr != nil {
+				return workspaceConnectionTarget{}, configErr
+			}
+			if _, _, scope, _, assignErr := workspaceconnection.AssignmentDiscoveryForBoundary(configDir, repository.Boundary); assignErr == nil {
+				target.Scope = scope
+			} else if !errors.Is(assignErr, workspaceconnection.ErrAssignmentNotFound) {
+				return workspaceConnectionTarget{}, assignErr
+			}
 		}
 		return target, nil
 	}

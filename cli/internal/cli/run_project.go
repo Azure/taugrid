@@ -48,6 +48,7 @@ func resolveRunRequest(
 		return runRequestResolution{}, err
 	}
 	repository := resolvedRepository
+	useLexicalConfigStart := false
 	if explicit.Lexical != "" {
 		lexicalRepository, lexicalErr := projectcatalog.DiscoverLexicalConfig(explicit.Lexical)
 		if lexicalErr != nil {
@@ -80,11 +81,13 @@ func resolveRunRequest(
 			resolvedRepository.Boundary.Git != lexicalRepository.Boundary.Git:
 			if resolvedRepository.Boundary.Git {
 				repository = lexicalRepository
+				useLexicalConfigStart = filepath.Dir(explicit.Lexical) == lexicalRepository.Boundary.LexicalStartDir
 			} else {
 				repository = resolvedRepository
 			}
 		case resolvedRepository.Catalog == nil && lexicalRepository.Catalog == nil:
 			repository = lexicalRepository
+			useLexicalConfigStart = true
 		}
 	}
 	resolution := runRequestResolution{
@@ -113,6 +116,8 @@ func resolveRunRequest(
 			} else if input.ConfigPath != "" {
 				resolution.Connection.StartDir = input.ConfigPath
 			}
+		} else if useLexicalConfigStart {
+			resolution.Connection.StartDir = explicit.Lexical
 		} else {
 			resolution.Connection.StartDir = repository.Boundary.LexicalStartDir
 			if resolution.Connection.StartDir == "" {

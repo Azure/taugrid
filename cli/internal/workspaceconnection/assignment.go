@@ -279,9 +279,30 @@ func AssignmentDiscoveryForBoundary(
 		ProjectRoot:        boundary.LexicalRoot,
 		RealProjectRoot:    boundary.Root,
 	}
-	discovery, assignment, path, err := AssignmentDiscovery(configDir, scope)
-	if err == nil || !errors.Is(err, ErrAssignmentNotFound) {
-		return discovery, assignment, scope, path, err
+	checkScope := true
+	if !boundary.Git {
+		sameRoot, sameErr := repository.SamePath(boundary.LexicalRoot, boundary.Root)
+		if sameErr != nil {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"compare Tau assignment root %s to %s: %w",
+				boundary.LexicalRoot,
+				boundary.Root,
+				sameErr,
+			)
+		}
+		checkScope = sameRoot
+	}
+	var (
+		path string
+		err  error = ErrAssignmentNotFound
+	)
+	if checkScope {
+		var discovery Discovery
+		var assignment Assignment
+		discovery, assignment, path, err = AssignmentDiscovery(configDir, scope)
+		if err == nil || !errors.Is(err, ErrAssignmentNotFound) {
+			return discovery, assignment, scope, path, err
+		}
 	}
 	lexicalParent, realParent, ok, parentErr := nonGitDescriptorDirParent(boundary)
 	if parentErr != nil {
