@@ -6,10 +6,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +26,7 @@ import (
 	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestResolveRunTargetUsesTypedJobExecutor(t *testing.T) {
@@ -1049,6 +1054,22 @@ run:
 	}
 }
 
+type testRunJobCleanupRunner struct {
+	raw    func(context.Context, []string, []byte) (string, error)
+	delete func(context.Context, runSubmission, types.UID) error
+}
+
+func (r testRunJobCleanupRunner) Raw(ctx context.Context, args []string, stdin []byte) (string, error) {
+	return r.raw(ctx, args, stdin)
+}
+
+func (r testRunJobCleanupRunner) DeleteWithUID(ctx context.Context, submission runSubmission, uid types.UID) error {
+	if r.delete == nil {
+		return nil
+	}
+	return r.delete(ctx, submission, uid)
+}
+
 func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "cuda-rl")
@@ -1058,23 +1079,25 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	var submitted []byte
 	origRunner := newRunJobKubeRunner
 	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
-	newRunJobKubeRunner = func(string) kubeRawRunner {
-		return rawRunnerFunc(func(_ context.Context, args []string, stdin []byte) (string, error) {
-			joined := strings.Join(args, " ")
-			switch {
-			case strings.Contains(joined, "get localqueue"):
-				return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
-			case strings.Contains(joined, "get clusterqueue"):
-				return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
-			case strings.Contains(joined, "get resourceflavor"):
-				return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
-			case strings.Contains(joined, "create") || strings.Contains(joined, "apply"):
-				submitted = append([]byte(nil), stdin...)
-				return "job.batch/rl-live created\n", nil
-			default:
-				return "{}\n", nil
-			}
-		})
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return testRunJobCleanupRunner{
+			raw: func(_ context.Context, args []string, stdin []byte) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "get localqueue"):
+					return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get clusterqueue"):
+					return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get resourceflavor"):
+					return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+				case strings.Contains(joined, "create") || strings.Contains(joined, "apply"):
+					submitted = append([]byte(nil), stdin...)
+					return "job.batch/rl-live created\n", nil
+				default:
+					return "{}\n", nil
+				}
+			},
+		}
 	}
 
 	wantDigest := "sha256:" + strings.Repeat("a", 64)
@@ -1106,14 +1129,18 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
 
 	var stdout, stderr bytes.Buffer
-	if err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+	request := &runJobRequest{
 		Name:    "rl-live",
 		Options: resolveRunJobOptions(o),
-	}, "tau run --config tau.yaml"); err != nil {
+	}
+	if err := executeRunJob(context.Background(), &stdout, &stderr, request, "tau run --config tau.yaml"); err != nil {
 		t.Fatalf("executeRunJob live: %v\nstderr:\n%s", err, stderr.String())
 	}
 	if gotDir != srcDir || gotImage != "example.azurecr.io/rl-src:dev" || gotPath != "/opt/rl" {
 		t.Fatalf("builder args = (%q, %q, %q), want (%q, %q, %q)", gotDir, gotImage, gotPath, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
+	}
+	if request.Options.source == nil || request.Options.source.Dir != "" || request.Options.source.Image != "example.azurecr.io/rl-src@"+wantDigest || request.Options.source.Path != "/opt/rl" {
+		t.Fatalf("submitted request.Options.source = %+v, want pinned digest with empty dir", request.Options.source)
 	}
 	if len(submitted) == 0 {
 		t.Fatal("expected submitted manifest to be captured")
@@ -1127,6 +1154,359 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("submitted manifest missing %q:\n%s", want, rendered)
 		}
+	}
+}
+
+func TestRunSourceDirRetryReusesSubmittedDigestWithoutRebuilding(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "cuda-rl")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var submittedManifests []string
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return testRunJobCleanupRunner{
+			raw: func(_ context.Context, args []string, stdin []byte) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "get localqueue"):
+					return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get clusterqueue"):
+					return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get resourceflavor"):
+					return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+				case strings.Contains(joined, "create"):
+					submittedManifests = append(submittedManifests, string(stdin))
+					return "job.batch/rl-retry created\n", nil
+				default:
+					return "{}\n", nil
+				}
+			},
+		}
+	}
+
+	wantDigest := "sha256:" + strings.Repeat("c", 64)
+	buildCalls := 0
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, _, _, _ string) (string, error) {
+		buildCalls++
+		if buildCalls > 1 {
+			t.Fatal("automatic retry must not rebuild run.source.dir")
+		}
+		return wantDigest, nil
+	}
+
+	zeroGPUs := 0
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-cpu-smoke"
+	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	o.script = "train.py"
+	o.jobGPUs = &zeroGPUs
+	o.namespace = "test-workspace"
+	o.queue = "jobqueue"
+	o.disableDefaultPriorities = true
+	o.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+	initialTarget, err := resolveRunTarget(o, "rl-retry")
+	if err != nil {
+		t.Fatalf("resolveRunTarget initial: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := initialTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml"); err != nil {
+		t.Fatalf("initial execute: %v\nstderr:\n%s", err, stderr.String())
+	}
+
+	if err := os.RemoveAll(srcDir); err != nil {
+		t.Fatal(err)
+	}
+	retryDispatch := retryDispatchOptions(o, initialTarget)
+	if retryDispatch.source == nil || retryDispatch.source.Dir != "" || retryDispatch.source.Image != "example.azurecr.io/rl-src@"+wantDigest || retryDispatch.source.Path != "/opt/rl" {
+		t.Fatalf("retryDispatch.source = %+v, want pinned digest without dir", retryDispatch.source)
+	}
+	retryDispatch.submissionID = ""
+	retryTarget, err := resolveRunTarget(retryDispatch, "rl-retry")
+	if err != nil {
+		t.Fatalf("resolveRunTarget retry: %v", err)
+	}
+	if err := retryTarget.execute(context.Background(), &stdout, &stderr, "tau run --config tau.yaml (retry 1/2)"); err != nil {
+		t.Fatalf("retry execute: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if buildCalls != 1 {
+		t.Fatalf("buildAndPushSourceImage calls = %d, want 1", buildCalls)
+	}
+	if len(submittedManifests) != 2 {
+		t.Fatalf("submitted manifest count = %d, want 2", len(submittedManifests))
+	}
+	for i, manifest := range submittedManifests {
+		for _, want := range []string{"image: example.azurecr.io/rl-src@" + wantDigest, "- /opt/rl"} {
+			if !strings.Contains(manifest, want) {
+				t.Fatalf("submission %d missing %q:\n%s", i+1, want, manifest)
+			}
+		}
+	}
+}
+
+func TestRunSourceDirServerDryRunSkipsPushAndUsesPlaceholder(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, serverErr := range []error{nil, errors.New("admission webhook denied")} {
+		name := "accepted"
+		if serverErr != nil {
+			name = "rejected"
+		}
+		t.Run(name, func(t *testing.T) {
+			var submitted []byte
+			var createArgs []string
+			origRunner := newRunJobKubeRunner
+			t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+			newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+				return testRunJobCleanupRunner{
+					raw: func(_ context.Context, args []string, stdin []byte) (string, error) {
+						joined := strings.Join(args, " ")
+						switch {
+						case strings.Contains(joined, "get localqueue"):
+							return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+						case strings.Contains(joined, "get clusterqueue"):
+							return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+						case strings.Contains(joined, "get resourceflavor"):
+							return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+						case strings.Contains(joined, "create"):
+							createArgs = append([]string(nil), args...)
+							submitted = append([]byte(nil), stdin...)
+							if serverErr != nil {
+								return "", serverErr
+							}
+							return "job.batch/rl-dryrun created (server dry run)\n", nil
+						default:
+							return "{}\n", nil
+						}
+					},
+				}
+			}
+
+			origBuilder := buildAndPushSourceImage
+			t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+			buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+				t.Fatal("docker buildx must not push during --dry-run=server")
+				return "", nil
+			}
+
+			zeroGPUs := 0
+			o := defaultRunDispatchOptions()
+			o.engine = "job"
+			o.profileName = "tau-cpu-smoke"
+			o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+			o.script = "train.py"
+			o.jobGPUs = &zeroGPUs
+			o.namespace = "test-workspace"
+			o.queue = "jobqueue"
+			o.dryRun = "server"
+			o.disableDefaultPriorities = true
+			o.source = &runconfig.Source{
+				Dir:   srcDir,
+				Image: "example.azurecr.io/rl-src:dev",
+			}
+			attachAuthoritativeProfileForTest(&o)
+			setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+			o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+			var stdout, stderr bytes.Buffer
+			err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+				Name:    "rl-dryrun",
+				Options: resolveRunJobOptions(o),
+			}, "tau run --config tau.yaml --dry-run server")
+			if serverErr == nil && err != nil {
+				t.Fatalf("executeRunJob server dry-run: %v\nstderr:\n%s", err, stderr.String())
+			}
+			if serverErr != nil && (err == nil || !strings.Contains(err.Error(), serverErr.Error())) {
+				t.Fatalf("executeRunJob error = %v, want %v", err, serverErr)
+			}
+			if !slices.Contains(createArgs, "--dry-run=server") {
+				t.Fatalf("kubectl create args = %q, want --dry-run=server", createArgs)
+			}
+			wantImage := "image: example.azurecr.io/rl-src@" + clientDryRunSourceDigestPlaceholder
+			if !strings.Contains(string(submitted), wantImage) {
+				t.Fatalf("server dry-run manifest missing placeholder image %q:\n%s", wantImage, string(submitted))
+			}
+			if !strings.Contains(stderr.String(), "placeholder digest") {
+				t.Fatalf("stderr = %q, want placeholder digest warning", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunSourceDirRejectsProfileDefaultRuntimeImageCollisionBeforePush(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return testRunJobCleanupRunner{
+			raw: func(_ context.Context, args []string, _ []byte) (string, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "get localqueue"):
+					return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				default:
+					return "{}\n", nil
+				}
+			},
+		}
+	}
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+		t.Fatal("buildAndPushSourceImage must not run when push target collides with profile runtime image")
+		return "", nil
+	}
+
+	zeroGPUs := 0
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-cpu-smoke"
+	o.image = ""
+	o.script = "train.py"
+	o.jobGPUs = &zeroGPUs
+	o.namespace = "test-workspace"
+	o.queue = "jobqueue"
+	o.disableDefaultPriorities = true
+	o.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/profile-trainer",
+	}
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+	o.selectedWorkloadProfile.Render.Runtime.Image = "example.azurecr.io/profile-trainer:latest"
+	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+	var stdout, stderr bytes.Buffer
+	err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    "rl-collision",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), "same image tag") {
+		t.Fatalf("error = %v, want same image tag collision", err)
+	}
+}
+
+func TestRunSourceDirRejectsWorkingDirExcludesInNewRunJobRequest(t *testing.T) {
+	options := defaultRunDispatchOptions()
+	options.engine = "job"
+	options.script = "train.py"
+	options.source = &runconfig.Source{
+		Dir:   "./src",
+		Image: "example.azurecr.io/rl-src:dev",
+	}
+	options.workingDir = rayProjectWorkingDirectory("", []string{".venv"})
+
+	_, err := newRunJobRequest(options, "rl-excludes")
+	if err == nil || !strings.Contains(err.Error(), ".dockerignore") {
+		t.Fatalf("newRunJobRequest error = %v, want .dockerignore guidance", err)
+	}
+}
+
+func TestMultiNodeRunJobUsesInjectedCleanupRunnerWithoutFallback(t *testing.T) {
+	var calls []string
+	var deleted []runSubmission
+	var deletedUIDs []types.UID
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return testRunJobCleanupRunner{
+			raw: func(_ context.Context, args []string, stdin []byte) (string, error) {
+				joined := strings.Join(args, " ")
+				calls = append(calls, joined)
+				switch {
+				case strings.Contains(joined, "get localqueue"):
+					return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get clusterqueue"):
+					return `{"metadata":{"name":"test-cluster-queue"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"default-flavor"}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				case strings.Contains(joined, "get resourceflavor"):
+					return `{"metadata":{"name":"default-flavor"},"spec":{}}` + "\n", nil
+				case strings.Contains(joined, "create"):
+					if strings.Contains(string(stdin), "kind: Service") {
+						return "", errors.New("service quota exceeded")
+					}
+					return "job.batch/mn-job created\n", nil
+				case strings.Contains(joined, "get service"):
+					return "", errors.New(`Error from server (NotFound): services "mn-job-headless" not found`)
+				case strings.Contains(joined, "get job"):
+					return fmt.Sprintf(`{"metadata":{"name":"mn-job","uid":"job-uid-123","annotations":{%q:"sub-123"}}}`, workloadmeta.AnnotationSubmissionID) + "\n", nil
+				default:
+					return "{}\n", nil
+				}
+			},
+			delete: func(_ context.Context, submission runSubmission, uid types.UID) error {
+				deleted = append(deleted, submission)
+				deletedUIDs = append(deletedUIDs, uid)
+				return nil
+			},
+		}
+	}
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zeroGPUs := 0
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-cpu-smoke"
+	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	o.script = script
+	o.launcher = "torchrun"
+	o.nodes = 2
+	o.jobGPUs = &zeroGPUs
+	o.namespace = "test-workspace"
+	o.queue = "jobqueue"
+	o.submissionID = "sub-123"
+	o.disableDefaultPriorities = true
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 2)
+	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+	var stdout, stderr bytes.Buffer
+	err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    "mn-job",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), "service quota exceeded") {
+		t.Fatalf("error = %v, want service quota exceeded", err)
+	}
+	if len(deleted) != 1 || deleted[0].Resource != "job" || deleted[0].Name != "mn-job" || deletedUIDs[0] != "job-uid-123" {
+		t.Fatalf("cleanup deletes = %+v uids=%+v, want job mn-job with job-uid-123", deleted, deletedUIDs)
+	}
+
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return nil
+	}
+	err = executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    "mn-job",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), "runner is required") {
+		t.Fatalf("nil runner error = %v, want runner is required", err)
 	}
 }
 
@@ -1209,11 +1589,24 @@ func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
 	if gotDigest != wantDigest {
 		t.Fatalf("digest = %q, want %q", gotDigest, wantDigest)
 	}
-	wantDockerfile := "FROM " + sourceImageBase + "\nCOPY . /workspace\n"
+	wantDockerfile, err := sourceImageDockerfile("/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if gotDockerfile != wantDockerfile {
 		t.Fatalf("Dockerfile = %q, want %q", gotDockerfile, wantDockerfile)
 	}
-	if len(gotArgs) != 10 || gotArgs[0] != "buildx" || gotArgs[1] != "build" || gotArgs[2] != "--push" || gotArgs[3] != "--metadata-file" || gotArgs[5] != "-f" || gotArgs[7] != "-t" || gotArgs[8] != "example.azurecr.io/rl-src:dev" || gotArgs[9] != srcDir {
+	if len(gotArgs) != 12 ||
+		gotArgs[0] != "buildx" ||
+		gotArgs[1] != "build" ||
+		gotArgs[2] != "--platform" ||
+		gotArgs[3] != sourceImagePlatforms ||
+		gotArgs[4] != "--push" ||
+		gotArgs[5] != "--metadata-file" ||
+		gotArgs[7] != "-f" ||
+		gotArgs[9] != "-t" ||
+		gotArgs[10] != "example.azurecr.io/rl-src:dev" ||
+		gotArgs[11] != srcDir {
 		t.Fatalf("docker args = %q", gotArgs)
 	}
 
@@ -1221,6 +1614,143 @@ func TestBuildAndPushSourceImageInvokesDockerBuildx(t *testing.T) {
 	if _, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/workspace"); err == nil || !strings.Contains(err.Error(), "missing containerimage.digest") {
 		t.Fatalf("expected missing digest error, got %v", err)
 	}
+}
+
+func TestBuildAndPushSourceImageCrossArchitectureBuilderAndWorker(t *testing.T) {
+	tests := []struct {
+		name        string
+		builderArch string
+		workerArch  string
+	}{
+		{name: "arm64 builder targeting amd64 worker", builderArch: "linux/arm64", workerArch: "linux/amd64"},
+		{name: "amd64 builder targeting arm64 worker", builderArch: "linux/amd64", workerArch: "linux/arm64"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srcDir := t.TempDir()
+			wantDigest := "sha256:" + strings.Repeat("d", 64)
+			origDocker := runSourceImageDocker
+			t.Cleanup(func() { runSourceImageDocker = origDocker })
+			runSourceImageDocker = func(_ context.Context, _, _ io.Writer, args []string) error {
+				var platforms, metaPath, dockerfilePath string
+				for i := 0; i < len(args)-1; i++ {
+					switch args[i] {
+					case "--platform":
+						platforms = args[i+1]
+					case "--metadata-file":
+						metaPath = args[i+1]
+					case "-f":
+						dockerfilePath = args[i+1]
+					}
+				}
+				built := []string{tt.builderArch}
+				if platforms != "" {
+					built = strings.Split(platforms, ",")
+				}
+				if !slices.Contains(built, tt.workerArch) {
+					return fmt.Errorf("built platforms %v do not include worker architecture %s", built, tt.workerArch)
+				}
+				dfBytes, err := os.ReadFile(dockerfilePath)
+				if err != nil {
+					return err
+				}
+				df := string(dfBytes)
+				if !strings.Contains(df, "FROM --platform=$BUILDPLATFORM "+sourceImageBase+" AS stage") {
+					t.Fatalf("Dockerfile missing native build-platform stage:\n%s", df)
+				}
+				if !strings.Contains(df, "\nFROM "+sourceImageBase+"\nCOPY --from=stage /opt/rl /opt/rl\n") {
+					t.Fatalf("Dockerfile missing target-platform final stage:\n%s", df)
+				}
+				return os.WriteFile(metaPath, []byte(fmt.Sprintf(`{"containerimage.digest":%q}`+"\n", wantDigest)), 0o600)
+			}
+
+			var stderr bytes.Buffer
+			gotDigest, err := buildAndPushSourceImage(context.Background(), &stderr, srcDir, "example.azurecr.io/rl-src:dev", "/opt/rl")
+			if err != nil {
+				t.Fatalf("buildAndPushSourceImage: %v", err)
+			}
+			if gotDigest != wantDigest {
+				t.Fatalf("digest = %q, want %q", gotDigest, wantDigest)
+			}
+		})
+	}
+}
+
+func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.T) {
+	df, err := sourceImageDockerfile("/workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runLine string
+	for _, line := range strings.Split(df, "\n") {
+		if strings.HasPrefix(line, "RUN ") {
+			runLine = strings.TrimPrefix(line, "RUN ")
+			break
+		}
+	}
+	if runLine == "" {
+		t.Fatalf("Dockerfile missing RUN chmod instruction:\n%s", df)
+	}
+	var argv []string
+	if err := json.Unmarshal([]byte(runLine), &argv); err != nil {
+		t.Fatalf("parse RUN JSON exec form %q: %v", runLine, err)
+	}
+	if len(argv) != 5 || argv[0] != "/bin/sh" || argv[1] != "-c" || argv[4] != "/workspace" {
+		t.Fatalf("unexpected RUN argv = %q", argv)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	root := t.TempDir()
+	nestedDir := filepath.Join(root, "private")
+	if err := os.MkdirAll(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(root, "config.py")
+	if err := os.WriteFile(secretFile, []byte("x = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nestedFile := filepath.Join(nestedDir, "helper.py")
+	if err := os.WriteFile(nestedFile, []byte("y = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execFile := filepath.Join(root, "run.sh")
+	if err := os.WriteFile(execFile, []byte("#!/bin/sh\necho ok\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secretFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(execFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nestedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(argv[0], argv[1], argv[2], argv[3], root)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("chmod script failed: %v\noutput:\n%s", err, string(out))
+	}
+
+	checkMode := func(p string, wantPerm os.FileMode) {
+		t.Helper()
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != wantPerm {
+			t.Fatalf("%s mode = %04o, want %04o", p, got, wantPerm)
+		}
+	}
+	checkMode(nestedDir, 0o755)
+	checkMode(secretFile, 0o644)
+	checkMode(nestedFile, 0o644)
+	checkMode(execFile, 0o755)
 }
 
 func writeShmSizeConfig(t *testing.T, engine string, gpus int, shmSize string) string {

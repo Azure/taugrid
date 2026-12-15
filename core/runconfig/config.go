@@ -542,6 +542,12 @@ func (c Config) ValidateDirect() error {
 	if err := c.Run.Source.Validate(); err != nil {
 		return err
 	}
+	if err := validateSourceDirExcludes(c.Run.Source, c.Run.WorkingDirExcludes); err != nil {
+		return err
+	}
+	if err := c.Run.Source.ValidatePushTarget(firstNonEmpty(c.Runtime.Image, c.Run.Image, c.Image)); err != nil {
+		return err
+	}
 	if err := c.Runtime.ValidateEnvSecrets(); err != nil {
 		return err
 	}
@@ -639,11 +645,52 @@ func (s *Source) Validate() error {
 	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
 		return err
 	}
-	if strings.ContainsAny(sourcePath, " \t\r\n\\") {
-		return fmt.Errorf("run.source.path %q must not contain whitespace or backslashes", sourcePath)
+	if s.Dir != "" && strings.ContainsAny(sourcePath, " \t\r\n\\\x00") {
+		return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
 	}
 	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
 		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
+	}
+	return nil
+}
+
+func validateSourceDirExcludes(source *Source, excludes []string) error {
+	if source == nil || source.Dir == "" || len(excludes) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"run.source.dir cannot be combined with run.working_dir_excludes; " +
+			"run.working_dir_excludes applies only to Ray run.working_dir packaging; " +
+			"exclude files from local source image builds with a .dockerignore file in run.source.dir instead",
+	)
+}
+
+func (s *Source) ValidatePushTarget(runtimeImage string) error {
+	if s == nil || s.Dir == "" {
+		return nil
+	}
+	runtimeImage = strings.TrimSpace(runtimeImage)
+	if runtimeImage == "" {
+		return nil
+	}
+	srcNamed, err := reference.ParseNormalizedNamed(s.Image)
+	if err != nil {
+		return fmt.Errorf("run.source.image %q: %w", s.Image, err)
+	}
+	rtNamed, err := reference.ParseNormalizedNamed(runtimeImage)
+	if err != nil {
+		return nil
+	}
+	srcTagged, srcHasTag := reference.TagNameOnly(srcNamed).(reference.NamedTagged)
+	rtTagged, rtHasTag := reference.TagNameOnly(rtNamed).(reference.NamedTagged)
+	if srcHasTag && rtHasTag && srcTagged.Name() == rtTagged.Name() && srcTagged.Tag() == rtTagged.Tag() {
+		return fmt.Errorf(
+			"run.source.image %q targets the same image tag (%s:%s) as the Job runtime image %q; pushing the source image would overwrite the runtime image; use a dedicated source repository or tag",
+			s.Image,
+			srcTagged.Name(),
+			srcTagged.Tag(),
+			runtimeImage,
+		)
 	}
 	return nil
 }
@@ -1096,6 +1143,9 @@ func (c Config) ValidateExecution(engine string) error {
 		}
 		if strings.TrimSpace(c.Run.WorkingDir) != "" {
 			return fmt.Errorf("run.source and run.working_dir cannot be used together")
+		}
+		if err := validateSourceDirExcludes(c.Run.Source, c.Run.WorkingDirExcludes); err != nil {
+			return err
 		}
 		entrypoint := firstNonEmpty(c.Run.Entrypoint, c.Run.Script, c.Entrypoint, c.Script)
 		if err := c.Run.Source.ValidateEntrypoint(entrypoint); err != nil {

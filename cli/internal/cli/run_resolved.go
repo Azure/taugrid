@@ -116,12 +116,20 @@ func resolveDirectRunOptions(o unresolvedRunOptions) resolvedDirectRunOptions {
 	}
 }
 
+func cloneRunSource(in *runconfig.Source) *runconfig.Source {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
 func resolveRunJobOptions(o unresolvedRunOptions) resolvedRunJobOptions {
 	return resolvedRunJobOptions{
 		resolvedDirectRunOptions: resolveDirectRunOptions(o),
 		runProfile:               o.runProfile,
 		workingDir:               o.workingDir.jobContainerPath(),
-		source:                   o.source,
+		source:                   cloneRunSource(o.source),
 		volumeSpecs:              slices.Clone(o.volumeSpecs),
 		mountSpecs:               slices.Clone(o.mountSpecs),
 		imageAssets:              slices.Clone(o.imageAssets),

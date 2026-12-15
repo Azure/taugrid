@@ -27,6 +27,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/experiment"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -1662,5 +1663,184 @@ policy:
 	want := "profile(deferred=true) validate delete profile(deferred=true) profile(deferred=false) execute"
 	if got := strings.Join(calls, " "); got != want {
 		t.Fatalf("resume calls = %q, want %q", got, want)
+	}
+}
+
+func TestResumeSourceDirRegistryFailureDoesNotDeleteOldJob(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string) (string, error) {
+		return "", errors.New("registry unavailable")
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&targetOptions)
+	setAuthoritativeProfileCardinalityForTest(&targetOptions, 0, 1)
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	deleteCalls := 0
+	executeCalls := 0
+	err := runResumeCommand(
+		command,
+		"resume-source-fail",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-source-fail")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "registry unavailable") {
+		t.Fatalf("resume error = %v, want registry unavailable", err)
+	}
+	if deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("registry failure must not delete or submit: delete=%d execute=%d", deleteCalls, executeCalls)
+	}
+}
+
+func TestResumeSourceDirPreparesBeforeCleanupAndSubmitsValidatedDigest(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := "sha256:" + strings.Repeat("e", 64)
+	wantPinned := "example.azurecr.io/rl-src@" + wantDigest
+
+	var calls []string
+	buildCalls := 0
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(_ context.Context, _ io.Writer, buildDir, image, sourcePath string) (string, error) {
+		buildCalls++
+		calls = append(calls, "build")
+		if buildDir != srcDir || image != "example.azurecr.io/rl-src:dev" || sourcePath != "/opt/rl" {
+			t.Fatalf("builder args = (%q, %q, %q)", buildDir, image, sourcePath)
+		}
+		return wantDigest, nil
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&targetOptions)
+	setAuthoritativeProfileCardinalityForTest(&targetOptions, 0, 1)
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	var validatedSource, submittedSource *runconfig.Source
+	err := runResumeCommand(
+		command,
+		"resume-source-ok",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-source-ok")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				calls = append(calls, "permissions")
+				return nil
+			},
+			validateTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				calls = append(calls, "validate")
+				job := resolvedJobRequestForTest(target)
+				if job == nil {
+					t.Fatalf("expected job target, got %T", target)
+				}
+				validatedSource = cloneRunSource(job.Options.source)
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				calls = append(calls, "delete")
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				calls = append(calls, "execute")
+				job := resolvedJobRequestForTest(target)
+				if job == nil {
+					t.Fatalf("expected job target, got %T", target)
+				}
+				submittedSource = cloneRunSource(job.Options.source)
+				return nil
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("runResumeCommand: %v", err)
+	}
+	if buildCalls != 1 {
+		t.Fatalf("buildCalls = %d, want 1", buildCalls)
+	}
+	if got := strings.Join(calls, " "); got != "permissions build validate delete execute" {
+		t.Fatalf("resume call order = %q, want %q", got, "permissions build validate delete execute")
+	}
+	if validatedSource == nil || validatedSource.Dir != "" || validatedSource.Image != wantPinned || validatedSource.Path != "/opt/rl" {
+		t.Fatalf("validatedSource = %+v, want pinned %q at /opt/rl with empty dir", validatedSource, wantPinned)
+	}
+	if submittedSource == nil || submittedSource.Dir != "" || submittedSource.Image != wantPinned || submittedSource.Path != "/opt/rl" {
+		t.Fatalf("submittedSource = %+v, want pinned %q at /opt/rl with empty dir", submittedSource, wantPinned)
 	}
 }

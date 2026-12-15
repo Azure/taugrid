@@ -501,6 +501,11 @@ func TestSourceDirFailsClosed(t *testing.T) {
 			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/workspace\nRUN id"},
 			want: "whitespace",
 		},
+		{
+			name: "space in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/my project"},
+			want: "whitespace",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -508,6 +513,132 @@ func TestSourceDirFailsClosed(t *testing.T) {
 			err := cfg.ValidateDirect()
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("ValidateDirect error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPrebuiltSourcePreservesLiteralPathWithSpaces(t *testing.T) {
+	digest := strings.Repeat("d", 64)
+	cfg, err := parse([]byte(fmt.Sprintf(`name: prebuilt-space-path
+engine: job
+entrypoint: train.py
+run:
+  source:
+    image: example.azurecr.io/research-source@sha256:%s
+    path: /opt/my project
+`, digest)), "tau.yaml")
+	if err != nil {
+		t.Fatalf("prebuilt source with spaces in path should remain valid: %v", err)
+	}
+	if cfg.Run.Source == nil || cfg.Run.Source.Path != "/opt/my project" {
+		t.Fatalf("source = %+v, want path %q", cfg.Run.Source, "/opt/my project")
+	}
+	if err := cfg.ValidateExecution("job"); err != nil {
+		t.Fatalf("ValidateExecution(job): %v", err)
+	}
+}
+
+func TestSourceDirRejectsWorkingDirExcludes(t *testing.T) {
+	_, err := parse([]byte(`name: source-dir-excludes
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: ./src
+    image: example.azurecr.io/rl-src:dev
+  working_dir_excludes:
+    - ".venv"
+    - "data/**"
+`), "tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), ".dockerignore") {
+		t.Fatalf("parse error = %v, want .dockerignore guidance", err)
+	}
+
+	cfg := Config{
+		Entrypoint: "train.py",
+		Run: Run{
+			Source:             &Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: DefaultSourcePath},
+			WorkingDirExcludes: []string{"checkpoints"},
+		},
+	}
+	if err := cfg.ValidateExecution("job"); err == nil || !strings.Contains(err.Error(), ".dockerignore") {
+		t.Fatalf("ValidateExecution error = %v, want .dockerignore guidance", err)
+	}
+}
+
+func TestSourceDirRejectsRuntimeImageCollision(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	tests := []struct {
+		name         string
+		sourceImage  string
+		runtimeImage string
+		wantErr      bool
+	}{
+		{
+			name:         "exact tag match",
+			sourceImage:  "example.azurecr.io/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "implicit latest on source matches explicit latest on runtime",
+			sourceImage:  "example.azurecr.io/rl-app",
+			runtimeImage: "example.azurecr.io/rl-app:latest",
+			wantErr:      true,
+		},
+		{
+			name:         "explicit latest on source matches implicit latest on runtime",
+			sourceImage:  "example.azurecr.io/rl-app:latest",
+			runtimeImage: "example.azurecr.io/rl-app",
+			wantErr:      true,
+		},
+		{
+			name:         "implicit latest on both",
+			sourceImage:  "example.azurecr.io/rl-app",
+			runtimeImage: "example.azurecr.io/rl-app",
+			wantErr:      true,
+		},
+		{
+			name:         "docker hub canonical library match",
+			sourceImage:  "docker.io/library/python:latest",
+			runtimeImage: "python",
+			wantErr:      true,
+		},
+		{
+			name:         "tagged and digested runtime shares mutable tag",
+			sourceImage:  "example.azurecr.io/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev@sha256:" + digest,
+			wantErr:      true,
+		},
+		{
+			name:         "distinct tags in same repository allowed",
+			sourceImage:  "example.azurecr.io/rl-app:source",
+			runtimeImage: "example.azurecr.io/rl-app:train",
+			wantErr:      false,
+		},
+		{
+			name:         "digest-only runtime image in same repository allowed",
+			sourceImage:  "example.azurecr.io/rl-app:source",
+			runtimeImage: "example.azurecr.io/rl-app@sha256:" + digest,
+			wantErr:      false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Entrypoint: "train.py",
+				Runtime:    Runtime{Image: tt.runtimeImage},
+				Run: Run{
+					Source: &Source{Dir: "./src", Image: tt.sourceImage, Path: DefaultSourcePath},
+				},
+			}
+			err := cfg.ValidateDirect()
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "same image tag")) {
+				t.Fatalf("ValidateDirect error = %v, want image tag collision error", err)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("ValidateDirect unexpected error: %v", err)
 			}
 		})
 	}

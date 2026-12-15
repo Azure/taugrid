@@ -41,10 +41,11 @@ const (
 	directMetricsDoneFile               = "/var/run/tau/metrics-done"
 	clientDryRunSourceDigestPlaceholder = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	sourceImageBase                     = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+	sourceImagePlatforms                = "linux/amd64,linux/arm64"
 )
 
-var newRunJobKubeRunner = func(kubeContext string) kubeRawRunner {
-	return kube.New(kubeContext)
+var newRunJobKubeRunner = func(kubeContext string) runSubmissionCleanupRunner {
+	return newKubernetesRunSubmissionRunner(kube.New(kubeContext))
 }
 
 var runSourceImageDocker = func(ctx context.Context, stdout, stderr io.Writer, args []string) error {
@@ -54,18 +55,44 @@ var runSourceImageDocker = func(ctx context.Context, stdout, stderr io.Writer, a
 	return cmd.Run()
 }
 
+func sourceImageDockerfile(sourcePath string) (string, error) {
+	runArgs, err := json.Marshal([]string{
+		"/bin/sh",
+		"-c",
+		`find "$1" -type d -exec chmod a+rx {} + && find "$1" -type f -exec chmod a+r {} + && find "$1" -type f -perm -0100 -exec chmod a+x {} +`,
+		"tau-source-chmod",
+		sourcePath,
+	})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(
+		"FROM --platform=$BUILDPLATFORM %s AS stage\nCOPY . %s\nRUN %s\nFROM %s\nCOPY --from=stage %s %s\n",
+		sourceImageBase,
+		sourcePath,
+		string(runArgs),
+		sourceImageBase,
+		sourcePath,
+		sourcePath,
+	), nil
+}
+
 var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, image, sourcePath string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "tau-source-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp dir for run.source build: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
+	dockerfile, err := sourceImageDockerfile(sourcePath)
+	if err != nil {
+		return "", fmt.Errorf("render run.source Dockerfile: %w", err)
+	}
 	dockerfilePath := filepath.Join(tmpDir, "Dockerfile")
-	if err := os.WriteFile(dockerfilePath, []byte(fmt.Sprintf("FROM %s\nCOPY . %s\n", sourceImageBase, sourcePath)), 0o600); err != nil {
+	if err := os.WriteFile(dockerfilePath, []byte(dockerfile), 0o600); err != nil {
 		return "", fmt.Errorf("write run.source Dockerfile: %w", err)
 	}
 	metadataPath := filepath.Join(tmpDir, "metadata.json")
-	args := []string{"buildx", "build", "--push", "--metadata-file", metadataPath, "-f", dockerfilePath, "-t", image, dir}
+	args := []string{"buildx", "build", "--platform", sourceImagePlatforms, "--push", "--metadata-file", metadataPath, "-f", dockerfilePath, "-t", image, dir}
 	if err := runSourceImageDocker(ctx, stderr, stderr, args); err != nil {
 		return "", fmt.Errorf("build and push run.source image %q from %q: %w", image, dir, err)
 	}
@@ -86,6 +113,56 @@ var buildAndPushSourceImage = func(ctx context.Context, stderr io.Writer, dir, i
 	return digest, nil
 }
 
+func prepareRunJobSource(
+	ctx context.Context,
+	stderr io.Writer,
+	source *runconfig.Source,
+	runtimeImage string,
+	dryRun string,
+) (*runconfig.Source, error) {
+	if source == nil || source.Dir == "" {
+		return source, nil
+	}
+	if err := source.Validate(); err != nil {
+		return nil, err
+	}
+	if err := source.ValidatePushTarget(runtimeImage); err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(source.Dir); err != nil {
+		return nil, fmt.Errorf("run.source.dir: %w", err)
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("run.source.dir %q is not a directory", source.Dir)
+	}
+	sourcePath := firstNonEmpty(source.Path, runconfig.DefaultSourcePath)
+	digest := clientDryRunSourceDigestPlaceholder
+	if dryRun == "" {
+		var err error
+		digest, err = buildAndPushSourceImage(ctx, stderr, source.Dir, source.Image, sourcePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pinned, err := source.PinDigest(digest)
+	if err != nil {
+		return nil, err
+	}
+	return &runconfig.Source{Image: pinned, Path: sourcePath}, nil
+}
+
+func effectiveRunJobRuntimeImage(o unresolvedRunOptions) string {
+	if strings.TrimSpace(o.image) != "" {
+		return o.image
+	}
+	if o.selectedWorkloadProfile != nil && strings.TrimSpace(o.selectedWorkloadProfile.Render.Runtime.Image) != "" {
+		return o.selectedWorkloadProfile.Render.Runtime.Image
+	}
+	if o.directJobProfile != nil && strings.TrimSpace(o.directJobProfile.Runtime.Image) != "" {
+		return o.directJobProfile.Runtime.Image
+	}
+	return ""
+}
+
 func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest, error) {
 	if strings.TrimSpace(name) == "" {
 		return runJobRequest{}, fmt.Errorf("job runs require NAME")
@@ -99,6 +176,13 @@ func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest,
 				"It is delivered through Ray's runtime_env, so it applies to engine: rayjob only.\n" +
 				"Either switch to engine: rayjob to ship the project directory, or remove run.working_dir " +
 				"and keep the run to a single self-contained entrypoint.")
+	}
+	if options.source != nil && options.source.Dir != "" && len(options.workingDir.excludes) > 0 {
+		return runJobRequest{}, fmt.Errorf(
+			"run.source.dir cannot be combined with run.working_dir_excludes; " +
+				"run.working_dir_excludes applies only to Ray run.working_dir packaging; " +
+				"exclude files from local source image builds with a .dockerignore file in run.source.dir instead",
+		)
 	}
 	if options.output == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
 		options.output = defaultRunOutputPath(name)
@@ -295,9 +379,12 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	opts.GPUClass = runtopology.ResolveGPUClass(p, opts.GPUClass)
 	warnings = append(warnings, topoWarnings...)
 
-	var runner kubeRawRunner
+	var runner runSubmissionCleanupRunner
 	if o.dryRun != "client" {
 		runner = newRunJobKubeRunner(kubeContext)
+		if runner == nil {
+			return fmt.Errorf("run job Kubernetes runner is required")
+		}
 	}
 	allowImplicitAuto := false
 	resolveWarnings, err := resolveAccessibleQueueNamespace(ctx, runner, namespaceExplicit, &ns, &opts, o.dryRun, "jobs.batch", allowImplicitAuto)
@@ -353,25 +440,16 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 
 	if o.source != nil && o.source.Dir != "" {
-		if info, err := os.Stat(o.source.Dir); err != nil {
-			return fmt.Errorf("run.source.dir: %w", err)
-		} else if !info.IsDir() {
-			return fmt.Errorf("run.source.dir %q is not a directory", o.source.Dir)
+		if o.dryRun == "server" {
+			warnings = append(warnings, fmt.Sprintf("warning: --dry-run=server skipped building and pushing run.source.dir %q to %q and validated with a placeholder digest", o.source.Dir, o.source.Image))
 		}
-		sourcePath := firstNonEmpty(o.source.Path, runconfig.DefaultSourcePath)
-		digest := clientDryRunSourceDigestPlaceholder
-		if o.dryRun != "client" {
-			digest, err = buildAndPushSourceImage(ctx, stderr, o.source.Dir, o.source.Image, sourcePath)
-			if err != nil {
-				return err
-			}
-		}
-		pinned, err := o.source.PinDigest(digest)
+		pinnedSource, err := prepareRunJobSource(ctx, stderr, o.source, firstNonEmpty(o.image, p.Runtime.Image), o.dryRun)
 		if err != nil {
 			return err
 		}
-		o.source = &runconfig.Source{Image: pinned, Path: sourcePath}
-		opts.Source = o.source
+		o.source = pinnedSource
+		request.Options.source = pinnedSource
+		opts.Source = pinnedSource
 	}
 
 	payloadKey, payloadDigest, err := directJobPayloadAnnotation(o.script, o.source)
@@ -459,19 +537,8 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		_, err := stdout.Write(manifest)
 		return err
 	}
-	if runner == nil {
-		runner = newRunJobKubeRunner(kubeContext)
-	}
 	if o.nodes > 1 && o.dryRun == "" {
-		submissionRunner, ok := runner.(runSubmissionCleanupRunner)
-		if !ok {
-			kubeRunner, isKube := runner.(*kube.Runner)
-			if !isKube {
-				kubeRunner = kube.New(kubeContext)
-			}
-			submissionRunner = newKubernetesRunSubmissionRunner(kubeRunner)
-		}
-		if err := createMultiNodeRunJobManifest(ctx, submissionRunner, manifest, ns, request.Name, o.submissionID, stdout); err != nil {
+		if err := createMultiNodeRunJobManifest(ctx, runner, manifest, ns, request.Name, o.submissionID, stdout); err != nil {
 			return err
 		}
 	} else {

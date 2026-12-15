@@ -240,8 +240,7 @@ See: tau run explain-config`,
 				return err
 			}
 			if targetOptions.maxRetries > 0 && targetOptions.dryRun == "" {
-				retryDispatch := targetOptions
-				retryDispatch.namespace = target.namespace()
+				retryDispatch := retryDispatchOptions(targetOptions, target)
 				retryNS := retryDispatch.namespace
 				return retryLoop(cmd, retryLoopOptions{
 					name:           name,
@@ -278,6 +277,15 @@ See: tau run explain-config`,
 
 	cmd.AddCommand(newRunValidateCmd(), newRunSchemaCmd(), newRunExplainConfigCmd(), newRunGetCmd(), newRunListCmd(), newRunStatusCmd(), newRunLogsCmd(), newRunCancelCmd(), newRunResumeCmdWithConnectionFactory(connectionFactory), newRunHistoryCmd())
 	return cmd
+}
+
+func retryDispatchOptions(base unresolvedRunOptions, submitted resolvedRunTarget) unresolvedRunOptions {
+	retryDispatch := base
+	retryDispatch.namespace = submitted.namespace()
+	if job, ok := submitted.(*runJobRequest); ok && job.Options.source != nil {
+		retryDispatch.source = cloneRunSource(job.Options.source)
+	}
+	return retryDispatch
 }
 
 func resolveRunTarget(o unresolvedRunOptions, name string) (resolvedRunTarget, error) {

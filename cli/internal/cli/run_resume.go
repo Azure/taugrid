@@ -536,6 +536,30 @@ func runResumeCommand(
 	}
 
 	if dryRun == "" {
+		permissionsValidated := false
+		if targetOptions.source != nil && targetOptions.source.Dir != "" {
+			probeOptions := targetOptions
+			probeOptions.dryRun = "client"
+			if _, err := resolveRunTarget(probeOptions, name); err != nil {
+				return fmt.Errorf("resolving replacement workload for validation: %w", err)
+			}
+			if err := hooks.permissions(cmd.Context(), routing.KubeContext, routing.Namespace, name, snap); err != nil {
+				return fmt.Errorf("validating cleanup permissions before deleting old workload: %w", err)
+			}
+			permissionsValidated = true
+			pinnedSource, err := prepareRunJobSource(
+				cmd.Context(),
+				cmd.ErrOrStderr(),
+				targetOptions.source,
+				effectiveRunJobRuntimeImage(targetOptions),
+				"",
+			)
+			if err != nil {
+				return fmt.Errorf("preparing replacement source image before deleting old workload: %w", err)
+			}
+			targetOptions.source = pinnedSource
+			profileInput.source = cloneRunSource(pinnedSource)
+		}
 		preflightOptions := targetOptions
 		preflightOptions.dryRun = "client"
 		preflightTarget, err := resolveRunTarget(preflightOptions, name)
@@ -550,8 +574,10 @@ func runResumeCommand(
 		if err := hooks.validate(preflightParent, preflightTarget, captureCommand, targetOptions.experiment); err != nil {
 			return fmt.Errorf("validating replacement workload before deleting old workload: %w", err)
 		}
-		if err := hooks.permissions(cmd.Context(), routing.KubeContext, routing.Namespace, name, snap); err != nil {
-			return fmt.Errorf("validating cleanup permissions before deleting old workload: %w", err)
+		if !permissionsValidated {
+			if err := hooks.permissions(cmd.Context(), routing.KubeContext, routing.Namespace, name, snap); err != nil {
+				return fmt.Errorf("validating cleanup permissions before deleting old workload: %w", err)
+			}
 		}
 
 		fmt.Fprintf(w, "deleting failed workload %s/%s...\n", routing.Namespace, name)
