@@ -1078,11 +1078,245 @@ func TestRunExpandsGenerateNameForJobAndRayJobWithWorkspaceOutput(t *testing.T) 
 			if firstName == secondName {
 				t.Fatalf("two runs reused the same generated name %q", firstName)
 			}
-			if firstOutput != "/data/projects/ws/runs/"+firstName {
-				t.Fatalf("first workspace output = %q, want /data/projects/ws/runs/%s", firstOutput, firstName)
+			firstOutPattern := regexp.MustCompile(`^/data/projects/ws/runs/` + regexp.QuoteMeta(firstName) + `/\d{8}t\d{6}z-[0-9a-f]{24}$`)
+			secondOutPattern := regexp.MustCompile(`^/data/projects/ws/runs/` + regexp.QuoteMeta(secondName) + `/\d{8}t\d{6}z-[0-9a-f]{24}$`)
+			if !firstOutPattern.MatchString(firstOutput) {
+				t.Fatalf("first workspace output = %q, want match %s", firstOutput, firstOutPattern)
 			}
-			if secondOutput != "/data/projects/ws/runs/"+secondName {
-				t.Fatalf("second workspace output = %q, want /data/projects/ws/runs/%s", secondOutput, secondName)
+			if !secondOutPattern.MatchString(secondOutput) {
+				t.Fatalf("second workspace output = %q, want match %s", secondOutput, secondOutPattern)
+			}
+			if firstOutput == secondOutput {
+				t.Fatalf("two generated runs reused the same output directory %q", firstOutput)
+			}
+		})
+	}
+}
+
+func renderedManifestContainerEnvForTest(t *testing.T, obj map[string]any) map[string]string {
+	t.Helper()
+	spec := obj["spec"].(map[string]any)
+	var containers []any
+	if tpl, ok := spec["template"].(map[string]any); ok {
+		podSpec := tpl["spec"].(map[string]any)
+		containers = podSpec["containers"].([]any)
+	} else if raySpec, ok := spec["rayClusterSpec"].(map[string]any); ok {
+		headSpec := raySpec["headGroupSpec"].(map[string]any)
+		headTpl := headSpec["template"].(map[string]any)
+		podSpec := headTpl["spec"].(map[string]any)
+		containers = podSpec["containers"].([]any)
+	} else {
+		t.Fatalf("unsupported manifest spec for env extraction: %#v", spec)
+	}
+	container := containers[0].(map[string]any)
+	out := map[string]string{}
+	for _, rawEnv := range container["env"].([]any) {
+		item := rawEnv.(map[string]any)
+		name, _ := item["name"].(string)
+		value, _ := item["value"].(string)
+		out[name] = value
+	}
+	return out
+}
+
+func TestRunGenerateNameCollisionGetsDistinctOutputAndNsysProfileDirs(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevExpand := expandRunGenerateName
+	expandRunGenerateName = func(prefix string) (string, error) {
+		return prefix + "a1b2c3", nil
+	}
+	t.Cleanup(func() { expandRunGenerateName = prevExpand })
+
+	type renderedRun struct {
+		name         string
+		resultPath   string
+		profilerPath string
+		env          map[string]string
+	}
+	renderOnce := func(t *testing.T, configPath, outputRoot string) renderedRun {
+		t.Helper()
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", configPath, "--dry-run=client"})
+		baseFetcher := fetchRunWorkspace
+		fetchRunWorkspace = func(c *cobra.Command, kubeContext, systemNamespace, name string) (tauworkspace.Workspace, error) {
+			ws, err := baseFetcher(c, kubeContext, systemNamespace, name)
+			if err != nil {
+				return ws, err
+			}
+			ws.Spec.Defaults.OutputRoot = outputRoot
+			return ws, nil
+		}
+		var out, stderr bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&stderr)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("tau run dry-run failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var obj map[string]any
+		if err := yaml.Unmarshal(out.Bytes(), &obj); err != nil {
+			t.Fatalf("decode rendered manifest: %v\n%s", err, out.String())
+		}
+		meta := obj["metadata"].(map[string]any)
+		annotations := meta["annotations"].(map[string]any)
+		resultPath, _ := annotations[workloadmeta.AnnotationResultPath].(string)
+		profilerPath, _ := annotations[workloadmeta.AnnotationProfilerPath].(string)
+		return renderedRun{
+			name:         meta["name"].(string),
+			resultPath:   resultPath,
+			profilerPath: profilerPath,
+			env:          renderedManifestContainerEnvForTest(t, obj),
+		}
+	}
+
+	tests := []struct {
+		name           string
+		configYAML     string
+		outputRoot     string
+		wantPrefix     string
+		expectProfiler bool
+		expectExplicit string
+	}{
+		{
+			name:           "job nsys workspace output root",
+			outputRoot:     "/data/projects/ws/runs",
+			wantPrefix:     "/data/projects/ws/runs/puffer5-breakout-a1b2c3/",
+			expectProfiler: true,
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 1
+storage:
+  data_pvc: workspace-data
+profiler:
+  mode: nsys
+`,
+		},
+		{
+			name:           "job nsys default pvc output without workspace root",
+			outputRoot:     "",
+			wantPrefix:     "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/",
+			expectProfiler: true,
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 1
+storage:
+  data_pvc: workspace-data
+profiler:
+  mode: nsys
+`,
+		},
+		{
+			name:           "job nsys custom volume mount without workspace root",
+			outputRoot:     "",
+			wantPrefix:     "/mnt/out/puffer5-breakout-a1b2c3/",
+			expectProfiler: true,
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 1
+storage:
+  volumes:
+    - results=pvc:workspace-data
+  mounts:
+    - results:/mnt/out
+profiler:
+  mode: nsys
+`,
+		},
+		{
+			name:           "rayjob default pvc output without workspace root",
+			outputRoot:     "",
+			wantPrefix:     "/data/puffer5-breakout-a1b2c3/",
+			expectProfiler: false,
+			configYAML: `name: puffer5-breakout-
+engine: rayjob
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  workers: 1
+  gpus_per_worker: 0
+storage:
+  data_pvc: workspace-data
+`,
+		},
+		{
+			name:           "job explicit storage.output preserved",
+			outputRoot:     "/data/projects/ws/runs",
+			expectProfiler: true,
+			expectExplicit: "/data/projects/ws/runs/fixed-capture",
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 1
+storage:
+  data_pvc: workspace-data
+  output: /data/projects/ws/runs/fixed-capture
+profiler:
+  mode: nsys
+`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			configPath := filepath.Join(dir, strings.ReplaceAll(tt.name, " ", "_")+".yaml")
+			if err := os.WriteFile(configPath, []byte(tt.configYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			first := renderOnce(t, configPath, tt.outputRoot)
+			second := renderOnce(t, configPath, tt.outputRoot)
+			if first.name != "puffer5-breakout-a1b2c3" || second.name != "puffer5-breakout-a1b2c3" {
+				t.Fatalf("names = %q, %q; want colliding puffer5-breakout-a1b2c3", first.name, second.name)
+			}
+			if tt.expectExplicit != "" {
+				if first.resultPath != tt.expectExplicit || second.resultPath != tt.expectExplicit {
+					t.Fatalf("explicit outputs = %q, %q; want %q", first.resultPath, second.resultPath, tt.expectExplicit)
+				}
+				if first.profilerPath != tt.expectExplicit+"/profile" {
+					t.Fatalf("explicit profiler path = %q", first.profilerPath)
+				}
+				return
+			}
+			if !strings.HasPrefix(first.resultPath, tt.wantPrefix) || !strings.HasPrefix(second.resultPath, tt.wantPrefix) {
+				t.Fatalf("result paths = %q, %q; want prefix %q", first.resultPath, second.resultPath, tt.wantPrefix)
+			}
+			if first.resultPath == second.resultPath {
+				t.Fatalf("fresh runs with colliding 6-hex name reused output dir %q", first.resultPath)
+			}
+			if first.env["TAU_OUTPUT_DIR"] != first.resultPath || second.env["TAU_OUTPUT_DIR"] != second.resultPath {
+				t.Fatalf("TAU_OUTPUT_DIR = %q, %q; want %q, %q", first.env["TAU_OUTPUT_DIR"], second.env["TAU_OUTPUT_DIR"], first.resultPath, second.resultPath)
+			}
+			if tt.expectProfiler {
+				if first.profilerPath != first.resultPath+"/profile" || second.profilerPath != second.resultPath+"/profile" {
+					t.Fatalf("profiler paths = %q, %q; want %q/profile and %q/profile", first.profilerPath, second.profilerPath, first.resultPath, second.resultPath)
+				}
+				if first.profilerPath == second.profilerPath {
+					t.Fatalf("fresh runs reused profiler path %q", first.profilerPath)
+				}
+				if first.env["TAU_PROFILE_OUT_DIR"] != first.profilerPath || second.env["TAU_PROFILE_OUT_DIR"] != second.profilerPath {
+					t.Fatalf("TAU_PROFILE_OUT_DIR = %q, %q", first.env["TAU_PROFILE_OUT_DIR"], second.env["TAU_PROFILE_OUT_DIR"])
+				}
+				if first.env["TAU_PROFILE_OUT"] == second.env["TAU_PROFILE_OUT"] {
+					t.Fatalf("fresh runs collided on TAU_PROFILE_OUT %q", first.env["TAU_PROFILE_OUT"])
+				}
 			}
 		})
 	}
@@ -1093,29 +1327,168 @@ func TestRunRetryReusesExpandedGenerateName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	zeroGPUs := 0
-	options := defaultRunDispatchOptions()
-	options.engine = "job"
-	options.script = "train.py"
-	options.image = "python:3.12"
-	options.jobGPUs = &zeroGPUs
+	defaultOutName, err := runconfig.NewRunOutputDirName(expanded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-	initial, err := resolveRunTarget(options, expanded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	retry, err := resolveRunTarget(options, expanded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	initialJob := resolvedJobRequestForTest(initial)
-	retryJob := resolvedJobRequestForTest(retry)
-	if initialJob == nil || retryJob == nil {
-		t.Fatalf("expected job requests, got %#v and %#v", initial, retry)
-	}
-	if initialJob.Name != expanded || retryJob.Name != expanded {
-		t.Fatalf("names = %q and %q, want stable expanded name %q", initialJob.Name, retryJob.Name, expanded)
-	}
+	t.Run("job with data_pvc and nsys", func(t *testing.T) {
+		oneGPU := 1
+		options := defaultRunDispatchOptions()
+		options.engine = "job"
+		options.script = script
+		options.image = "python:3.12"
+		options.jobGPUs = &oneGPU
+		options.dataPVC = "workspace-data"
+		options.defaultOutputName = defaultOutName
+		options.profiler = "nsys"
+		options.dryRun = "client"
+		options.namespace = "research"
+		options.selectedWorkloadProfile = nil
+		attachAuthoritativeProfileForTest(&options)
+
+		initial, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		initialJob := resolvedJobRequestForTest(initial)
+		retryJob := resolvedJobRequestForTest(retry)
+		if initialJob == nil || retryJob == nil {
+			t.Fatalf("expected job requests, got %#v and %#v", initial, retry)
+		}
+		wantOut := defaultRunOutputPath(defaultOutName)
+		if initialJob.Name != expanded || retryJob.Name != expanded {
+			t.Fatalf("names = %q and %q, want stable expanded name %q", initialJob.Name, retryJob.Name, expanded)
+		}
+		if initialJob.Options.output != wantOut || retryJob.Options.output != wantOut {
+			t.Fatalf("outputs = %q and %q, want %q", initialJob.Options.output, retryJob.Options.output, wantOut)
+		}
+
+		var initialBuf, retryBuf, stderr bytes.Buffer
+		if err := executeRunJob(t.Context(), &initialBuf, &stderr, initialJob, "tau run"); err != nil {
+			t.Fatalf("initial render: %v", err)
+		}
+		if err := executeRunJob(t.Context(), &retryBuf, &stderr, retryJob, "tau run (retry 1/2)"); err != nil {
+			t.Fatalf("retry render: %v", err)
+		}
+		var initialObj, retryObj map[string]any
+		if err := yaml.Unmarshal(initialBuf.Bytes(), &initialObj); err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal(retryBuf.Bytes(), &retryObj); err != nil {
+			t.Fatal(err)
+		}
+		initialEnv := renderedManifestContainerEnvForTest(t, initialObj)
+		retryEnv := renderedManifestContainerEnvForTest(t, retryObj)
+		if initialEnv["TAU_OUTPUT_DIR"] != wantOut || retryEnv["TAU_OUTPUT_DIR"] != wantOut {
+			t.Fatalf("TAU_OUTPUT_DIR = %q and %q, want %q", initialEnv["TAU_OUTPUT_DIR"], retryEnv["TAU_OUTPUT_DIR"], wantOut)
+		}
+		if initialEnv["TAU_PROFILE_OUT"] != wantOut+"/profile/rank-0.nsys-rep" || retryEnv["TAU_PROFILE_OUT"] != initialEnv["TAU_PROFILE_OUT"] {
+			t.Fatalf("TAU_PROFILE_OUT = %q and %q, want %q", initialEnv["TAU_PROFILE_OUT"], retryEnv["TAU_PROFILE_OUT"], wantOut+"/profile/rank-0.nsys-rep")
+		}
+	})
+
+	t.Run("job with volumes and mounts", func(t *testing.T) {
+		oneGPU := 1
+		options := defaultRunDispatchOptions()
+		options.engine = "job"
+		options.script = script
+		options.image = "python:3.12"
+		options.jobGPUs = &oneGPU
+		options.volumeSpecs = []string{"results=pvc:workspace-data"}
+		options.mountSpecs = []string{"results:/mnt/out"}
+		options.defaultOutputName = defaultOutName
+		options.profiler = "nsys"
+		options.dryRun = "client"
+		options.namespace = "research"
+		options.selectedWorkloadProfile = nil
+		attachAuthoritativeProfileForTest(&options)
+
+		initial, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var initialBuf, retryBuf, stderr bytes.Buffer
+		if err := executeRunJob(t.Context(), &initialBuf, &stderr, resolvedJobRequestForTest(initial), "tau run"); err != nil {
+			t.Fatalf("initial render: %v", err)
+		}
+		if err := executeRunJob(t.Context(), &retryBuf, &stderr, resolvedJobRequestForTest(retry), "tau run (retry 1/2)"); err != nil {
+			t.Fatalf("retry render: %v", err)
+		}
+		var initialObj, retryObj map[string]any
+		if err := yaml.Unmarshal(initialBuf.Bytes(), &initialObj); err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal(retryBuf.Bytes(), &retryObj); err != nil {
+			t.Fatal(err)
+		}
+		wantOut := "/mnt/out/" + defaultOutName
+		initialEnv := renderedManifestContainerEnvForTest(t, initialObj)
+		retryEnv := renderedManifestContainerEnvForTest(t, retryObj)
+		if initialEnv["TAU_OUTPUT_DIR"] != wantOut || retryEnv["TAU_OUTPUT_DIR"] != wantOut {
+			t.Fatalf("TAU_OUTPUT_DIR = %q and %q, want %q", initialEnv["TAU_OUTPUT_DIR"], retryEnv["TAU_OUTPUT_DIR"], wantOut)
+		}
+		if initialEnv["TAU_PROFILE_OUT"] != wantOut+"/profile/rank-0.nsys-rep" || retryEnv["TAU_PROFILE_OUT"] != initialEnv["TAU_PROFILE_OUT"] {
+			t.Fatalf("TAU_PROFILE_OUT = %q and %q", initialEnv["TAU_PROFILE_OUT"], retryEnv["TAU_PROFILE_OUT"])
+		}
+	})
+
+	t.Run("rayjob with data_pvc", func(t *testing.T) {
+		options := defaultRunDispatchOptions()
+		options.engine = "rayjob"
+		options.script = script
+		options.image = "python:3.12"
+		options.workers = 1
+		options.gpusPerWorker = 0
+		options.dataPVC = "workspace-data"
+		options.defaultOutputName = defaultOutName
+		options.dryRun = "client"
+		options.namespace = "research"
+		options.selectedWorkloadProfile = nil
+		attachAuthoritativeProfileForTest(&options)
+
+		initial, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry, err := resolveRunTarget(options, expanded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var initialBuf, retryBuf, stderr bytes.Buffer
+		if err := executeRunRayJob(t.Context(), &initialBuf, &stderr, resolvedRayJobRequestForTest(initial), "tau run"); err != nil {
+			t.Fatalf("initial render: %v", err)
+		}
+		if err := executeRunRayJob(t.Context(), &retryBuf, &stderr, resolvedRayJobRequestForTest(retry), "tau run (retry 1/2)"); err != nil {
+			t.Fatalf("retry render: %v", err)
+		}
+		var initialObj, retryObj map[string]any
+		if err := yaml.Unmarshal(initialBuf.Bytes(), &initialObj); err != nil {
+			t.Fatal(err)
+		}
+		if err := yaml.Unmarshal(retryBuf.Bytes(), &retryObj); err != nil {
+			t.Fatal(err)
+		}
+		wantOut := "/data/" + defaultOutName
+		initialAnn := initialObj["metadata"].(map[string]any)["annotations"].(map[string]any)
+		retryAnn := retryObj["metadata"].(map[string]any)["annotations"].(map[string]any)
+		if initialAnn[workloadmeta.AnnotationResultPath] != wantOut || retryAnn[workloadmeta.AnnotationResultPath] != wantOut {
+			t.Fatalf("result paths = %q and %q, want %q", initialAnn[workloadmeta.AnnotationResultPath], retryAnn[workloadmeta.AnnotationResultPath], wantOut)
+		}
+	})
 }
 
 func TestRunNameCollisionErrorSuggestsTrailingHyphen(t *testing.T) {

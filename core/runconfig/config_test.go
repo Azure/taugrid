@@ -135,6 +135,19 @@ func TestValidateRunName(t *testing.T) {
 	}
 }
 
+func TestIsGenerateName(t *testing.T) {
+	for _, value := range []string{"", "-", "puffer5-breakout", "train.v1"} {
+		if IsGenerateName(value) {
+			t.Fatalf("IsGenerateName(%q) = true, want false", value)
+		}
+	}
+	for _, value := range []string{"a-", "puffer5-breakout-", "train.v1-"} {
+		if !IsGenerateName(value) {
+			t.Fatalf("IsGenerateName(%q) = false, want true", value)
+		}
+	}
+}
+
 func TestExpandGenerateName(t *testing.T) {
 	for _, unchanged := range []string{"", "-", "puffer5-breakout", "train.v1"} {
 		got, err := ExpandGenerateName(unchanged)
@@ -165,6 +178,39 @@ func TestExpandGenerateName(t *testing.T) {
 	}
 	if first == second {
 		t.Fatalf("consecutive ExpandGenerateName calls collided: %q", first)
+	}
+}
+
+func TestNewRunOutputDirName(t *testing.T) {
+	empty, err := NewRunOutputDirName("   ")
+	if err != nil {
+		t.Fatalf("NewRunOutputDirName empty: %v", err)
+	}
+	if empty != "" {
+		t.Fatalf("NewRunOutputDirName empty = %q, want empty", empty)
+	}
+
+	prevNow := runOutputNow
+	fixedNow := time.Date(2026, 12, 14, 15, 30, 45, 0, time.UTC)
+	runOutputNow = func() time.Time { return fixedNow }
+	t.Cleanup(func() { runOutputNow = prevNow })
+
+	pattern := regexp.MustCompile(`^puffer5-breakout-a1b2c3/20261214t153045z-[0-9a-f]{24}$`)
+	first, err := NewRunOutputDirName("puffer5-breakout-a1b2c3")
+	if err != nil {
+		t.Fatalf("NewRunOutputDirName first: %v", err)
+	}
+	second, err := NewRunOutputDirName("puffer5-breakout-a1b2c3")
+	if err != nil {
+		t.Fatalf("NewRunOutputDirName second: %v", err)
+	}
+	for _, got := range []string{first, second} {
+		if !pattern.MatchString(got) {
+			t.Fatalf("output dir name %q does not match %s", got, pattern)
+		}
+	}
+	if first == second {
+		t.Fatalf("consecutive NewRunOutputDirName calls for the same run name collided: %q", first)
 	}
 }
 

@@ -151,7 +151,11 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 	if o.submissionID != "" {
 		annotations[workloadmeta.AnnotationSubmissionID] = o.submissionID
 	}
-	resultAnnotations, outputDir, outputWritable, err := buildPrimaryPVCOutputAnnotations(name, o.output, dataPVC)
+	resultAnnotations, outputDir, outputWritable, err := buildPrimaryPVCOutputAnnotations(
+		firstNonEmpty(o.defaultOutputName, name),
+		o.output,
+		dataPVC,
+	)
 	if err != nil {
 		return err
 	}

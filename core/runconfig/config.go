@@ -163,7 +163,7 @@ func ValidateRunName(value, engine string, nodes int) error {
 		return err
 	}
 	candidate := value
-	if len(value) >= 2 && strings.HasSuffix(value, "-") {
+	if IsGenerateName(value) {
 		candidate = value + "000000"
 	}
 	switch normalizedEngine {
@@ -194,15 +194,36 @@ func ValidateRunName(value, engine string, nodes int) error {
 	return nil
 }
 
+var (
+	generateNameRandReader io.Reader        = cryptorand.Reader
+	runOutputNow           func() time.Time = time.Now
+)
+
+func IsGenerateName(name string) bool {
+	return len(name) >= 2 && strings.HasSuffix(name, "-")
+}
+
 func ExpandGenerateName(name string) (string, error) {
-	if len(name) < 2 || !strings.HasSuffix(name, "-") {
+	if !IsGenerateName(name) {
 		return name, nil
 	}
 	var suffix [3]byte
-	if _, err := cryptorand.Read(suffix[:]); err != nil {
+	if _, err := io.ReadFull(generateNameRandReader, suffix[:]); err != nil {
 		return "", fmt.Errorf("generate run name suffix: %w", err)
 	}
 	return name + hex.EncodeToString(suffix[:]), nil
+}
+
+func NewRunOutputDirName(runName string) (string, error) {
+	runName = strings.TrimSpace(runName)
+	if runName == "" {
+		return "", nil
+	}
+	var nonce [12]byte
+	if _, err := io.ReadFull(generateNameRandReader, nonce[:]); err != nil {
+		return "", fmt.Errorf("generate run output directory suffix: %w", err)
+	}
+	return path.Join(runName, runOutputNow().UTC().Format("20060102t150405z")+"-"+hex.EncodeToString(nonce[:])), nil
 }
 
 const SecurityModeRestricted = "restricted"

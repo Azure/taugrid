@@ -29,6 +29,7 @@ import (
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
+	"gopkg.in/yaml.v3"
 )
 
 func failedJobSnapshot(name string) status.Snapshot {
@@ -1662,5 +1663,249 @@ policy:
 	want := "profile(deferred=true) validate delete profile(deferred=true) profile(deferred=false) execute"
 	if got := strings.Join(calls, " "); got != want {
 		t.Fatalf("resume calls = %q, want %q", got, want)
+	}
+}
+
+func TestResumeReusesRecordedOutputDirectoryForGeneratedName(t *testing.T) {
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 1
+runtime:
+  image: python:3.12
+storage:
+  data_pvc: workspace-data
+profiler:
+  mode: nsys
+policy:
+  profile: test-routing
+  workspace: sample
+`)
+	recordedOutput := "/data/workspaces/sample/puffer5-breakout-a1b2c3/20261214t153045z-0123456789abcdef01234567"
+	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+		Workspace:   "sample",
+		ContextName: "catalog-context",
+		Namespace:   "catalog-namespace",
+	}}
+	currentWorkspace := readyWorkspace()
+	currentWorkspace.Spec.Queue = "jobqueue"
+	currentWorkspace.Spec.Target.Namespace = "catalog-namespace"
+	currentWorkspace.Spec.Defaults.OutputRoot = "/data/workspaces/sample"
+	currentWorkspace.Status.Target.ResolvedNamespace = "catalog-namespace"
+	currentWorkspace.Status.Queue.LocalQueue = "tau-ws-sample"
+	currentWorkspace.Status.Queue.ClusterQueue = "legacy-cq"
+	resolvedProfile := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, 11)
+	resolvedProfile.Name = "test-routing"
+	resolvedProfile.Applicability.Namespaces = []string{"catalog-namespace"}
+	resolvedProfile.Applicability.Teams = nil
+	resolvedProfile.Applicability.Lanes = nil
+	resolvedProfile.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "catalog-namespace", Name: "jobqueue", ClusterQueue: "legacy-cq",
+	}}
+
+	var resumedJob *runJobRequest
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return ensurer },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationResultPath: recordedOutput,
+					workloadmeta.AnnotationResultPVC:  "workspace-data",
+				}
+				return snapshot, nil
+			},
+			fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+				return currentWorkspace, nil
+			},
+			resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+				return selectRunWorkloadProfile(
+					ctx,
+					options,
+					testRunProviderForResolved(t, 11, resolvedProfile),
+				)
+			},
+			validateTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil || job.Options.output != recordedOutput {
+					t.Fatalf("preflight target output = %#v, want %q", target, recordedOutput)
+				}
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				resumedJob = resolvedJobRequestForTest(target)
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "puffer5-breakout-a1b2c3", "--config", config})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if resumedJob == nil {
+		t.Fatal("resume did not execute a Job target")
+	}
+	if resumedJob.Name != "puffer5-breakout-a1b2c3" {
+		t.Fatalf("resumed Job name = %q, want puffer5-breakout-a1b2c3", resumedJob.Name)
+	}
+	if resumedJob.Options.output != recordedOutput {
+		t.Fatalf("resumed Job output = %q, want %q", resumedJob.Options.output, recordedOutput)
+	}
+	dryRunJob := *resumedJob
+	dryRunJob.Options.dryRun = "client"
+	var rendered, stderr bytes.Buffer
+	if err := executeRunJob(t.Context(), &rendered, &stderr, &dryRunJob, "tau run resume puffer5-breakout-a1b2c3 --config tau.yaml"); err != nil {
+		t.Fatalf("render resumed Job: %v", err)
+	}
+	var obj map[string]any
+	if err := yaml.Unmarshal(rendered.Bytes(), &obj); err != nil {
+		t.Fatalf("decode rendered resumed manifest: %v", err)
+	}
+	annotations := obj["metadata"].(map[string]any)["annotations"].(map[string]any)
+	if annotations[workloadmeta.AnnotationResultPath] != recordedOutput {
+		t.Fatalf("resumed result-path = %v, want %q", annotations[workloadmeta.AnnotationResultPath], recordedOutput)
+	}
+	if annotations[workloadmeta.AnnotationProfilerPath] != recordedOutput+"/profile" {
+		t.Fatalf("resumed profiler-path = %v, want %q", annotations[workloadmeta.AnnotationProfilerPath], recordedOutput+"/profile")
+	}
+	env := renderedManifestContainerEnvForTest(t, obj)
+	if env["TAU_OUTPUT_DIR"] != recordedOutput {
+		t.Fatalf("TAU_OUTPUT_DIR = %q, want %q", env["TAU_OUTPUT_DIR"], recordedOutput)
+	}
+	if env["TAU_PROFILE_OUT_DIR"] != recordedOutput+"/profile" {
+		t.Fatalf("TAU_PROFILE_OUT_DIR = %q, want %q", env["TAU_PROFILE_OUT_DIR"], recordedOutput+"/profile")
+	}
+	if env["TAU_PROFILE_OUT"] != recordedOutput+"/profile/rank-0.nsys-rep" {
+		t.Fatalf("TAU_PROFILE_OUT = %q, want %q", env["TAU_PROFILE_OUT"], recordedOutput+"/profile/rank-0.nsys-rep")
+	}
+}
+
+func TestResumeReusesRecordedOutputDirectoryWithoutWorkspace(t *testing.T) {
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  data_pvc: workspace-data
+policy:
+  profile: test-routing
+`)
+	recordedOutput := "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/20261214t153045z-0123456789abcdef01234567"
+	var gotOutput string
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationResultPath: recordedOutput,
+					workloadmeta.AnnotationResultPVC:  "workspace-data",
+				}
+				return snapshot, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil {
+					t.Fatalf("expected job target, got %#v", target)
+				}
+				gotOutput = job.Options.output
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "puffer5-breakout-a1b2c3", "--config", config, "-n", "research"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if gotOutput != recordedOutput {
+		t.Fatalf("resumed output without workspace = %q, want %q", gotOutput, recordedOutput)
+	}
+}
+
+func TestResumePreservesExplicitStorageOutputOverRecordedResultPath(t *testing.T) {
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  data_pvc: workspace-data
+  output: /data/explicit-resume-output
+policy:
+  profile: test-routing
+`)
+	var gotOutput string
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationResultPath: "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/20261214t153045z-0123456789abcdef01234567",
+					workloadmeta.AnnotationResultPVC:  "workspace-data",
+				}
+				return snapshot, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil {
+					t.Fatalf("expected job target, got %#v", target)
+				}
+				gotOutput = job.Options.output
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "puffer5-breakout-a1b2c3", "--config", config, "-n", "research"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if gotOutput != "/data/explicit-resume-output" {
+		t.Fatalf("explicit resumed output = %q, want /data/explicit-resume-output", gotOutput)
 	}
 }

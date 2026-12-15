@@ -53,7 +53,7 @@ func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest,
 				"and keep the run to a single self-contained entrypoint.")
 	}
 	if options.output == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
-		options.output = defaultRunOutputPath(name)
+		options.output = defaultRunOutputPath(firstNonEmpty(options.defaultOutputName, name))
 	}
 	if options.metricsOffloadEnabled && strings.TrimSpace(options.metricsSessionID) == "" {
 		sessionID, err := newMetricsSessionID()
@@ -155,7 +155,13 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if err != nil {
 		return err
 	}
-	annotations, outputDir, outputWritable, err := buildRunJobOutputAnnotations(request.Name, o.output, pvcMount, volumes, volumeMounts)
+	annotations, outputDir, outputWritable, err := buildRunJobOutputAnnotations(
+		firstNonEmpty(o.defaultOutputName, request.Name),
+		o.output,
+		pvcMount,
+		volumes,
+		volumeMounts,
+	)
 	if err != nil {
 		return err
 	}

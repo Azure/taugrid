@@ -492,6 +492,12 @@ func runResumeCommand(
 	targetOptions.env = append(filtered, "TAU_RESUME_FROM="+plan.CheckpointDir)
 	targetOptions.nameFromConfig = true
 
+	if strings.TrimSpace(targetOptions.output) == "" && workspaceCanSetOutput(targetOptions) && workspaceHasDurableOutputMount(targetOptions) {
+		if previousOutput := strings.TrimSpace(snap.Annotations[workloadmeta.AnnotationResultPath]); previousOutput != "" {
+			targetOptions.output = previousOutput
+		}
+	}
+
 	if targetOptions.workspace != "" {
 		currentWorkspace, err := hooks.workspace(cmd, routing.KubeContext, targetOptions.workspace)
 		if err != nil {
