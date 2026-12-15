@@ -598,6 +598,75 @@ func TestValidateSelectionExplainsCPUResourceFlavorReadDenial(t *testing.T) {
 	}
 }
 
+func TestValidateSelectionFiltersCPUTopologyFlavorsByPodConstraints(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "shared-queue", "-o", "json"): localQueueObject("shared-queue", "shared-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "shared-cq", "-o", "json"): `{
+				"metadata":{"name":"shared-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"gpu-tas","resources":[{"name":"cpu","nominalQuota":"100"},{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+				]}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "gpu-tas", "-o", "json"): `{
+				"metadata":{"name":"gpu-tas"},
+				"spec":{
+					"nodeLabels":{"agentpool":"gpu"},
+					"nodeTaints":[{"key":"sku","value":"gpu","effect":"NoSchedule"}],
+					"topologyName":"default-node-topology"
+				}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"): `{
+				"metadata":{"name":"cpu-plain"},
+				"spec":{"nodeLabels":{"agentpool":"cpu"}}
+			}`,
+		},
+		errors: map[string]error{},
+	}
+
+	// Conflicting nodeSelector rejects gpu-tas even when tolerations match.
+	_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:       "workspace",
+		QueueName:       "shared-queue",
+		TopologyRequest: true,
+		CPURequest:      true,
+		NodeSelector:    map[string]string{"agentpool": "cpu"},
+		PodTolerations: [][]kueueapi.Toleration{{
+			{Key: "sku", Operator: "Equal", Value: "gpu", Effect: "NoSchedule"},
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "do not support TopologyAwareScheduling") {
+		t.Fatalf("expected conflicting nodeSelector flavor rejection, got %v", err)
+	}
+
+	// Untolerated taint rejects gpu-tas even when nodeSelector does not conflict.
+	_, err = ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:       "workspace",
+		QueueName:       "shared-queue",
+		TopologyRequest: true,
+		CPURequest:      true,
+		PodTolerations:  [][]kueueapi.Toleration{{}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "do not support TopologyAwareScheduling") {
+		t.Fatalf("expected untolerated flavor rejection, got %v", err)
+	}
+
+	// Compatible selector and toleration accept gpu-tas.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:       "workspace",
+		QueueName:       "shared-queue",
+		TopologyRequest: true,
+		CPURequest:      true,
+		NodeSelector:    map[string]string{"agentpool": "gpu"},
+		PodTolerations: [][]kueueapi.Toleration{{
+			{Key: "sku", Operator: "Equal", Value: "gpu", Effect: "NoSchedule"},
+		}},
+	}); err != nil {
+		t.Fatalf("expected compatible TAS flavor to be accepted, got %v", err)
+	}
+}
+
 func TestValidateSelectionAcceptsTopologyCapableWorkspaceQueue(t *testing.T) {
 	runner := &validationFakeRunner{
 		outputs: map[string]string{

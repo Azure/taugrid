@@ -647,6 +647,12 @@ func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueap
 			unreadable = append(unreadable, fmt.Sprintf("%s (%s)", name, err))
 			continue
 		}
+		if !resourceFlavorMatchesNodeSelector(rf, target.NodeSelector) {
+			continue
+		}
+		if !resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
+			continue
+		}
 		if strings.TrimSpace(rf.Spec.TopologyName) != "" {
 			topologyFlavors = append(topologyFlavors, name)
 		}
@@ -662,7 +668,7 @@ func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueap
 		return nil
 	}
 	return fmt.Errorf(
-		"CPU workload sets policy.topology, but CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
+		"CPU workload sets policy.topology, but compatible CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
 		target.ClusterQueue,
 	)
 }

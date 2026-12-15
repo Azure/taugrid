@@ -343,6 +343,112 @@ spec:
 	}
 }
 
+func TestValidateRenderedQueueRejectsCPUTopologyWhenOnlyConflictingFlavorHasTAS(t *testing.T) {
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "shared-queue", "-o", "json"): `{"metadata":{"name":"shared-queue"},"spec":{"clusterQueue":"shared-cq"}}`,
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "shared-cq", "-o", "json"): `{
+				"metadata":{"name":"shared-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"gpu-tas","resources":[{"name":"cpu","nominalQuota":"100"},{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "gpu-tas", "-o", "json"):   `{"metadata":{"name":"gpu-tas"},"spec":{"nodeLabels":{"agentpool":"gpu"},"topologyName":"default-node-topology"}}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"): `{"metadata":{"name":"cpu-plain"},"spec":{"nodeLabels":{"agentpool":"cpu"}}}`,
+		},
+		errors: map[string]error{},
+	}
+	manifest := []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: shared-queue
+spec:
+  template:
+    metadata:
+      annotations:
+        kueue.x-k8s.io/podset-unconstrained-topology: "true"
+    spec:
+      nodeSelector:
+        agentpool: cpu
+      containers:
+      - resources:
+          requests:
+            cpu: "1"
+`)
+
+	err := validateRenderedQueue(context.Background(), runner, "workspace", manifest, jobrender.Options{}, queueValidationPolicy{})
+	if err == nil || !strings.Contains(err.Error(), "CPU workload sets policy.topology") ||
+		!strings.Contains(err.Error(), "do not support TopologyAwareScheduling") {
+		t.Fatalf("expected conflicting GPU TAS flavor to be filtered out, got %v", err)
+	}
+}
+
+func TestValidateRenderedQueueFiltersCPUTopologyFlavorsByTolerations(t *testing.T) {
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "shared-queue", "-o", "json"): `{"metadata":{"name":"shared-queue"},"spec":{"clusterQueue":"shared-cq"}}`,
+			fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "shared-cq", "-o", "json"): `{
+				"metadata":{"name":"shared-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"tainted-tas","resources":[{"name":"cpu","nominalQuota":"100"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+				]}]}
+			}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "tainted-tas", "-o", "json"): `{"metadata":{"name":"tainted-tas"},"spec":{"nodeTaints":[{"key":"sku","value":"gpu","effect":"NoSchedule"}],"topologyName":"default-node-topology"}}`,
+			fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"):   `{"metadata":{"name":"cpu-plain"},"spec":{}}`,
+		},
+		errors: map[string]error{},
+	}
+	untolerated := []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: shared-queue
+spec:
+  template:
+    metadata:
+      annotations:
+        kueue.x-k8s.io/podset-unconstrained-topology: "true"
+    spec:
+      containers:
+      - resources:
+          requests:
+            cpu: "1"
+`)
+	err := validateRenderedQueue(context.Background(), runner, "workspace", untolerated, jobrender.Options{}, queueValidationPolicy{})
+	if err == nil || !strings.Contains(err.Error(), "CPU workload sets policy.topology") ||
+		!strings.Contains(err.Error(), "do not support TopologyAwareScheduling") {
+		t.Fatalf("expected untolerated TAS flavor to be filtered out, got %v", err)
+	}
+
+	tolerated := []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: shared-queue
+spec:
+  template:
+    metadata:
+      annotations:
+        kueue.x-k8s.io/podset-unconstrained-topology: "true"
+    spec:
+      tolerations:
+      - key: sku
+        operator: Equal
+        value: gpu
+        effect: NoSchedule
+      containers:
+      - resources:
+          requests:
+            cpu: "1"
+`)
+	if err := validateRenderedQueue(context.Background(), runner, "workspace", tolerated, jobrender.Options{}, queueValidationPolicy{}); err != nil {
+		t.Fatalf("expected tolerated TAS flavor to pass, got %v", err)
+	}
+}
+
 func TestRenderedQueueContractIgnoresTopologyOutsideGPUPodTemplate(t *testing.T) {
 	manifest := []byte(`apiVersion: ray.io/v1
 kind: RayJob

@@ -353,11 +353,15 @@ func prepareGeneratedQueueTopology(
 func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(manifest))
 	var out renderedQueueContract
+	var gpuSelectors []map[string]string
+	var cpuSelectors []map[string]string
+	var gpuTolerations [][]kueueapi.Toleration
+	var cpuTolerations [][]kueueapi.Toleration
 	for {
 		var obj map[string]any
 		err := dec.Decode(&obj)
 		if errors.Is(err, io.EOF) {
-			return out, nil
+			break
 		}
 		if err != nil {
 			return renderedQueueContract{}, fmt.Errorf("parse rendered manifest for queue validation: %w", err)
@@ -379,15 +383,10 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 			}
 			out.GPUResourceName = resourceName
 		}
-		var selectors []map[string]string
-		collectRenderedGPUNodeSelectors(obj, &selectors)
-		for _, selector := range selectors {
-			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
-			if err != nil {
-				return renderedQueueContract{}, fmt.Errorf("rendered GPU pod selectors: %w", err)
-			}
-		}
-		collectRenderedGPUTolerations(obj, &out.PodTolerations)
+		collectRenderedGPUNodeSelectors(obj, &gpuSelectors)
+		collectRenderedGPUTolerations(obj, &gpuTolerations)
+		collectRenderedCPUNodeSelectors(obj, &cpuSelectors)
+		collectRenderedCPUTolerations(obj, &cpuTolerations)
 
 		meta, _ := obj["metadata"].(map[string]any)
 		labels, _ := meta["labels"].(map[string]any)
@@ -409,6 +408,26 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedGPUCount(obj))
 		}
 	}
+	if out.GPUCount > 0 {
+		for _, selector := range gpuSelectors {
+			var err error
+			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
+			if err != nil {
+				return renderedQueueContract{}, fmt.Errorf("rendered GPU pod selectors: %w", err)
+			}
+		}
+		out.PodTolerations = gpuTolerations
+	} else if out.CPURequest {
+		for _, selector := range cpuSelectors {
+			var err error
+			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
+			if err != nil {
+				return renderedQueueContract{}, fmt.Errorf("rendered CPU pod selectors: %w", err)
+			}
+		}
+		out.PodTolerations = cpuTolerations
+	}
+	return out, nil
 }
 
 func renderedGPUObjectsRequestTopology(value any) bool {
@@ -452,8 +471,11 @@ func renderedPodTemplateRequestsTopology(value map[string]any) bool {
 }
 
 func renderedDirectPodRequestsCompute(spec map[string]any) bool {
-	return collectRenderedDirectPodGPUCount(spec) > 0 ||
-		renderedResourceRequested(spec["containers"], "cpu") ||
+	return collectRenderedDirectPodGPUCount(spec) > 0 || renderedDirectPodRequestsCPU(spec)
+}
+
+func renderedDirectPodRequestsCPU(spec map[string]any) bool {
+	return renderedResourceRequested(spec["containers"], "cpu") ||
 		renderedResourceRequested(spec["initContainers"], "cpu")
 }
 
@@ -608,6 +630,42 @@ func collectRenderedGPUTolerations(value any, podTolerations *[][]kueueapi.Toler
 	case []any:
 		for _, child := range typed {
 			collectRenderedGPUTolerations(child, podTolerations)
+		}
+	}
+}
+
+func collectRenderedCPUNodeSelectors(v any, selectors *[]map[string]string) {
+	switch x := v.(type) {
+	case map[string]any:
+		if rawSelector, ok := x["nodeSelector"].(map[string]any); ok && renderedDirectPodRequestsCPU(x) {
+			selector := make(map[string]string, len(rawSelector))
+			for key, value := range rawSelector {
+				selector[key] = fmt.Sprint(value)
+			}
+			*selectors = append(*selectors, selector)
+		}
+		for _, child := range x {
+			collectRenderedCPUNodeSelectors(child, selectors)
+		}
+	case []any:
+		for _, child := range x {
+			collectRenderedCPUNodeSelectors(child, selectors)
+		}
+	}
+}
+
+func collectRenderedCPUTolerations(value any, podTolerations *[][]kueueapi.Toleration) {
+	switch typed := value.(type) {
+	case map[string]any:
+		if spec, ok := typed["spec"].(map[string]any); ok && renderedDirectPodRequestsCPU(spec) {
+			*podTolerations = append(*podTolerations, renderedTolerations(spec["tolerations"]))
+		}
+		for _, child := range typed {
+			collectRenderedCPUTolerations(child, podTolerations)
+		}
+	case []any:
+		for _, child := range typed {
+			collectRenderedCPUTolerations(child, podTolerations)
 		}
 	}
 }
