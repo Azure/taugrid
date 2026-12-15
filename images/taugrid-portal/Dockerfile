@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci ${NPM_CONFIG_REGISTRY:+--registr
 COPY portal/frontend ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:f78c35d2542775f880e697932f195e3ce4689bbb5e35562e2901b903532b11e2 AS builder
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:42dd2305459cb81b280e8948ee529446bc331023be00904f5c1f1c71d44f4f52 AS builder
 
 ENV GOTOOLCHAIN=go1.27.5 \
     MS_GOTOOLCHAIN_ALLOW_NON_LOCAL=1
