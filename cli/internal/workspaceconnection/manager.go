@@ -76,6 +76,8 @@ type ActiveConnection struct {
 	Queue             string
 	ClusterQueue      string
 	QueueVerified     bool
+	ConfiguredAt      time.Time
+	VerifiedAt        time.Time
 }
 
 type AssignableConnection struct {
@@ -978,6 +980,8 @@ func (s connectionState) active() ActiveConnection {
 		Queue:             s.Queue,
 		ClusterQueue:      s.ClusterQueue,
 		QueueVerified:     !s.VerifiedAt.IsZero(),
+		ConfiguredAt:      s.ConfiguredAt,
+		VerifiedAt:        s.VerifiedAt,
 	}
 }
 
