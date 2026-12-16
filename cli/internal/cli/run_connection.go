@@ -801,10 +801,14 @@ func resolveRunLifecycleConnectionFromSource(
 			return runLifecycleRoute{}, nil, err
 		}
 		if workspaceName := strings.TrimSpace(source.Workspace); workspaceName != "" {
+			systemNamespaceTarget, err := resolveSystemNamespaceForSource(cmd, kubeContext, workspaceconnection.ActiveConnection{}, source)
+			if err != nil {
+				return runLifecycleRoute{}, nil, err
+			}
 			placement, err := fetchLifecycleWorkspacePlacement(
 				cmd,
 				kubeContext,
-				systemNamespaceFromCommandForContext(cmd, kubeContext),
+				systemNamespaceTarget,
 				workspaceName,
 				workspaceconnection.ActiveConnection{Workspace: workspaceName, ContextName: kubeContext},
 			)
@@ -824,7 +828,7 @@ func resolveRunLifecycleConnectionFromSource(
 			return runLifecycleRoute{
 				KubeContext:     kubeContext,
 				Namespace:       placement.Namespace,
-				SystemNamespace: resolveLifecycleSystemNamespace(cmd, kubeContext, placement.SystemNamespace),
+				SystemNamespace: resolveLifecycleSystemNamespace(cmd, kubeContext, firstNonEmpty(placement.SystemNamespace, systemNamespaceTarget.Namespace)),
 			}, func() {}, nil
 		}
 		route, err := resolveWorkloadLifecycleRoute(cmd, kubeContext, namespace)
@@ -858,13 +862,18 @@ func resolveRunLifecycleConnectionFromSource(
 	if err != nil {
 		return runLifecycleRoute{}, nil, err
 	}
-	systemNamespace := systemNamespaceForConnection(cmd, connection)
+	systemNamespaceTarget, err := resolveSystemNamespaceForSource(cmd, connection.ContextName, connection, source)
+	if err != nil {
+		restore()
+		return runLifecycleRoute{}, nil, err
+	}
+	systemNamespace := systemNamespaceTarget.Namespace
 	if workspaceName := strings.TrimSpace(source.Workspace); workspaceName != "" {
 		selectedConnection := connectionForWorkspaceSelection(connection, workspaceName)
 		placement, placementErr := fetchLifecycleWorkspacePlacement(
 			cmd,
 			connection.ContextName,
-			systemNamespace,
+			systemNamespaceTarget,
 			workspaceName,
 			selectedConnection,
 		)
@@ -904,14 +913,20 @@ var runLifecycleWorkspaceFetcherOverride runLifecycleWorkspaceFetcher
 
 func fetchLifecycleWorkspacePlacement(
 	cmd *cobra.Command,
-	kubeContext, systemNamespace, workspaceName string,
+	kubeContext string,
+	systemNamespace resolvedSystemNamespace,
+	workspaceName string,
 	connection workspaceconnection.ActiveConnection,
 ) (workspacePlacement, error) {
-	fetch := fetchWorkspace
+	var (
+		workspaceStatus tauworkspace.Workspace
+		err             error
+	)
 	if runLifecycleWorkspaceFetcherOverride != nil {
-		fetch = runLifecycleWorkspaceFetcherOverride
+		workspaceStatus, err = runLifecycleWorkspaceFetcherOverride(cmd, kubeContext, systemNamespace.Namespace, workspaceName)
+	} else {
+		workspaceStatus, err = fetchWorkspaceForTarget(cmd, kubeContext, "", systemNamespace, workspaceName)
 	}
-	workspaceStatus, err := fetch(cmd, kubeContext, systemNamespace, workspaceName)
 	if err != nil {
 		return workspacePlacement{}, err
 	}
@@ -920,14 +935,20 @@ func fetchLifecycleWorkspacePlacement(
 
 func fetchReadyWorkspacePlacement(
 	cmd *cobra.Command,
-	kubeContext, systemNamespace, workspaceName string,
+	kubeContext string,
+	systemNamespace resolvedSystemNamespace,
+	workspaceName string,
 	connection workspaceconnection.ActiveConnection,
 ) (workspacePlacement, error) {
-	fetch := fetchWorkspace
+	var (
+		workspaceStatus tauworkspace.Workspace
+		err             error
+	)
 	if runLifecycleWorkspaceFetcherOverride != nil {
-		fetch = runLifecycleWorkspaceFetcherOverride
+		workspaceStatus, err = runLifecycleWorkspaceFetcherOverride(cmd, kubeContext, systemNamespace.Namespace, workspaceName)
+	} else {
+		workspaceStatus, err = fetchWorkspaceForTarget(cmd, kubeContext, "", systemNamespace, workspaceName)
 	}
-	workspaceStatus, err := fetch(cmd, kubeContext, systemNamespace, workspaceName)
 	if err != nil {
 		return workspacePlacement{}, err
 	}

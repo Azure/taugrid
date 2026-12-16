@@ -19,6 +19,11 @@ import (
 
 const systemNamespaceEnvironment = "TAU_SYSTEM_NAMESPACE"
 
+type resolvedSystemNamespace struct {
+	Namespace string
+	Pinned    bool
+}
+
 func defaultSystemNamespace() string {
 	if namespace := strings.TrimSpace(os.Getenv(systemNamespaceEnvironment)); namespace != "" {
 		return namespace
@@ -54,10 +59,130 @@ func selectedContextFromCommand(cmd *cobra.Command) string {
 	return ""
 }
 
+func explicitSystemNamespaceFlag(cmd *cobra.Command) (string, bool) {
+	if cmd == nil {
+		return "", false
+	}
+	changed := false
+	for _, name := range []string{"system-namespace", "platform-namespace", "namespace"} {
+		flag := cmd.Flag(name)
+		if flag == nil || !flag.Changed {
+			continue
+		}
+		if name == "namespace" && !strings.Contains(flag.Deprecated, "--system-namespace") {
+			continue
+		}
+		changed = true
+		if value := strings.TrimSpace(flag.Value.String()); value != "" {
+			return value, true
+		}
+	}
+	return "", changed
+}
+
 func workspaceConnectionMatchesContext(discovery workspaceconnection.Discovery, kubeContext string) bool {
 	descriptorContext := strings.TrimSpace(discovery.Descriptor.Cluster.ContextName)
 	kubeContext = strings.TrimSpace(kubeContext)
 	return descriptorContext == "" || kubeContext == "" || kubeContext == descriptorContext
+}
+
+func resolveSystemNamespaceDiscovery(
+	cmd *cobra.Command,
+	source *runConnectionSource,
+) (workspaceconnection.Discovery, bool, error) {
+	if source != nil {
+		if !source.Git {
+			return workspaceconnection.Discovery{}, false, nil
+		}
+		if source.Discovery != nil {
+			return *source.Discovery, true, nil
+		}
+	}
+	startDir := ""
+	projectName := projectNameFromCommand(cmd)
+	if source != nil {
+		startDir = strings.TrimSpace(source.StartDir)
+		projectName = firstNonEmpty(source.Project, projectName)
+	}
+	if startDir == "" {
+		var err error
+		startDir, err = os.Getwd()
+		if err != nil {
+			return workspaceconnection.Discovery{}, false, err
+		}
+	}
+	_, discovery, _, err := effectiveWorkspaceConnection(startDir, projectName)
+	if err != nil {
+		if errors.Is(err, workspaceconnection.ErrDescriptorNotFound) ||
+			errors.Is(err, workspaceconnection.ErrAssignmentNotFound) ||
+			(projectName == "" && strings.Contains(err.Error(), "lifecycle routing is ambiguous")) {
+			return workspaceconnection.Discovery{}, false, nil
+		}
+		return workspaceconnection.Discovery{}, false, err
+	}
+	return discovery, true, nil
+}
+
+func resolveSystemNamespace(
+	cmd *cobra.Command,
+	kubeContext string,
+	connection workspaceconnection.ActiveConnection,
+	source *runConnectionSource,
+) (resolvedSystemNamespace, error) {
+	if flagNS, ok := explicitSystemNamespaceFlag(cmd); ok {
+		return resolvedSystemNamespace{
+			Namespace: firstNonEmpty(flagNS, defaultSystemNamespace()),
+			Pinned:    true,
+		}, nil
+	}
+	if ns := strings.TrimSpace(connection.SystemNamespace); ns != "" {
+		return resolvedSystemNamespace{
+			Namespace: ns,
+			Pinned:    true,
+		}, nil
+	}
+	effectiveContext := firstNonEmpty(kubeContext, connection.ContextName, selectedContextFromCommand(cmd))
+	if discovery, found, err := resolveSystemNamespaceDiscovery(cmd, source); err != nil {
+		return resolvedSystemNamespace{}, err
+	} else if found && workspaceConnectionMatchesContext(discovery, effectiveContext) {
+		return resolvedSystemNamespace{
+			Namespace: discovery.Descriptor.ResolvedSystemNamespace(),
+			Pinned:    true,
+		}, nil
+	}
+	if envNS := strings.TrimSpace(os.Getenv(systemNamespaceEnvironment)); envNS != "" {
+		return resolvedSystemNamespace{
+			Namespace: envNS,
+			Pinned:    true,
+		}, nil
+	}
+	if cmd != nil {
+		if flag := cmd.Flag("system-namespace"); flag != nil {
+			if ns := strings.TrimSpace(flag.Value.String()); ns != "" {
+				return resolvedSystemNamespace{
+					Namespace: ns,
+					Pinned:    ns != tauworkspace.SystemNamespace,
+				}, nil
+			}
+		}
+	}
+	return resolvedSystemNamespace{
+		Namespace: tauworkspace.SystemNamespace,
+		Pinned:    false,
+	}, nil
+}
+
+func resolveSystemNamespaceForContext(cmd *cobra.Command, kubeContext string) (resolvedSystemNamespace, error) {
+	return resolveSystemNamespace(cmd, kubeContext, workspaceconnection.ActiveConnection{}, nil)
+}
+
+func resolveSystemNamespaceForSource(
+	cmd *cobra.Command,
+	kubeContext string,
+	connection workspaceconnection.ActiveConnection,
+	source runConnectionSource,
+) (resolvedSystemNamespace, error) {
+	return resolveSystemNamespace(cmd, kubeContext, connection, &source)
 }
 
 func systemNamespaceFromCommand(cmd *cobra.Command) string {
@@ -65,19 +190,8 @@ func systemNamespaceFromCommand(cmd *cobra.Command) string {
 }
 
 func systemNamespaceFromCommandForContext(cmd *cobra.Command, kubeContext string) string {
-	if cmd != nil {
-		if flag := cmd.Flag("system-namespace"); flag != nil {
-			if namespace := strings.TrimSpace(flag.Value.String()); flag.Changed && namespace != "" {
-				return namespace
-			}
-		}
-	}
-	effectiveContext := firstNonEmpty(kubeContext, selectedContextFromCommand(cmd))
-	if workingDirectory, err := os.Getwd(); err == nil {
-		if _, discovery, _, err := effectiveWorkspaceConnection(workingDirectory, projectNameFromCommand(cmd)); err == nil &&
-			workspaceConnectionMatchesContext(discovery, effectiveContext) {
-			return discovery.Descriptor.ResolvedSystemNamespace()
-		}
+	if resolved, err := resolveSystemNamespaceForContext(cmd, kubeContext); err == nil && resolved.Namespace != "" {
+		return resolved.Namespace
 	}
 	if cmd != nil {
 		if flag := cmd.Flag("system-namespace"); flag != nil {
@@ -90,8 +204,8 @@ func systemNamespaceFromCommandForContext(cmd *cobra.Command, kubeContext string
 }
 
 func systemNamespaceForConnection(cmd *cobra.Command, connection workspaceconnection.ActiveConnection) string {
-	if flag := cmd.Flag("system-namespace"); flag != nil && flag.Changed {
-		return systemNamespaceFromCommand(cmd)
+	if flagNS, ok := explicitSystemNamespaceFlag(cmd); ok && flagNS != "" {
+		return flagNS
 	}
 	if namespace := strings.TrimSpace(connection.SystemNamespace); namespace != "" {
 		return namespace
@@ -116,40 +230,21 @@ func resolveSystemNamespaceAlias(cmd *cobra.Command, systemNamespace, legacyFlag
 	return systemNamespaceFromCommand(cmd), nil
 }
 
-func repositoryConnectionPinsSystemNamespace(cmd *cobra.Command, kubeContext string) (bool, error) {
-	wd, err := os.Getwd()
-	if err != nil {
-		return false, err
-	}
-	projectName := projectNameFromCommand(cmd)
-	_, discovery, _, err := effectiveWorkspaceConnection(wd, projectName)
-	if err != nil {
-		if errors.Is(err, workspaceconnection.ErrDescriptorNotFound) ||
-			errors.Is(err, workspaceconnection.ErrAssignmentNotFound) ||
-			(projectName == "" && strings.Contains(err.Error(), "lifecycle routing is ambiguous")) {
-			return false, nil
-		}
-		return false, err
-	}
-	return workspaceConnectionMatchesContext(discovery, firstNonEmpty(kubeContext, selectedContextFromCommand(cmd))), nil
-}
-
 func discoverSystemWorkspaces(cmd *cobra.Command, r kubeRawRunner, kubeContext, namespace string) (string, tauworkspace.WorkspaceList, error) {
-	if strings.TrimSpace(namespace) != tauworkspace.SystemNamespace || strings.TrimSpace(os.Getenv(systemNamespaceEnvironment)) != "" {
+	if strings.TrimSpace(namespace) != tauworkspace.SystemNamespace {
 		return "", tauworkspace.WorkspaceList{}, nil
 	}
-	for _, name := range []string{"system-namespace", "platform-namespace", "namespace"} {
-		if flag := cmd.Flag(name); flag != nil && flag.Changed && (name != "namespace" || strings.Contains(flag.Deprecated, "--system-namespace")) {
-			return "", tauworkspace.WorkspaceList{}, nil
-		}
-	}
-	pinned, err := repositoryConnectionPinsSystemNamespace(cmd, kubeContext)
+	resolved, err := resolveSystemNamespaceForContext(cmd, kubeContext)
 	if err != nil {
 		return "", tauworkspace.WorkspaceList{}, err
 	}
-	if pinned {
+	if resolved.Pinned || resolved.Namespace != tauworkspace.SystemNamespace {
 		return "", tauworkspace.WorkspaceList{}, nil
 	}
+	return discoverSystemWorkspacesUnpinned(cmd, r, kubeContext)
+}
+
+func discoverSystemWorkspacesUnpinned(cmd *cobra.Command, r kubeRawRunner, kubeContext string) (string, tauworkspace.WorkspaceList, error) {
 	raw, err := r.Raw(cmd.Context(), []string{"get", "workspaces.tau.azure.com", "--all-namespaces", "-o", "json"}, nil)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "forbidden") {

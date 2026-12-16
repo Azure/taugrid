@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,10 +20,12 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/Azure/taugrid/cli/internal/clusteraccess"
+	"github.com/Azure/taugrid/cli/internal/projectcatalog"
 	"github.com/Azure/taugrid/cli/internal/reposcaffold"
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
@@ -1148,7 +1151,7 @@ esac
 			t.Fatalf("init-repo must not write descriptor on corrupt local assignment, stat err = %v", statErr)
 		}
 		calls, readErr := os.ReadFile(logPath)
-		if readErr != nil {
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 			t.Fatal(readErr)
 		}
 		if strings.Contains(string(calls), "--all-namespaces") {
@@ -1230,4 +1233,426 @@ func TestRunLogsImplicitContextUsesDiscoveredSystemNamespaceForOffloadedLogs(t *
 			)
 		})
 	}
+}
+
+func TestRepoScaffoldRespectsPinnedCustomSystemNamespace(t *testing.T) {
+	pinnedWorkspaceJSON := `{"metadata":{"name":"research","namespace":"tau-custom","generation":1},"spec":{"authorization":{"mode":"workspace-rbac"},"role":"tau-researcher-v1"}}`
+	pinnedScript := `
+case "$*" in
+  *"-n tau-custom get workspaces.tau.azure.com research -o json"*)
+    printf '%s\n' '` + pinnedWorkspaceJSON + `'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`
+
+	setupPinnedRepo := func(t *testing.T) {
+		t.Helper()
+		root := initWorkspaceConnectionRepo(t)
+		writeRepositoryConnectionDescriptor(
+			t,
+			root,
+			systemNamespaceTestDescriptor("research", "aks-flex", "tau-custom"),
+		)
+		t.Chdir(root)
+		t.Setenv(systemNamespaceEnvironment, "")
+		t.Setenv("TAU_CONTEXT", "")
+	}
+
+	assertGeneratedPinnedNamespace := func(t *testing.T, dir, wantNS, logPath string) {
+		t.Helper()
+		connection := readWorkspaceTestFile(t, filepath.Join(dir, "tau", "workspace.connection.yaml"))
+		descriptor, err := workspaceconnection.Parse([]byte(connection))
+		if err != nil {
+			t.Fatalf("parse generated connection: %v\n%s", err, connection)
+		}
+		if descriptor.Cluster.SystemNamespace != wantNS {
+			t.Fatalf("cluster.systemNamespace = %q, want %q\n%s", descriptor.Cluster.SystemNamespace, wantNS, connection)
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(calls)
+		if !strings.Contains(got, "-n "+wantNS+" get workspaces.tau.azure.com research -o json") {
+			t.Fatalf("expected lookup in pinned namespace %q, got calls:\n%s", wantNS, got)
+		}
+		if strings.Contains(got, "-n tau-system ") || strings.Contains(got, "--all-namespaces") {
+			t.Fatalf("must not query tau-system or --all-namespaces when pinned to %q:\n%s", wantNS, got)
+		}
+	}
+
+	t.Run("tau workspace init-repo queries pinned custom namespace first", func(t *testing.T) {
+		setupPinnedRepo(t)
+		logPath := fakeKubectl(t, pinnedScript)
+		dir := filepath.Join(t.TempDir(), "repo")
+		cmd := NewRoot()
+		var errOut bytes.Buffer
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{
+			"workspace", "init-repo", "pinned-demo",
+			"--image", "example.invalid/pinned-demo:latest",
+			"--workspace", "research",
+			"--kube-context", "aks-flex",
+			"--output", dir,
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("workspace init-repo failed: %v\nstderr:\n%s", err, errOut.String())
+		}
+		assertGeneratedPinnedNamespace(t, dir, "tau-custom", logPath)
+	})
+
+	t.Run("tau-gen init queries pinned custom namespace first", func(t *testing.T) {
+		setupPinnedRepo(t)
+		logPath := fakeKubectl(t, pinnedScript)
+		dir := filepath.Join(t.TempDir(), "repo")
+		cmd := NewRepoGenRoot()
+		var errOut bytes.Buffer
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{
+			"init", "pinned-demo",
+			"--image", "example.invalid/pinned-demo:latest",
+			"--workspace", "research",
+			"--kube-context", "aks-flex",
+			"--output", dir,
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("tau-gen init failed: %v\nstderr:\n%s", err, errOut.String())
+		}
+		assertGeneratedPinnedNamespace(t, dir, "tau-custom", logPath)
+	})
+
+	t.Run("AKS access queries pinned custom namespace first", func(t *testing.T) {
+		setupPinnedRepo(t)
+		logPath := fakeKubectl(t, pinnedScript)
+		var receivedSystemNamespace string
+		credentials := scaffoldCredentialProviderFunc(func(
+			_ context.Context,
+			descriptor workspaceconnection.Descriptor,
+		) ([]byte, error) {
+			receivedSystemNamespace = descriptor.Cluster.SystemNamespace
+			return []byte("apiVersion: v1\nkind: Config\n"), nil
+		})
+		dir := filepath.Join(t.TempDir(), "repo")
+		cmd := newRepoScaffoldCmdWithCredentials(
+			"init-repo NAME",
+			"Generate a Python + uv Tau repo scaffold",
+			"tau workspace init-repo",
+			func(*cobra.Command) workspaceconnection.CredentialProvider {
+				return credentials
+			},
+		)
+		var errOut bytes.Buffer
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&errOut)
+		cmd.SetArgs([]string{
+			"pinned-aks-demo",
+			"--image", "example.invalid/pinned-aks-demo:latest",
+			"--workspace", "research",
+			"--azure-subscription-id", "00000000-0000-0000-0000-000000000000",
+			"--azure-tenant-id", "11111111-1111-1111-1111-111111111111",
+			"--aks-resource-group", "rg-ai",
+			"--aks-cluster", "aks-flex",
+			"--output", dir,
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("AKS init-repo failed: %v\nstderr:\n%s", err, errOut.String())
+		}
+		if receivedSystemNamespace != "tau-custom" {
+			t.Fatalf("AKS credential descriptor systemNamespace = %q, want tau-custom", receivedSystemNamespace)
+		}
+		assertGeneratedPinnedNamespace(t, dir, "tau-custom", logPath)
+	})
+
+	t.Run("miss in pinned custom namespace does not fall back to discovery", func(t *testing.T) {
+		setupPinnedRepo(t)
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"-n tau-custom get workspaces.tau.azure.com research -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research","namespace":"tau-other","generation":1},"spec":{"authorization":{"mode":"workspace-rbac"},"role":"tau-researcher-v1"}}]}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		dir := filepath.Join(t.TempDir(), "repo")
+		cmd := NewRoot()
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{
+			"workspace", "init-repo", "missing-pinned-demo",
+			"--image", "example.invalid/missing-pinned-demo:latest",
+			"--workspace", "research",
+			"--kube-context", "aks-flex",
+			"--output", dir,
+		})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected init-repo to fail when workspace is missing in pinned namespace")
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, workspaceconnection.DescriptorRelativePath)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("init-repo must not write descriptor on pinned namespace miss, stat err = %v", statErr)
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(calls)
+		if !strings.Contains(got, "-n tau-custom get workspaces.tau.azure.com research -o json") {
+			t.Fatalf("expected pinned namespace lookup, got:\n%s", got)
+		}
+		if strings.Contains(got, "-n tau-system ") || strings.Contains(got, "--all-namespaces") {
+			t.Fatalf("must not query tau-system or --all-namespaces on pinned miss:\n%s", got)
+		}
+	})
+
+	t.Run("explicit system-namespace flag overrides repository pin", func(t *testing.T) {
+		setupPinnedRepo(t)
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"-n tau-override get workspaces.tau.azure.com research -o json"*)
+    printf '%s\n' '{"metadata":{"name":"research","namespace":"tau-override","generation":1},"spec":{"authorization":{"mode":"workspace-rbac"},"role":"tau-researcher-v1"}}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		dir := filepath.Join(t.TempDir(), "repo")
+		cmd := NewRepoGenRoot()
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		cmd.SetArgs([]string{
+			"init", "override-demo",
+			"--image", "example.invalid/override-demo:latest",
+			"--workspace", "research",
+			"--kube-context", "aks-flex",
+			"--system-namespace", "tau-override",
+			"--output", dir,
+		})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("tau-gen init with explicit --system-namespace failed: %v", err)
+		}
+		assertGeneratedPinnedNamespace(t, dir, "tau-override", logPath)
+	})
+}
+
+func TestResumeConfigMultiProjectCatalogRespectsSelectedProjectPin(t *testing.T) {
+	setupCatalogRepo := func(t *testing.T, alphaSystemNamespace string) (string, string) {
+		t.Helper()
+		root := multiProjectRunRoutingRepo(t)
+		alphaDescriptor := systemNamespaceTestDescriptor("alpha-workspace", "taugrid-flex", alphaSystemNamespace)
+		alphaRaw, err := yaml.Marshal(alphaDescriptor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeRunRoutingFile(t, filepath.Join(root, "connections", "alpha.yaml"), string(alphaRaw))
+		writeRunRoutingFile(t, filepath.Join(root, "alpha", "tau", "train.yaml"), `schema_version: 1
+name: alpha-train
+image: example.invalid/alpha:latest
+run:
+  entrypoint: python train.py
+compute:
+  gpus: 0
+`)
+		writeRunRoutingCatalog(t, root, map[string]projectcatalog.ProjectSpec{
+			"alpha": {Path: "alpha", Connection: "connections/alpha.yaml", Workspace: "alpha-workspace"},
+			"beta":  {Path: "beta", Connection: "connections/shared.yaml", Workspace: "beta-workspace"},
+		})
+		t.Chdir(root)
+		t.Setenv(systemNamespaceEnvironment, "")
+		t.Setenv("TAU_CONTEXT", "")
+		return root, filepath.Join("alpha", "tau", "train.yaml")
+	}
+
+	newResumeCmd := func(hooks resumeCommandHooks) *cobra.Command {
+		ensurer := &fakeRunConnectionEnsurer{}
+		cmd := newResumeTestCommand(func(*cobra.Command) runConnectionEnsurer { return ensurer }, hooks)
+		cmd.PersistentFlags().String("system-namespace", defaultSystemNamespace(), systemNamespaceHelp())
+		return cmd
+	}
+
+	readyAlphaWorkspace := func(systemNamespace, targetNamespace string) string {
+		return fmt.Sprintf(
+			`{"metadata":{"name":"alpha-workspace","namespace":%q,"uid":"uid-%s","generation":1},"spec":{"target":{"namespace":%q},"queue":"alpha-q","serviceAccount":"alpha-sa","authorization":{"mode":"workspace-rbac"},"role":"tau-researcher-v1"},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":%q},"queue":{"localQueue":"alpha-q","clusterQueue":"tau-cq"},"serviceAccount":{"name":"alpha-sa"}}}`,
+			systemNamespace,
+			systemNamespace,
+			targetNamespace,
+			targetNamespace,
+		)
+	}
+
+	t.Run("placement miss under selected project pin stops resume without discovery", func(t *testing.T) {
+		_, configRel := setupCatalogRepo(t, "")
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"--context taugrid-flex -n tau-system get workspaces.tau.azure.com alpha-workspace -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "alpha-workspace" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[`+readyAlphaWorkspace("tau-other", "wrong-ns")+`]}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		var statusCalls, deleteCalls, executeCalls int
+		cmd := newResumeCmd(resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				statusCalls++
+				snap := failedJobSnapshot("alpha-train")
+				snap.Namespace = "wrong-ns"
+				snap.Events = []status.Event{{Reason: "Evicted"}}
+				return snap, nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"resume", "alpha-train", "--config", configRel, "--context", "taugrid-flex"})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected resume to fail when selected project workspace is missing in pinned namespace")
+		}
+		if statusCalls != 0 || deleteCalls != 0 || executeCalls != 0 {
+			t.Fatalf("resume must stop on pinned placement miss: status=%d delete=%d execute=%d", statusCalls, deleteCalls, executeCalls)
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(calls), "--all-namespaces") {
+			t.Fatalf("resume placement lookup must not fall back to --all-namespaces under selected project pin:\n%s", calls)
+		}
+	})
+
+	t.Run("refresh miss before replacement under selected project pin stops resume before deletion", func(t *testing.T) {
+		_, configRel := setupCatalogRepo(t, "")
+		counterFile := filepath.Join(t.TempDir(), "get-count")
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"--context taugrid-flex -n tau-system get workspaces.tau.azure.com alpha-workspace -o json"*)
+    if [ ! -f "`+counterFile+`" ]; then
+      touch "`+counterFile+`"
+      printf '%s\n' '`+readyAlphaWorkspace("tau-system", "alpha-ns")+`'
+      exit 0
+    fi
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "alpha-workspace" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[`+readyAlphaWorkspace("tau-other", "alpha-ns")+`]}'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		var deleteCalls, executeCalls int
+		cmd := newResumeCmd(resumeCommandHooks{
+			fetchStatus: func(_ context.Context, kubeContext, ns, name string) (status.Snapshot, error) {
+				if kubeContext != "taugrid-flex" || ns != "alpha-ns" || name != "alpha-train" {
+					t.Fatalf("fetchStatus(%q, %q, %q), want (taugrid-flex, alpha-ns, alpha-train)", kubeContext, ns, name)
+				}
+				snap := failedJobSnapshot(name)
+				snap.Namespace = ns
+				snap.Events = []status.Event{{Reason: "Evicted"}}
+				return snap, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"resume", "alpha-train", "--config", configRel, "--context", "taugrid-flex"})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), `refreshing TauWorkspace "alpha-workspace" before resume`) {
+			t.Fatalf("expected refresh failure under selected project pin, got: %v", err)
+		}
+		if deleteCalls != 0 || executeCalls != 0 {
+			t.Fatalf("resume must not delete or resubmit on pinned refresh miss: delete=%d execute=%d", deleteCalls, executeCalls)
+		}
+		calls, readErr := os.ReadFile(logPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if strings.Contains(string(calls), "--all-namespaces") {
+			t.Fatalf("resume refresh lookup must not fall back to --all-namespaces under selected project pin:\n%s", calls)
+		}
+	})
+
+	t.Run("selected project custom systemNamespace is used for placement and refresh", func(t *testing.T) {
+		_, configRel := setupCatalogRepo(t, "tau-alpha")
+		logPath := fakeKubectl(t, `
+case "$*" in
+  *"--context taugrid-flex -n tau-alpha get workspaces.tau.azure.com alpha-workspace -o json"*)
+    printf '%s\n' '`+readyAlphaWorkspace("tau-alpha", "alpha-ns")+`'
+    exit 0;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`)
+		var deleteCalls, executeCalls int
+		var executedTarget resolvedRunTarget
+		cmd := newResumeCmd(resumeCommandHooks{
+			fetchStatus: func(_ context.Context, kubeContext, ns, name string) (status.Snapshot, error) {
+				if kubeContext != "taugrid-flex" || ns != "alpha-ns" || name != "alpha-train" {
+					t.Fatalf("fetchStatus(%q, %q, %q), want (taugrid-flex, alpha-ns, alpha-train)", kubeContext, ns, name)
+				}
+				snap := failedJobSnapshot(name)
+				snap.Namespace = ns
+				snap.Events = []status.Event{{Reason: "Evicted"}}
+				return snap, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				executeCalls++
+				executedTarget = target
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"resume", "alpha-train", "--config", configRel, "--context", "taugrid-flex"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("resume with custom pinned project namespace failed: %v", err)
+		}
+		if deleteCalls != 1 || executeCalls != 1 || executedTarget.namespace() != "alpha-ns" {
+			t.Fatalf("unexpected resume execution: delete=%d execute=%d namespace=%q", deleteCalls, executeCalls, executedTarget.namespace())
+		}
+		calls, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(calls)
+		if count := strings.Count(got, "-n tau-alpha get workspaces.tau.azure.com alpha-workspace -o json"); count != 2 {
+			t.Fatalf("expected 2 lookups in tau-alpha (placement + refresh), got %d:\n%s", count, got)
+		}
+		if strings.Contains(got, "-n tau-system ") || strings.Contains(got, "--all-namespaces") {
+			t.Fatalf("must not query tau-system or --all-namespaces when project pins tau-alpha:\n%s", got)
+		}
+	})
 }
