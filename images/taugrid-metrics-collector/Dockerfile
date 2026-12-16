@@ -6,6 +6,7 @@ FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-
 ENV GOTOOLCHAIN=go1.27.5 \
     MS_GOTOOLCHAIN_ALLOW_NON_LOCAL=1
 
+ARG GOPROXY
 ARG TARGETOS
 ARG TARGETARCH
 
