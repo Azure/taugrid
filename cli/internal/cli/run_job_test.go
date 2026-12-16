@@ -1011,6 +1011,7 @@ runtime:
   image: mcr.microsoft.com/azurelinux/base/python:3.12
 compute:
   gpus: 0
+  cpu_request: 100m
 run:
   source:
     dir: ./src
@@ -1125,6 +1126,7 @@ func TestRunSourceDirLiveRunBuildsAndPinsDigest(t *testing.T) {
 	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 	o.script = "train.py"
 	o.jobGPUs = &zeroGPUs
+	o.cpuRequest = "100m"
 	o.namespace = "test-workspace"
 	o.queue = "jobqueue"
 	o.disableDefaultPriorities = true
@@ -1222,6 +1224,7 @@ func TestRunSourceDirRetryReusesSubmittedDigestWithoutRebuilding(t *testing.T) {
 	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 	o.script = "train.py"
 	o.jobGPUs = &zeroGPUs
+	o.cpuRequest = "100m"
 	o.namespace = "test-workspace"
 	o.queue = "jobqueue"
 	o.disableDefaultPriorities = true
@@ -1336,6 +1339,7 @@ func TestRunSourceDirServerDryRunSkipsPushAndUsesPlaceholder(t *testing.T) {
 			o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 			o.script = "train.py"
 			o.jobGPUs = &zeroGPUs
+			o.cpuRequest = "100m"
 			o.namespace = "test-workspace"
 			o.queue = "jobqueue"
 			o.dryRun = "server"
@@ -1597,6 +1601,7 @@ func TestMultiNodeRunJobUsesInjectedCleanupRunnerWithoutFallback(t *testing.T) {
 	o.launcher = "torchrun"
 	o.nodes = 2
 	o.jobGPUs = &zeroGPUs
+	o.cpuRequest = "100m"
 	o.namespace = "test-workspace"
 	o.queue = "jobqueue"
 	o.submissionID = "sub-123"
