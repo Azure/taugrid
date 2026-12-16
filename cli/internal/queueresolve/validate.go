@@ -177,7 +177,7 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 		if err != nil {
 			return report, err
 		}
-		flavor, _, ok := cq.BestGPUFlavorFor(allowedFlavors, target.GPUResourceName)
+		flavor, _, ok := cq.BestGPUFlavor(allowedFlavors, target.GPUResourceName)
 		if !ok {
 			if target.GPUClass == "" || target.GPUClass == topology.GPUClassAny {
 				return report, fmt.Errorf(
@@ -233,15 +233,15 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 			report.TopologyName = strings.TrimSpace(rf.Spec.TopologyName)
 		}
 	}
-	maxGPU, maxOK := cq.MaxGPUCapacity(target.ResourceFlavor, target.GPUResourceName)
-	if maxOK {
-		report.GPUMax = maxGPU
+	gpuCap, maxOK := cq.GPUCapacity(target.ResourceFlavor, target.GPUResourceName)
+	if maxOK && !gpuCap.Unbounded {
+		report.GPUMax = gpuCap.Limit
 	}
 	if target.GPUCount > 0 && target.GPUResourceName != "" && !maxOK {
 		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue has no quota for GPU resource %q; choose a queue that matches the workload GPU resource mode", target.QueueName, target.Namespace, target.ClusterQueue, target.GPUResourceName)
 	}
-	if target.GPUCount > 0 && maxOK && int64(target.GPUCount) > maxGPU {
-		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue can admit at most %d NVIDIA GPU(s) for this flavor and the workload requests %d; choose a queue with enough GPU quota or use policy.queue: auto", target.QueueName, target.Namespace, target.ClusterQueue, maxGPU, target.GPUCount)
+	if target.GPUCount > 0 && maxOK && !gpuCap.CanAdmit(int64(target.GPUCount)) {
+		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue can admit at most %d NVIDIA GPU(s) for this flavor and the workload requests %d; choose a queue with enough GPU quota or use policy.queue: auto", target.QueueName, target.Namespace, target.ClusterQueue, gpuCap.Limit, target.GPUCount)
 	}
 	return report, nil
 }
@@ -291,8 +291,8 @@ func findCatalogTopologyFlavor(
 				continue
 			}
 			seen[flavor.Name] = true
-			capacity, ok := cq.MaxGPUCapacity(flavor.Name, target.GPUResourceName)
-			if !ok || capacity <= 0 {
+			capacity, ok := cq.GPUCapacity(flavor.Name, target.GPUResourceName)
+			if !ok || !capacity.HasCapacity() {
 				continue
 			}
 			rf, err := getResourceFlavorCached(ctx, r, flavor.Name, rfCache)
@@ -312,7 +312,7 @@ func findCatalogTopologyFlavor(
 				unreadable = append(unreadable, groupUnreadable...)
 				continue
 			}
-			if int64(target.GPUCount) <= capacity {
+			if capacity.CanAdmit(int64(target.GPUCount)) {
 				assignable = append(assignable, rf)
 				if strings.TrimSpace(rf.Spec.TopologyName) == target.TopologyName {
 					fittingTopology = append(fittingTopology, rf)
@@ -320,9 +320,9 @@ func findCatalogTopologyFlavor(
 				continue
 			}
 			if strings.TrimSpace(rf.Spec.TopologyName) == target.TopologyName &&
-				(fallback == "" || capacity > fallbackCapacity || capacity == fallbackCapacity && flavor.Name < fallback) {
+				(fallback == "" || capacity.Limit > fallbackCapacity || capacity.Limit == fallbackCapacity && flavor.Name < fallback) {
 				fallback = flavor.Name
-				fallbackCapacity = capacity
+				fallbackCapacity = capacity.Limit
 			}
 		}
 	}
@@ -478,7 +478,7 @@ func gpuClassAllowedFlavors(
 				continue
 			}
 			seen[f.Name] = true
-			if cap, ok := cq.MaxGPUCapacity(f.Name, target.GPUResourceName); !ok || cap <= 0 {
+			if cap, ok := cq.GPUCapacity(f.Name, target.GPUResourceName); !ok || !cap.HasCapacity() {
 				continue
 			}
 			rf, err := getResourceFlavorCached(ctx, r, f.Name, rfCache)
@@ -523,6 +523,7 @@ type QueueCandidate struct {
 	ClusterQueue   string
 	ResourceFlavor string
 	GPUMax         int64
+	Unbounded      bool
 	Score          int
 	Reason         string
 }
@@ -577,12 +578,13 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 			candidates = append(candidates, QueueCandidate{QueueName: name, ClusterQueue: cqName, Reason: err.Error()})
 			continue
 		}
-		flavor, maxGPU, ok := cq.BestGPUFlavorFor(allowedFlavors, opts.GPUResourceName)
+		flavor, gpuCap, ok := cq.BestGPUFlavor(allowedFlavors, opts.GPUResourceName)
 		c := QueueCandidate{
 			QueueName:      name,
 			ClusterQueue:   cqName,
 			ResourceFlavor: flavor,
-			GPUMax:         maxGPU,
+			GPUMax:         gpuCap.Limit,
+			Unbounded:      gpuCap.Unbounded,
 		}
 		if !ok {
 			if gpuClass != "" && gpuClass != topology.GPUClassAny {
@@ -593,8 +595,8 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 			candidates = append(candidates, c)
 			continue
 		}
-		if opts.GPUCount > 0 && int64(opts.GPUCount) > maxGPU {
-			c.Reason = fmt.Sprintf("max %d GPU(s) < requested %d", maxGPU, opts.GPUCount)
+		if opts.GPUCount > 0 && !gpuCap.CanAdmit(int64(opts.GPUCount)) {
+			c.Reason = fmt.Sprintf("max %d GPU(s) < requested %d", gpuCap.Limit, opts.GPUCount)
 			candidates = append(candidates, c)
 			continue
 		}
@@ -612,6 +614,9 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 		if fits[i].Score != fits[j].Score {
 			return fits[i].Score > fits[j].Score
 		}
+		if fits[i].Unbounded != fits[j].Unbounded {
+			return !fits[i].Unbounded
+		}
 		if fits[i].GPUMax != fits[j].GPUMax {
 			return fits[i].GPUMax < fits[j].GPUMax
 		}
@@ -620,6 +625,9 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].Score != candidates[j].Score {
 			return candidates[i].Score > candidates[j].Score
+		}
+		if candidates[i].Unbounded != candidates[j].Unbounded {
+			return candidates[i].Unbounded
 		}
 		if candidates[i].GPUMax != candidates[j].GPUMax {
 			return candidates[i].GPUMax > candidates[j].GPUMax
@@ -777,8 +785,8 @@ func compatibleGPUFlavorNames(cq kueueapi.ClusterQueue, target validationTarget)
 			if _, ok := seen[flavor.Name]; ok {
 				continue
 			}
-			capacity, ok := cq.MaxGPUCapacity(flavor.Name, target.GPUResourceName)
-			if !ok || capacity < int64(target.GPUCount) {
+			capacity, ok := cq.GPUCapacity(flavor.Name, target.GPUResourceName)
+			if !ok || !capacity.CanAdmit(int64(target.GPUCount)) {
 				continue
 			}
 			seen[flavor.Name] = struct{}{}

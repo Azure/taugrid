@@ -680,6 +680,314 @@ func testGPUNode(name string, nodeLabels map[string]string, allocatable corev1.R
 	}
 }
 
+func TestWorkloadProfileGPUClassCapabilitiesRequireSingleNodeOrNodeShapeCapacity(t *testing.T) {
+	p8 := testWorkloadProfile("train-8g", []string{"alpha"})
+	p8.GPUsPerWorker = 8
+	p8.Placement = profile.PlacementUnconstrained
+	p8.Priorities.DisableDefaultPriorities = true
+	p8.Priorities.WorkloadPriorityClassName = ""
+	p8.Priorities.PodPriorityClassName = ""
+
+	p4 := testWorkloadProfile("train-4g", []string{"alpha"})
+	p4.DefaultLocalQueue = "train-8g"
+	p4.GPUsPerWorker = 4
+	p4.Placement = profile.PlacementUnconstrained
+	p4.Priorities.DisableDefaultPriorities = true
+	p4.Priorities.WorkloadPriorityClassName = ""
+	p4.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p8, p4})
+	cluster.Spec.Nodes.LabelRules = []tauv1alpha1.TauNodeLabelRule{
+		{
+			Match: tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_NC48ads_A100_v4", "Standard_NC96ads_A100_v4"}},
+			Labels: map[string]string{
+				"kueue.azure.com/gpu-series": "nc-a100-v4",
+				labelkeys.LabelGPUClass:      "a100-80gb",
+			},
+		},
+		{
+			Match: tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_ND96isr_H200_v5"}},
+			Labels: map[string]string{
+				"kueue.azure.com/gpu-series": "nd-h200-v5",
+				labelkeys.LabelGPUClass:      "h200-141gb",
+			},
+		},
+	}
+
+	cq := testGPUClusterQueue("gpu-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "a100-4g-live",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "h200-8g-live",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "a100-4g-sku-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "a100-4g-series-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "gb200-unknown-shape-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "unlabeled-pool-zero",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+		{
+			"coveredResources": []any{"gpu.nvidia.com"},
+			"flavors": []any{
+				map[string]any{
+					"name": "dra-a100-4g-live",
+					"resources": []any{
+						map[string]any{"name": "gpu.nvidia.com", "nominalQuota": "8"},
+					},
+				},
+				map[string]any{
+					"name": "dra-h100-8g-live",
+					"resources": []any{
+						map[string]any{"name": "gpu.nvidia.com", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+
+	objects := []client.Object{
+		testLocalQueue("alpha", "train-8g", "gpu-cq"),
+		cq,
+		testLabeledResourceFlavor("a100-4g-live", map[string]string{"pool": "a100-4g-live"}),
+		testLabeledResourceFlavor("h200-8g-live", map[string]string{"pool": "h200-8g-live"}),
+		testLabeledResourceFlavor("a100-4g-sku-zero", map[string]string{
+			azureVMSizeLabel:        "Standard_NC96ads_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}),
+		testLabeledResourceFlavor("a100-4g-series-zero", map[string]string{
+			"kueue.azure.com/gpu-series": "nc-a100-v4",
+			labelkeys.LabelGPUClass:      "a100-80gb",
+		}),
+		testLabeledResourceFlavor("gb200-unknown-shape-zero", map[string]string{
+			labelkeys.LabelGPUClass: "gb200-192gb",
+		}),
+		testLabeledResourceFlavor("unlabeled-pool-zero", map[string]string{
+			"pool": "unlabeled-pool-zero",
+		}),
+		testLabeledResourceFlavor("dra-a100-4g-live", map[string]string{"pool": "dra-a100-4g-live"}),
+		testLabeledResourceFlavor("dra-h100-8g-live", map[string]string{"pool": "dra-h100-8g-live"}),
+		// Two 4-GPU A100 nodes satisfy 8 GPUs of aggregate quota, but neither node can run an 8-GPU worker.
+		testGPUNode("a100-4g-0", map[string]string{
+			"pool":                  "a100-4g-live",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+		testGPUNode("a100-4g-1", map[string]string{
+			"pool":                  "a100-4g-live",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+		// One 8-GPU H200 node satisfies an 8-GPU worker.
+		testGPUNode("h200-8g-0", map[string]string{
+			"pool":                  "h200-8g-live",
+			labelkeys.LabelGPUClass: "h200-141gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+		// Two 4-GPU DRA A100 nodes cannot satisfy an 8-GPU DRA worker.
+		testGPUNode("dra-a100-0", map[string]string{
+			"pool":                  "dra-a100-4g-live",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{}, true, false),
+		testGPUNode("dra-a100-1", map[string]string{
+			"pool":                  "dra-a100-4g-live",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{}, true, false),
+		testResourceSlice("slice-dra-a100-0", "dra-a100-0", "gpu.nvidia.com", []string{"gpu-0", "gpu-1", "gpu-2", "gpu-3"}),
+		testResourceSlice("slice-dra-a100-1", "dra-a100-1", "gpu.nvidia.com", []string{"gpu-0", "gpu-1", "gpu-2", "gpu-3"}),
+		// One 8-GPU DRA H100 node split across two 4-device ResourceSlices satisfies an 8-GPU DRA worker.
+		testGPUNode("dra-h100-0", map[string]string{
+			"pool":                  "dra-h100-8g-live",
+			labelkeys.LabelGPUClass: "h100-80gb",
+		}, corev1.ResourceList{}, true, false),
+		testResourceSlice("slice-dra-h100-0a", "dra-h100-0", "gpu.nvidia.com", []string{"gpu-0", "gpu-1", "gpu-2", "gpu-3"}),
+		testResourceSlice("slice-dra-h100-0b", "dra-h100-0", "gpu.nvidia.com", []string{"gpu-4", "gpu-5", "gpu-6", "gpu-7"}),
+	}
+
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	byName := make(map[string]profile.ResolvedWorkloadProfile, len(state.status.Profiles))
+	for _, resolved := range state.status.Profiles {
+		byName[resolved.Name] = resolved
+	}
+
+	// 8-GPU profile: rejects live 4-GPU A100 nodes and scaled-down 4-GPU A100 shapes,
+	// accepts live 8-GPU H200 and preserves scaled-down pools without a smaller configured node shape.
+	cap8, published := byName["train-8g"].GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published {
+		t.Fatal("train-8g nvidia.com/gpu capability not published")
+	}
+	if !slices.Equal(cap8.GPUClasses, []string{"gb200-192gb", "h200-141gb"}) {
+		t.Fatalf("train-8g nvidia.com/gpu GPUClasses = %v, want [gb200-192gb h200-141gb]", cap8.GPUClasses)
+	}
+	for _, rejected := range []string{"a100-4g-live", "a100-4g-sku-zero", "a100-4g-series-zero"} {
+		if cap8.FlavorAllowsGPUClass(rejected, "a100-80gb") {
+			t.Fatalf("train-8g unexpectedly allowed 4-GPU flavor %q for a100-80gb: %#v", rejected, cap8.Flavors)
+		}
+	}
+	if !cap8.FlavorAllowsGPUClass("h200-8g-live", "h200-141gb") {
+		t.Fatalf("train-8g should allow 8-GPU live h200-8g-live: %#v", cap8.Flavors)
+	}
+	if !cap8.FlavorAllowsGPUClass("gb200-unknown-shape-zero", "gb200-192gb") {
+		t.Fatalf("train-8g should preserve scaled-down gb200-unknown-shape-zero: %#v", cap8.Flavors)
+	}
+	unlabeledCap, ok := cap8.FlavorCapability("unlabeled-pool-zero")
+	if !ok || !unlabeledCap.Unobserved {
+		t.Fatalf("train-8g should keep scaled-down unlabeled-pool-zero unobserved, got (%#v, %v)", unlabeledCap, ok)
+	}
+
+	draCap8, published := byName["train-8g"].GPUClassCapabilityFor("gpu-cq", "gpu.nvidia.com")
+	if !published || !slices.Equal(draCap8.GPUClasses, []string{"h100-80gb"}) {
+		t.Fatalf("train-8g DRA GPUClasses = (%v, %v), want ([h100-80gb], true)", draCap8.GPUClasses, published)
+	}
+	if draCap8.FlavorAllowsGPUClass("dra-a100-4g-live", "a100-80gb") {
+		t.Fatalf("train-8g DRA unexpectedly allowed 4-GPU dra-a100-4g-live: %#v", draCap8.Flavors)
+	}
+
+	// 4-GPU profile: accepts live 4-GPU A100 nodes and scaled-down 4-GPU A100 shapes too.
+	cap4, published := byName["train-4g"].GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published {
+		t.Fatal("train-4g nvidia.com/gpu capability not published")
+	}
+	if !slices.Equal(cap4.GPUClasses, []string{"a100-80gb", "gb200-192gb", "h200-141gb"}) {
+		t.Fatalf("train-4g nvidia.com/gpu GPUClasses = %v, want [a100-80gb gb200-192gb h200-141gb]", cap4.GPUClasses)
+	}
+	for _, allowed := range []string{"a100-4g-live", "a100-4g-sku-zero", "a100-4g-series-zero"} {
+		if !cap4.FlavorAllowsGPUClass(allowed, "a100-80gb") {
+			t.Fatalf("train-4g should allow 4-GPU flavor %q for a100-80gb: %#v", allowed, cap4.Flavors)
+		}
+	}
+	draCap4, published := byName["train-4g"].GPUClassCapabilityFor("gpu-cq", "gpu.nvidia.com")
+	if !published || !slices.Equal(draCap4.GPUClasses, []string{"a100-80gb", "h100-80gb"}) {
+		t.Fatalf("train-4g DRA GPUClasses = (%v, %v), want ([a100-80gb h100-80gb], true)", draCap4.GPUClasses, published)
+	}
+}
+
+func TestWorkloadProfileGPUClassCapabilitiesCohortOmittedVsExplicitZeroBorrowingLimit(t *testing.T) {
+	p := testWorkloadProfile("cohort-gpu", []string{"alpha", "beta"})
+	p.GPUsPerWorker = 4
+	p.Placement = profile.PlacementUnconstrained
+	p.Priorities.DisableDefaultPriorities = true
+	p.Priorities.WorkloadPriorityClassName = ""
+	p.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p})
+	cohortCQ := testGPUClusterQueue("cohort-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "a100-omitted-borrow",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "0"},
+					},
+				},
+				map[string]any{
+					"name": "h200-null-borrow",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "0", "borrowingLimit": nil},
+					},
+				},
+				map[string]any{
+					"name": "h100-zero-borrow",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "0", "borrowingLimit": "0"},
+					},
+				},
+				map[string]any{
+					"name": "a10-insufficient-borrow",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "1", "borrowingLimit": "2"},
+					},
+				},
+			},
+		},
+	})
+	cohortCQ.Object["spec"].(map[string]any)["cohortName"] = "shared-cohort"
+
+	standaloneCQ := testGPUClusterQueue("standalone-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "a100-omitted-borrow",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "0"},
+					},
+				},
+			},
+		},
+	})
+
+	objects := []client.Object{
+		testLocalQueue("alpha", "cohort-gpu", "cohort-cq"),
+		testLocalQueue("beta", "cohort-gpu", "standalone-cq"),
+		cohortCQ,
+		standaloneCQ,
+		testLabeledResourceFlavor("a100-omitted-borrow", map[string]string{"pool": "a100"}),
+		testLabeledResourceFlavor("h200-null-borrow", map[string]string{"pool": "h200"}),
+		testLabeledResourceFlavor("h100-zero-borrow", map[string]string{"pool": "h100"}),
+		testLabeledResourceFlavor("a10-insufficient-borrow", map[string]string{"pool": "a10"}),
+		testGPUNode("a100-0", map[string]string{"pool": "a100", labelkeys.LabelGPUClass: "a100-80gb"},
+			corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+		testGPUNode("h200-0", map[string]string{"pool": "h200", labelkeys.LabelGPUClass: "h200-141gb"},
+			corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+		testGPUNode("h100-0", map[string]string{"pool": "h100", labelkeys.LabelGPUClass: "h100-80gb"},
+			corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, false),
+		testGPUNode("a10-0", map[string]string{"pool": "a10", labelkeys.LabelGPUClass: "a10-24gb"},
+			corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+	}
+
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	resolved := state.status.Profiles[0]
+
+	cohortClasses, published := resolved.GPUClassesFor("cohort-cq", "nvidia.com/gpu")
+	if !published || !slices.Equal(cohortClasses, []string{"a100-80gb", "h200-141gb"}) {
+		t.Fatalf("cohort-cq GPUClassesFor = (%v, %v), want ([a100-80gb h200-141gb], true)", cohortClasses, published)
+	}
+	standaloneClasses, published := resolved.GPUClassesFor("standalone-cq", "nvidia.com/gpu")
+	if !published || len(standaloneClasses) != 0 {
+		t.Fatalf("standalone-cq GPUClassesFor = (%v, %v), want (nil, true)", standaloneClasses, published)
+	}
+}
+
 func testResourceSlice(name, nodeName, driver string, devices []string) *unstructured.Unstructured {
 	rawDevices := make([]any, 0, len(devices))
 	for _, d := range devices {

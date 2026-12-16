@@ -1583,6 +1583,154 @@ func TestValidateSelectionChecksRequestedResourceGroupsAndIgnoresUnrequestedCPUG
 	}
 }
 
+func TestValidateSelectionAndSelectQueueAlignCohortOmittedBorrowingLimit(t *testing.T) {
+	cohortCQ := `{
+		"metadata":{"name":"cohort-cq"},
+		"spec":{
+			"cohortName":"shared-cohort",
+			"resourceGroups":[{
+				"coveredResources":["nvidia.com/gpu"],
+				"flavors":[
+					{"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]},
+					{"name":"h100-explicit-zero","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":"0"}]}
+				]
+			}]
+		},
+		"status":{"conditions":[{"type":"Active","status":"True"}]}
+	}`
+	standaloneCQ := `{
+		"metadata":{"name":"standalone-cq"},
+		"spec":{
+			"resourceGroups":[{
+				"coveredResources":["nvidia.com/gpu"],
+				"flavors":[
+					{"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]}
+				]
+			}]
+		},
+		"status":{"conditions":[{"type":"Active","status":"True"}]}
+	}`
+
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "cohort-q", "-o", "json"):     localQueueObject("cohort-q", "cohort-cq", nil),
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "standalone-q", "-o", "json"): localQueueObject("standalone-q", "standalone-cq", nil),
+			validationKey("-n", "ray", "get", "localqueues.kueue.x-k8s.io", "-o", "json"): `{"items":[` +
+				localQueueObject("cohort-q", "cohort-cq", nil) + `,` +
+				localQueueObject("standalone-q", "standalone-cq", nil) + `]}`,
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "cohort-cq", "-o", "json"):     cohortCQ,
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "standalone-cq", "-o", "json"): standaloneCQ,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-omitted", "-o", "json"): resourceFlavorObjectWithLabels(
+				"a100-omitted", map[string]string{"pool": "a100"}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "h100-explicit-zero", "-o", "json"): resourceFlavorObjectWithLabels(
+				"h100-explicit-zero", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH10080GB}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	capabilities := []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "cohort-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassA10080GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				{ResourceFlavor: "a100-omitted", GPUClasses: []string{topology.GPUClassA10080GB}},
+			},
+		},
+	}
+
+	// Cohort flavor with nominalQuota=0 and omitted borrowingLimit must be accepted.
+	report, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "cohort-q",
+		ClusterQueue:         "cohort-cq",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+		RequestedResources:   []string{kueueapi.GPUResourceDevicePlugin},
+	})
+	if err != nil {
+		t.Fatalf("ValidateSelection(cohort omitted borrowingLimit) error = %v, want nil", err)
+	}
+	if report.ResourceFlavor != "a100-omitted" {
+		t.Fatalf("ResourceFlavor = %q, want a100-omitted", report.ResourceFlavor)
+	}
+	if report.GPUMax != 0 {
+		t.Fatalf("GPUMax = %d, want 0 (unbounded cohort borrowing)", report.GPUMax)
+	}
+
+	// Cohort flavor with nominalQuota=0 and explicit borrowingLimit="0" must still be rejected.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:          "ray",
+		QueueName:          "cohort-q",
+		ClusterQueue:       "cohort-cq",
+		GPUClass:           topology.GPUClassH10080GB,
+		NodeSelector:       map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH10080GB},
+		GPUCount:           1,
+		GPUResourceName:    kueueapi.GPUResourceDevicePlugin,
+		RequestedResources: []string{kueueapi.GPUResourceDevicePlugin},
+	}); err == nil {
+		t.Fatal("expected cohort flavor with explicit borrowingLimit=0 to be rejected")
+	}
+
+	// Non-cohort flavor with nominalQuota=0 and omitted borrowingLimit must still be rejected.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:          "ray",
+		QueueName:          "standalone-q",
+		ClusterQueue:       "standalone-cq",
+		GPUClass:           topology.GPUClassA10080GB,
+		NodeSelector:       map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:           1,
+		GPUResourceName:    kueueapi.GPUResourceDevicePlugin,
+		RequestedResources: []string{kueueapi.GPUResourceDevicePlugin},
+	}); err == nil {
+		t.Fatal("expected standalone flavor with nominalQuota=0 and omitted borrowingLimit to be rejected")
+	}
+
+	// CatalogTopologyContract path must also accept a cohort flavor with omitted borrowingLimit.
+	runner.outputs[validationKey("get", "resourceflavor.kueue.x-k8s.io", "a100-omitted", "-o", "json")] = resourceFlavorObjectWithLabels(
+		"a100-omitted", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB}, "taugrid-gpu-topology", "")
+	topoReport, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:               "ray",
+		QueueName:               "cohort-q",
+		ClusterQueue:            "cohort-cq",
+		GPUClass:                topology.GPUClassA10080GB,
+		GPUClassCapabilities:    capabilities,
+		TopologyName:            "taugrid-gpu-topology",
+		CatalogTopologyContract: true,
+		TopologyRequest:         true,
+		NodeSelector:            map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:                8,
+		GPUResourceName:         kueueapi.GPUResourceDevicePlugin,
+		RequestedResources:      []string{kueueapi.GPUResourceDevicePlugin},
+	})
+	if err != nil {
+		t.Fatalf("ValidateSelection(catalog topology + cohort omitted borrowingLimit) error = %v, want nil", err)
+	}
+	if topoReport.ResourceFlavor != "a100-omitted" {
+		t.Fatalf("topoReport.ResourceFlavor = %q, want a100-omitted", topoReport.ResourceFlavor)
+	}
+
+	// SelectQueue (policy.queue=auto) must select cohort-q when borrowingLimit is omitted and reject explicit zero / standalone.
+	selected, _, err := SelectQueue(context.Background(), runner, AutoSelectOptions{
+		Namespace:          "ray",
+		GPUCount:           8,
+		GPUClass:           topology.GPUClassA10080GB,
+		NodeSelector:       map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		TopologyRequest:    true,
+		GPUResourceName:    kueueapi.GPUResourceDevicePlugin,
+		RequestedResources: []string{kueueapi.GPUResourceDevicePlugin},
+	})
+	if err != nil {
+		t.Fatalf("SelectQueue(cohort omitted borrowingLimit) error = %v, want nil", err)
+	}
+	if selected.QueueName != "cohort-q" || selected.ResourceFlavor != "a100-omitted" || !selected.Unbounded {
+		t.Fatalf("SelectQueue selected = %+v, want unbounded cohort-q/a100-omitted", selected)
+	}
+}
+
 func localQueueObject(name, clusterQueue string, labels map[string]string) string {
 	return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"ray","labels":%s},"spec":{"clusterQueue":%q}}`, name, labelsJSON(labels), clusterQueue)
 }

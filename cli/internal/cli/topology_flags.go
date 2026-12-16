@@ -249,7 +249,11 @@ func formatQueueCandidates(candidates []queueresolve.QueueCandidate) string {
 	var b strings.Builder
 	b.WriteString("\nvisible queues:")
 	for _, c := range candidates {
-		fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=%d", c.QueueName, c.ClusterQueue, c.ResourceFlavor, c.GPUMax)
+		if c.Unbounded {
+			fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=unbounded", c.QueueName, c.ClusterQueue, c.ResourceFlavor)
+		} else {
+			fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=%d", c.QueueName, c.ClusterQueue, c.ResourceFlavor, c.GPUMax)
+		}
 		if c.Reason != "" {
 			fmt.Fprintf(&b, " (%s)", c.Reason)
 		}

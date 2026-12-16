@@ -81,3 +81,59 @@ func TestMaxGPUCapacityIncludesBorrowingLimitPerFlavor(t *testing.T) {
 		t.Errorf("MaxGPUCapacity(\"\") = (%d, %v), want (12, true)", got, ok)
 	}
 }
+
+func TestGPUCapacityDistinguishesOmittedCohortBorrowingLimitFromExplicitZero(t *testing.T) {
+	cq := clusterQueueFrom(t, `{"spec":{"cohortName":"shared-cohort","resourceGroups":[{"flavors":[
+      {"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]},
+      {"name":"h200-null","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":null}]},
+      {"name":"h100-zero-str","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":"0"}]},
+      {"name":"h100-zero-num","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":0}]},
+      {"name":"a100-partial-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4"}]},
+      {"name":"a100-partial-zero","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4","borrowingLimit":"0"}]}
+    ]}]}}`)
+
+	for _, tc := range []struct {
+		flavor    string
+		wantCap   ResourceCapacity
+		wantHas   bool
+		wantAdmit int64
+		canAdmit  bool
+	}{
+		{"a100-omitted", ResourceCapacity{Limit: 0, Unbounded: true}, true, 8, true},
+		{"h200-null", ResourceCapacity{Limit: 0, Unbounded: true}, true, 8, true},
+		{"h100-zero-str", ResourceCapacity{Limit: 0, Unbounded: false}, false, 1, false},
+		{"h100-zero-num", ResourceCapacity{Limit: 0, Unbounded: false}, false, 1, false},
+		{"a100-partial-omitted", ResourceCapacity{Limit: 4, Unbounded: true}, true, 8, true},
+		{"a100-partial-zero", ResourceCapacity{Limit: 4, Unbounded: false}, true, 8, false},
+	} {
+		got, ok := cq.GPUCapacity(tc.flavor, "nvidia.com/gpu")
+		if !ok {
+			t.Fatalf("GPUCapacity(%q) returned ok=false, want true", tc.flavor)
+		}
+		if got != tc.wantCap {
+			t.Errorf("GPUCapacity(%q) = %+v, want %+v", tc.flavor, got, tc.wantCap)
+		}
+		if got.HasCapacity() != tc.wantHas {
+			t.Errorf("GPUCapacity(%q).HasCapacity() = %v, want %v", tc.flavor, got.HasCapacity(), tc.wantHas)
+		}
+		if got.CanAdmit(tc.wantAdmit) != tc.canAdmit {
+			t.Errorf("GPUCapacity(%q).CanAdmit(%d) = %v, want %v", tc.flavor, tc.wantAdmit, got.CanAdmit(tc.wantAdmit), tc.canAdmit)
+		}
+	}
+
+	flavor, cap, ok := cq.BestGPUFlavor(map[string]bool{"a100-omitted": true}, "nvidia.com/gpu")
+	if !ok || flavor != "a100-omitted" || !cap.Unbounded {
+		t.Fatalf("BestGPUFlavor(a100-omitted) = (%q, %+v, %v), want unbounded a100-omitted", flavor, cap, ok)
+	}
+	if flavor, cap, ok := cq.BestGPUFlavor(map[string]bool{"h100-zero-str": true, "h100-zero-num": true}, "nvidia.com/gpu"); ok {
+		t.Fatalf("BestGPUFlavor(explicit zero borrowingLimit) = (%q, %+v, %v), want false", flavor, cap, ok)
+	}
+
+	noCohort := clusterQueueFrom(t, `{"spec":{"resourceGroups":[{"flavors":[
+      {"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]}
+    ]}]}}`)
+	got, ok := noCohort.GPUCapacity("a100-omitted", "nvidia.com/gpu")
+	if !ok || got.HasCapacity() || got.Unbounded {
+		t.Fatalf("non-cohort GPUCapacity(a100-omitted) = (%+v, %v), want bounded zero", got, ok)
+	}
+}

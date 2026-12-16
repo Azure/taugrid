@@ -244,17 +244,54 @@ func (cq ClusterQueue) NominalGPU(flavor string) (int64, bool) {
 	return 0, false
 }
 
-func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool) {
+type ResourceCapacity struct {
+	Limit     int64
+	Unbounded bool
+}
+
+func (c ResourceCapacity) HasCapacity() bool {
+	return c.Unbounded || c.Limit > 0
+}
+
+func (c ResourceCapacity) CanAdmit(requested int64) bool {
+	if requested <= 0 {
+		return true
+	}
+	return c.Unbounded || c.Limit >= requested
+}
+
+// EvaluateQuotaCapacity computes the effective capacity of a Kueue resource quota entry.
+// When borrowingLimit is omitted (nil) and hasCohort is true, borrowing is unbounded within the cohort.
+// An explicit borrowingLimit of 0 disables borrowing even in a cohort.
+func EvaluateQuotaCapacity(nominal int64, borrowingLimit *int64, hasCohort bool) ResourceCapacity {
+	if borrowingLimit == nil {
+		if hasCohort {
+			return ResourceCapacity{Limit: nominal, Unbounded: true}
+		}
+		return ResourceCapacity{Limit: nominal}
+	}
+	return ResourceCapacity{Limit: nominal + *borrowingLimit}
+}
+
+func capacityGreater(a, b ResourceCapacity) bool {
+	if a.Unbounded != b.Unbounded {
+		return a.Unbounded
+	}
+	return a.Limit > b.Limit
+}
+
+func (cq ClusterQueue) GPUCapacity(flavor, resourceName string) (ResourceCapacity, bool) {
+	hasCohort := cq.Cohort() != ""
 	if flavor == "" {
-		var best int64
+		var best ResourceCapacity
 		var found bool
 		for _, rg := range cq.Spec.ResourceGroups {
 			for _, f := range rg.Flavors {
-				cap, ok := gpuCapacityForFlavor(f, resourceName)
+				cap, ok := gpuCapacityForFlavor(f, resourceName, hasCohort)
 				if !ok {
 					continue
 				}
-				if !found || cap > best {
+				if !found || capacityGreater(cap, best) {
 					best = cap
 				}
 				found = true
@@ -267,18 +304,27 @@ func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool)
 			if f.Name != flavor {
 				continue
 			}
-			if cap, ok := gpuCapacityForFlavor(f, resourceName); ok {
+			if cap, ok := gpuCapacityForFlavor(f, resourceName, hasCohort); ok {
 				return cap, true
 			}
 		}
 	}
-	return 0, false
+	return ResourceCapacity{}, false
 }
 
-func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resourceName string) (string, int64, bool) {
+func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool) {
+	cap, ok := cq.GPUCapacity(flavor, resourceName)
+	if !ok {
+		return 0, false
+	}
+	return cap.Limit, true
+}
+
+func (cq ClusterQueue) BestGPUFlavor(allowedFlavors map[string]bool, resourceName string) (string, ResourceCapacity, bool) {
+	hasCohort := cq.Cohort() != ""
 	type candidate struct {
 		name string
-		cap  int64
+		cap  ResourceCapacity
 	}
 	var candidates []candidate
 	for _, rg := range cq.Spec.ResourceGroups {
@@ -286,31 +332,46 @@ func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resource
 			if allowedFlavors != nil && !allowedFlavors[f.Name] {
 				continue
 			}
-			cap, ok := gpuCapacityForFlavor(f, resourceName)
-			if !ok || cap <= 0 {
+			cap, ok := gpuCapacityForFlavor(f, resourceName, hasCohort)
+			if !ok || !cap.HasCapacity() {
 				continue
 			}
 			candidates = append(candidates, candidate{name: f.Name, cap: cap})
 		}
 	}
 	if len(candidates) == 0 {
-		return "", 0, false
+		return "", ResourceCapacity{}, false
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].cap != candidates[j].cap {
-			return candidates[i].cap > candidates[j].cap
+			return capacityGreater(candidates[i].cap, candidates[j].cap)
 		}
 		return candidates[i].name < candidates[j].name
 	})
 	return candidates[0].name, candidates[0].cap, true
 }
 
-func gpuCapacityForFlavor(f ClusterQueueFlavorQuota, resourceName string) (int64, bool) {
-	var total int64
+func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resourceName string) (string, int64, bool) {
+	name, cap, ok := cq.BestGPUFlavor(allowedFlavors, resourceName)
+	if !ok {
+		return "", 0, false
+	}
+	return name, cap.Limit, true
+}
+
+func gpuCapacityForFlavor(f ClusterQueueFlavorQuota, resourceName string, hasCohort bool) (ResourceCapacity, bool) {
+	var total ResourceCapacity
 	var found bool
 	for _, r := range f.Resources {
 		if (resourceName == "" && isGPUResource(r.Name)) || r.Name == resourceName {
-			total += r.NominalQuota.Int64() + r.BorrowingLimit.Int64()
+			var borrowing *int64
+			if !r.BorrowingLimit.Empty() {
+				b := r.BorrowingLimit.Int64()
+				borrowing = &b
+			}
+			cap := EvaluateQuotaCapacity(r.NominalQuota.Int64(), borrowing, hasCohort)
+			total.Limit += cap.Limit
+			total.Unbounded = total.Unbounded || cap.Unbounded
 			found = true
 		}
 	}

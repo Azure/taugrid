@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	tauv1alpha1 "github.com/Azure/taugrid/controllers/tau-core/api/v1alpha1"
 	"github.com/Azure/taugrid/controllers/tau-core/internal/labelkeys"
+	"github.com/Azure/taugrid/core/kueueapi"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/workloadmeta"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -50,7 +53,7 @@ type profileObservationInventory struct {
 	nodesErr    error
 
 	draNodesLoaded bool
-	draNodes       map[string]bool
+	draNodes       map[string]int64
 	draNodesErr    error
 
 	csiCapacitiesLoaded bool
@@ -69,7 +72,7 @@ func (inv *profileObservationInventory) listNodes(ctx context.Context) (*corev1.
 	return &inv.nodes, nil
 }
 
-func (inv *profileObservationInventory) listDRAGPUNodes(ctx context.Context) (map[string]bool, error) {
+func (inv *profileObservationInventory) listDRAGPUNodes(ctx context.Context) (map[string]int64, error) {
 	if !inv.draNodesLoaded {
 		inv.draNodes, inv.draNodesErr = inv.reconciler.listDRAGPUNodes(ctx)
 		inv.draNodesLoaded = true
@@ -417,7 +420,15 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 	}
 
 	if flavorsOK && normalized.ExecutionTarget == profile.ExecutionTargetSingleCluster && normalized.GPUsPerWorker > 0 {
-		capabilities, err := r.observeGPUClassCapabilities(ctx, normalized, clusterQueueGroups, clusterQueueCohorts, flavorNodeLabels, inventory)
+		capabilities, err := r.observeGPUClassCapabilities(
+			ctx,
+			normalized,
+			cluster.Spec.Nodes.LabelRules,
+			clusterQueueGroups,
+			clusterQueueCohorts,
+			flavorNodeLabels,
+			inventory,
+		)
 		observationErr = errors.Join(observationErr, err)
 		if err == nil {
 			resolved.GPUClassCapabilities = capabilities
@@ -901,21 +912,114 @@ func parseUnstructuredQuantity(raw any) (resource.Quantity, bool) {
 	}
 }
 
-func flavorCoversGPUResource(fq clusterQueueFlavorQuota, groupCovered []string, resourceName string, hasCohort bool) bool {
+func flavorCoversGPUResource(fq clusterQueueFlavorQuota, groupCovered []string, resourceName string, hasCohort bool, requiredGPUs int64) bool {
 	if len(fq.resources) > 0 {
 		q, ok := fq.resources[resourceName]
 		if !ok {
 			return false
 		}
-		if q.nominal.Sign() > 0 {
-			return true
-		}
+		var borrowing *int64
 		if q.borrowing != nil {
-			return q.borrowing.Sign() > 0
+			b := q.borrowing.Value()
+			borrowing = &b
 		}
-		return hasCohort
+		return kueueapi.EvaluateQuotaCapacity(q.nominal.Value(), borrowing, hasCohort).CanAdmit(requiredGPUs)
 	}
 	return slices.Contains(groupCovered, resourceName)
+}
+
+var knownAzureGPUVMGPUs = map[string]int64{
+	"Standard_NV6ads_A10_v5":         1,
+	"Standard_NV12ads_A10_v5":        1,
+	"Standard_NV18ads_A10_v5":        1,
+	"Standard_NV36ads_A10_v5":        1,
+	"Standard_NV36adms_A10_v5":       1,
+	"Standard_NV72ads_A10_v5":        2,
+	"Standard_NC24ads_A100_v4":       1,
+	"Standard_NC48ads_A100_v4":       2,
+	"Standard_NC96ads_A100_v4":       4,
+	"Standard_ND96asr_v4":            8,
+	"Standard_ND96amsr_A100_v4":      8,
+	"Standard_NC40ads_H100_v5":       1,
+	"Standard_NC80adis_H100_v5":      2,
+	"Standard_NCC40ads_H100_v5":      1,
+	"Standard_ND96isr_H100_v5":       8,
+	"Standard_ND96isr_H200_v5":       8,
+	"Standard_ND96isr_GB200_v6":      4,
+	"Standard_ND128isr_NDR_GB200_v6": 4,
+	"Standard_ND128isr_GB300_v6":     4,
+	"Standard_ND128isrG5_GB300_v6":   4,
+}
+
+func configuredNodeGPUCapacity(
+	combined map[string]string,
+	labelRules []tauv1alpha1.TauNodeLabelRule,
+	resourceName string,
+) (int64, bool) {
+	if resourceName != nvidiaGPUResourceName && resourceName != draGPUResourceName {
+		return 0, false
+	}
+	if rawCount, ok := combined[workloadmeta.LabelGPUCount]; ok {
+		if count, err := strconv.ParseInt(strings.TrimSpace(rawCount), 10, 64); err == nil && count > 0 {
+			return count, true
+		}
+	}
+	for _, key := range []string{azureVMSizeLabel, "beta.kubernetes.io/instance-type", "aks.azure.com/instance-type"} {
+		if vmSize := strings.TrimSpace(combined[key]); vmSize != "" {
+			count, ok := knownAzureGPUVMGPUs[vmSize]
+			return count, ok
+		}
+	}
+	if len(labelRules) == 0 || len(combined) == 0 {
+		return 0, false
+	}
+	ruleKeys := make(map[string]struct{})
+	for _, rule := range labelRules {
+		for k := range rule.Labels {
+			if _, ok := combined[k]; ok {
+				ruleKeys[k] = struct{}{}
+			}
+		}
+	}
+	if len(ruleKeys) == 0 {
+		return 0, false
+	}
+	var maxGPUs int64
+	matchedRule := false
+	for _, rule := range labelRules {
+		if !labelMapsCompatible(rule.Match.Labels, combined) || !labelMapsCompatible(rule.Labels, combined) {
+			continue
+		}
+		coversAllKeys := true
+		for k := range ruleKeys {
+			if v, ok := rule.Labels[k]; !ok || v != combined[k] {
+				if mv, mok := rule.Match.Labels[k]; !mok || mv != combined[k] {
+					coversAllKeys = false
+					break
+				}
+			}
+		}
+		if !coversAllKeys {
+			continue
+		}
+		if len(rule.Match.VMSizes) == 0 {
+			return 0, false
+		}
+		matchedRule = true
+		for _, vmSize := range rule.Match.VMSizes {
+			count, ok := knownAzureGPUVMGPUs[strings.TrimSpace(vmSize)]
+			if !ok {
+				return 0, false
+			}
+			if count > maxGPUs {
+				maxGPUs = count
+			}
+		}
+	}
+	if !matchedRule {
+		return 0, false
+	}
+	return maxGPUs, true
 }
 
 func nodeMatchesExactLabels(nodeLabels, required map[string]string) bool {
@@ -989,7 +1093,7 @@ func matchesRequiredOtherResourceGroups(
 	return true
 }
 
-func (r *TauClusterReconciler) listDRAGPUNodes(ctx context.Context) (map[string]bool, error) {
+func (r *TauClusterReconciler) listDRAGPUNodes(ctx context.Context) (map[string]int64, error) {
 	var list unstructured.UnstructuredList
 	var listErr error
 	for _, gvk := range []schema.GroupVersionKind{resourceSliceV1GVK, resourceSliceV1Beta1GVK} {
@@ -1006,13 +1110,16 @@ func (r *TauClusterReconciler) listDRAGPUNodes(ctx context.Context) (map[string]
 	if listErr != nil {
 		return nil, nil
 	}
-	out := make(map[string]bool)
+	seenByNode := make(map[string]map[string]struct{})
 	for _, item := range list.Items {
 		driver, _, _ := unstructured.NestedString(item.Object, "spec", "driver")
 		nodeName, _, _ := unstructured.NestedString(item.Object, "spec", "nodeName")
-		if strings.TrimSpace(nodeName) == "" || strings.TrimSpace(driver) != draGPUResourceName {
+		nodeName = strings.TrimSpace(nodeName)
+		if nodeName == "" || strings.TrimSpace(driver) != draGPUResourceName {
 			continue
 		}
+		poolName, _, _ := unstructured.NestedString(item.Object, "spec", "pool", "name")
+		poolName = strings.TrimSpace(poolName)
 		devices, _, _ := unstructured.NestedSlice(item.Object, "spec", "devices")
 		for _, rawDevice := range devices {
 			dev, ok := rawDevice.(map[string]any)
@@ -1020,11 +1127,19 @@ func (r *TauClusterReconciler) listDRAGPUNodes(ctx context.Context) (map[string]
 				continue
 			}
 			devName, _, _ := unstructured.NestedString(dev, "name")
-			if strings.TrimSpace(devName) != "" {
-				out[strings.TrimSpace(nodeName)] = true
-				break
+			devName = strings.TrimSpace(devName)
+			if devName == "" {
+				continue
 			}
+			if seenByNode[nodeName] == nil {
+				seenByNode[nodeName] = make(map[string]struct{})
+			}
+			seenByNode[nodeName][poolName+"\x00"+devName] = struct{}{}
 		}
+	}
+	out := make(map[string]int64, len(seenByNode))
+	for nodeName, devs := range seenByNode {
+		out[nodeName] = int64(len(devs))
 	}
 	return out, nil
 }
@@ -1032,11 +1147,14 @@ func (r *TauClusterReconciler) listDRAGPUNodes(ctx context.Context) (map[string]
 func (r *TauClusterReconciler) observeGPUClassCapabilities(
 	ctx context.Context,
 	workloadProfile profile.WorkloadProfile,
+	labelRules []tauv1alpha1.TauNodeLabelRule,
 	clusterQueueGroups map[string][]clusterQueueResourceGroup,
 	clusterQueueCohorts map[string]bool,
 	flavorNodeLabels map[string]map[string]string,
 	inventory *profileObservationInventory,
 ) ([]profile.ResolvedGPUClassCapability, error) {
+	requiredGPUs := int64(workloadProfile.GPUsPerWorker)
+	requiredQty := *resource.NewQuantity(requiredGPUs, resource.DecimalSI)
 	cqNames := make([]string, 0, len(clusterQueueGroups))
 	for cqName := range clusterQueueGroups {
 		cqNames = append(cqNames, cqName)
@@ -1087,7 +1205,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 			return nil, fmt.Errorf("list nodes for workload profile GPU classes: %w", err)
 		}
 	}
-	var draNodes map[string]bool
+	var draNodes map[string]int64
 	if needDRA {
 		var err error
 		draNodes, err = inventory.listDRAGPUNodes(ctx)
@@ -1128,7 +1246,7 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 			}
 			for groupIdx, group := range groups {
 				for _, fq := range group.flavors {
-					if !flavorCoversGPUResource(fq, group.coveredResources, resourceName, hasCohort) {
+					if !flavorCoversGPUResource(fq, group.coveredResources, resourceName, hasCohort, requiredGPUs) {
 						continue
 					}
 					fLabels := flavorNodeLabels[fq.name]
@@ -1151,12 +1269,12 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 							continue
 						}
 						if resourceName == draGPUResourceName {
-							if !draNodes[node.Name] {
+							if draNodes[node.Name] < requiredGPUs {
 								continue
 							}
 						} else {
 							qty := node.Status.Allocatable[corev1.ResourceName(resourceName)]
-							if qty.Sign() <= 0 {
+							if qty.Cmp(requiredQty) < 0 {
 								continue
 							}
 						}
@@ -1167,6 +1285,9 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 					}
 					if !flavorHasNode {
 						combined := mergeLabelMaps(fLabels, workloadProfile.NodeSelector)
+						if shapeGPUs, known := configuredNodeGPUCapacity(combined, labelRules, resourceName); known && shapeGPUs < requiredGPUs {
+							continue
+						}
 						if matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
 							return labelMapsCompatible(combined, otherFlavorLabels)
 						}) {
@@ -1274,6 +1395,9 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 					if rawBorrowing, ok := resMap["borrowingLimit"]; ok && rawBorrowing != nil {
 						if q, ok := parseUnstructuredQuantity(rawBorrowing); ok {
 							rq.borrowing = &q
+						} else if s, isStr := rawBorrowing.(string); !isStr || strings.TrimSpace(s) != "" {
+							zero := resource.Quantity{}
+							rq.borrowing = &zero
 						}
 					}
 					fq.resources[resName] = rq
