@@ -303,6 +303,65 @@ func hotVolumeCapacityDeferredProfile(
 	return base
 }
 
+func testSingleAndTwoNodeLargeMemoryProfiles(
+	generation int64,
+	namespace, clusterQueue string,
+) (profile.ResolvedWorkloadProfile, profile.ResolvedWorkloadProfile) {
+	xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xl.Name = "azure.research.large-memory.xl"
+	xl.Applicability.Namespaces = []string{namespace}
+	xl.Applicability.Teams = []string{"research"}
+	xl.Applicability.Lanes = []string{"large-memory"}
+	xl.Placement = profile.PlacementSameHost
+	xl.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: namespace, Name: "jobqueue", ClusterQueue: clusterQueue,
+	}}
+	xl.ClusterQueues = []string{clusterQueue}
+
+	twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	twoNode.Name = "azure.research.large-memory.2node"
+	twoNode.Applicability.Namespaces = []string{namespace}
+	twoNode.Applicability.Teams = []string{"research"}
+	twoNode.Applicability.Lanes = []string{"large-memory"}
+	twoNode.Placement = profile.PlacementSameNetworkDomain
+	twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: namespace, Name: "jobqueue", ClusterQueue: clusterQueue,
+	}}
+	twoNode.ClusterQueues = []string{clusterQueue}
+	return xl, twoNode
+}
+
+func twoNodeBecomesReadyFirstSequence(
+	generation int64,
+	xlReady, twoNodeReady profile.ResolvedWorkloadProfile,
+) [][]profile.ResolvedWorkloadProfile {
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+	twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+	return [][]profile.ResolvedWorkloadProfile{
+		{twoNodeDeferred, xlDeferred},
+		{twoNodeReady, xlDeferred},
+		{twoNodeReady, xlReady},
+	}
+}
+
+func sequentialProfileResolver(
+	t *testing.T,
+	generation int64,
+	steps ...[]profile.ResolvedWorkloadProfile,
+) (func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error), *int) {
+	t.Helper()
+	calls := 0
+	resolve := func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+		calls++
+		idx := calls - 1
+		if idx >= len(steps) {
+			idx = len(steps) - 1
+		}
+		return selectRunWorkloadProfile(ctx, options, clusterProfileProviderWithConditions(t, generation, steps[idx]...))
+	}
+	return resolve, &calls
+}
+
 func runConfigProfileForTest(t *testing.T, configPath string) profile.ResolvedWorkloadProfile {
 	t.Helper()
 	cfg, err := runconfig.Load(configPath)

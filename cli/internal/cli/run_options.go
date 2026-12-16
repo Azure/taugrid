@@ -26,6 +26,8 @@ type runRouting struct {
 	submissionID           string
 	configHash             string
 	workspaceQueueResolved bool
+	workspaceNamespace     string
+	workspaceLocalQueue    string
 	workspaceClusterQueue  string
 	workspaceTeam          string
 }

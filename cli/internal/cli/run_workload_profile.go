@@ -436,11 +436,10 @@ func applySelectedWorkloadProfile(
 		}
 		clusterQueue = resolvedClusterQueue
 	}
-	if o.workspaceQueueResolved {
-		if managedClusterQueue := managedWorkspaceClusterQueueName(o.workspace); managedClusterQueue != "" &&
-			strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue {
-			clusterQueue = managedClusterQueue
-		}
+	if managedClusterQueue := managedWorkspaceClusterQueueName(o.workspace); managedClusterQueue != "" &&
+		strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue &&
+		matchesVerifiedWorkspaceQueueRoute(o, renderProfile.Queue) {
+		clusterQueue = managedClusterQueue
 	}
 	o.selectedWorkloadProfile = &selectedWorkloadProfile{
 		Selection:    selection,
@@ -448,6 +447,18 @@ func applySelectedWorkloadProfile(
 		ClusterQueue: clusterQueue,
 	}
 	return o, nil
+}
+
+func matchesVerifiedWorkspaceQueueRoute(o unresolvedRunOptions, selectedQueue string) bool {
+	if o.workspaceQueueResolved {
+		return true
+	}
+	workspaceNamespace := strings.TrimSpace(o.workspaceNamespace)
+	workspaceQueue := strings.TrimSpace(o.workspaceLocalQueue)
+	return workspaceNamespace != "" &&
+		workspaceQueue != "" &&
+		strings.TrimSpace(o.namespace) == workspaceNamespace &&
+		strings.TrimSpace(selectedQueue) == workspaceQueue
 }
 
 func policyFieldWasExplicit(o unresolvedRunOptions, field string, fallback bool) bool {

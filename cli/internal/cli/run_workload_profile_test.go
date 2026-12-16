@@ -1711,30 +1711,14 @@ func TestAwaitHotVolumeCapacity(t *testing.T) {
 func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 	const generation int64 = 11
 	newPair := func() (profile.ResolvedWorkloadProfile, profile.ResolvedWorkloadProfile) {
-		xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
-		xl.Name = "azure.research.large-memory.xl"
-		xl.Applicability.Namespaces = []string{"research"}
-		xl.Applicability.Teams = []string{"research"}
-		xl.Applicability.Lanes = []string{"large-memory"}
-		xl.Placement = profile.PlacementSameHost
-		xl.LocalQueues = []profile.ResolvedLocalQueue{{
-			Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
-		}}
-		twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
-		twoNode.Name = "azure.research.large-memory.2node"
-		twoNode.Applicability.Namespaces = []string{"research"}
-		twoNode.Applicability.Teams = []string{"research"}
-		twoNode.Applicability.Lanes = []string{"large-memory"}
-		twoNode.Placement = profile.PlacementSameNetworkDomain
-		twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
-			Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
-		}}
-		return xl, twoNode
+		return testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
 	}
 
 	baseInput := func() unresolvedRunOptions {
 		options := defaultRunDispatchOptions()
 		options.engine = runconfig.EngineJob
+		options.launcher = "torchrun"
+		options.script = "train.py"
 		options.namespace = "research"
 		options.team = "research"
 		options.lane = "large-memory"
@@ -1747,11 +1731,10 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 
 	t.Run("preflight single-worker profile stays selected when two-worker profile becomes ready first", func(t *testing.T) {
 		xlReady, twoNodeReady := newPair()
-		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
-		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+		seq := twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)
 
 		input := baseInput()
-		preflightProvider := clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred)
+		preflightProvider := clusterProfileProviderWithConditions(t, generation, seq[0]...)
 		preflight, err := selectRunWorkloadProfile(context.Background(), input, preflightProvider)
 		if err != nil {
 			t.Fatalf("preflight selectRunWorkloadProfile: %v", err)
@@ -1760,21 +1743,12 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 			t.Fatalf("preflight = %q (deferred=%t), want %q (deferred=true)", preflight.profileName, hotVolumeCapacityDeferred(preflight), xlReady.Name)
 		}
 
-		polls := 0
+		resolve, polls := sequentialProfileResolver(t, generation, seq[1:]...)
 		var out bytes.Buffer
 		got, err := awaitHotVolumeCapacity(
 			context.Background(),
 			&out,
-			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
-				polls++
-				var provider *profile.Provider
-				if polls == 1 {
-					provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred)
-				} else {
-					provider = clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady)
-				}
-				return selectRunWorkloadProfile(ctx, o, provider)
-			},
+			resolve,
 			pinDeferredWorkloadProfile(input, preflight),
 			time.Minute,
 			time.Millisecond,
@@ -1782,8 +1756,8 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("awaitHotVolumeCapacity: %v", err)
 		}
-		if polls != 2 {
-			t.Fatalf("polls = %d, want 2", polls)
+		if *polls != 2 {
+			t.Fatalf("polls = %d, want 2", *polls)
 		}
 		if got.profileName != xlReady.Name || got.nodes != 1 || hotVolumeCapacityDeferred(got) {
 			t.Fatalf("resolved = %q (nodes=%d, deferred=%t), want %q (nodes=1, deferred=false)", got.profileName, got.nodes, hotVolumeCapacityDeferred(got), xlReady.Name)
@@ -1795,24 +1769,11 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 
 	t.Run("unpinned await pins first deferred selection for subsequent polls", func(t *testing.T) {
 		xlReady, twoNodeReady := newPair()
-		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
-		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
-
-		polls := 0
+		resolve, polls := sequentialProfileResolver(t, generation, twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)...)
 		got, err := awaitHotVolumeCapacity(
 			context.Background(),
 			io.Discard,
-			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
-				polls++
-				switch polls {
-				case 1:
-					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred))
-				case 2:
-					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred))
-				default:
-					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
-				}
-			},
+			resolve,
 			baseInput(),
 			time.Minute,
 			time.Millisecond,
@@ -1820,8 +1781,8 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("awaitHotVolumeCapacity: %v", err)
 		}
-		if polls != 3 || got.profileName != xlReady.Name || got.nodes != 1 {
-			t.Fatalf("got = %q (nodes=%d, polls=%d), want %q (nodes=1, polls=3)", got.profileName, got.nodes, polls, xlReady.Name)
+		if *polls != 3 || got.profileName != xlReady.Name || got.nodes != 1 {
+			t.Fatalf("got = %q (nodes=%d, polls=%d), want %q (nodes=1, polls=3)", got.profileName, got.nodes, *polls, xlReady.Name)
 		}
 	})
 
@@ -1900,45 +1861,21 @@ func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
 		}
 	})
 
-	t.Run("torchrun job keeps pinned single-worker profile even when two-worker profile becomes ready first", func(t *testing.T) {
+	t.Run("omitting the pin allows ready two-worker profile to win for torchrun", func(t *testing.T) {
 		xlReady, twoNodeReady := newPair()
-		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
-		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+		seq := twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)
 
-		input := baseInput()
-		input.launcher = "torchrun"
-		preflight, err := selectRunWorkloadProfile(
+		got, err := selectRunWorkloadProfile(
 			context.Background(),
-			input,
-			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+			baseInput(),
+			clusterProfileProviderWithConditions(t, generation, seq[1]...),
 		)
 		if err != nil {
-			t.Fatalf("preflight: %v", err)
+			t.Fatalf("selectRunWorkloadProfile: %v", err)
 		}
-		if preflight.profileName != xlReady.Name || !hotVolumeCapacityDeferred(preflight) {
-			t.Fatalf("preflight = %q (deferred=%t), want %q (deferred=true)", preflight.profileName, hotVolumeCapacityDeferred(preflight), xlReady.Name)
-		}
-
-		polls := 0
-		got, err := awaitHotVolumeCapacity(
-			context.Background(),
-			io.Discard,
-			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
-				polls++
-				if polls == 1 {
-					return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred))
-				}
-				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
-			},
-			pinDeferredWorkloadProfile(input, preflight),
-			time.Minute,
-			time.Millisecond,
-		)
-		if err != nil {
-			t.Fatalf("awaitHotVolumeCapacity: %v", err)
-		}
-		if polls != 2 || got.profileName != xlReady.Name || got.nodes != 1 {
-			t.Fatalf("got = %q (nodes=%d, polls=%d), want %q (nodes=1, polls=2)", got.profileName, got.nodes, polls, xlReady.Name)
+		if got.profileName != twoNodeReady.Name || got.nodes != 2 || hotVolumeCapacityDeferred(got) {
+			t.Fatalf("unpinned = %q (nodes=%d, deferred=%t), want %q (nodes=2, deferred=false)",
+				got.profileName, got.nodes, hotVolumeCapacityDeferred(got), twoNodeReady.Name)
 		}
 	})
 
@@ -2032,6 +1969,95 @@ func TestClusterProfileClientFixtureCountsReadyConditions(t *testing.T) {
 			conds, _, _ := unstructured.NestedSlice(cluster.Object, "status", "conditions")
 			if len(conds) != 1 || conds[0].(map[string]any)["status"] != tc.wantAggregateCond {
 				t.Fatalf("aggregate conditions = %#v, want status %q", conds, tc.wantAggregateCond)
+			}
+		})
+	}
+}
+
+func TestRunSelectionAutoQueueWorkspaceBinding(t *testing.T) {
+	const generation int64 = 11
+	managedCQ := managedWorkspaceClusterQueueName("sample")
+	for _, tc := range []struct {
+		name               string
+		workspaceNamespace string
+		workspaceQueue     string
+		selectedNamespace  string
+		profileQueue       string
+		wantClusterQueue   string
+	}{
+		{
+			name:               "matching namespace and LocalQueue keeps managed workspace ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "jobqueue",
+			selectedNamespace:  "alpha",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   managedCQ,
+		},
+		{
+			name:               "different LocalQueue uses profile ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "workspace-default",
+			selectedNamespace:  "alpha",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   "gpu-cq",
+		},
+		{
+			name:               "different namespace uses profile ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "jobqueue",
+			selectedNamespace:  "beta",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   "gpu-cq",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, generation)
+			resolved.Name = "azure.research.training.l"
+			resolved.Applicability.Namespaces = []string{tc.selectedNamespace}
+			resolved.DefaultLocalQueue = tc.profileQueue
+			resolved.LocalQueues = []profile.ResolvedLocalQueue{{
+				Namespace: tc.selectedNamespace, Name: tc.profileQueue, ClusterQueue: "gpu-cq",
+			}}
+			resolved.ClusterQueues = []string{"gpu-cq"}
+
+			workspace := readyWorkspace()
+			workspace.Metadata.Name = "sample"
+			workspace.Spec.Target.Namespace = tc.workspaceNamespace
+			workspace.Status.Target.ResolvedNamespace = tc.workspaceNamespace
+			workspace.Status.Queue.LocalQueue = tc.workspaceQueue
+			workspace.Status.Queue.ClusterQueue = managedCQ
+
+			options := defaultRunDispatchOptions()
+			options.engine = runconfig.EngineJob
+			options.profileName = resolved.Name
+			options.profileNameExplicit = true
+			options.team = "research"
+			options.lane = "training"
+			options.queue = "auto"
+			options.explicitPolicyFields = map[string]bool{"queue": true, "profile": true}
+			options, err := applyWorkspaceDefaults(options, workspace, "train")
+			if err != nil {
+				t.Fatalf("applyWorkspaceDefaults: %v", err)
+			}
+			options.namespace = tc.selectedNamespace
+
+			selected, err := selectRunWorkloadProfile(
+				context.Background(),
+				options,
+				testRunProviderForResolved(t, generation, resolved),
+			)
+			if err != nil {
+				t.Fatalf("selectRunWorkloadProfile: %v", err)
+			}
+			if selected.queue != tc.profileQueue ||
+				selected.selectedWorkloadProfile == nil ||
+				selected.selectedWorkloadProfile.ClusterQueue != tc.wantClusterQueue {
+				t.Fatalf("selected queue=%q cq=%q, want %q/%q",
+					selected.queue,
+					selected.selectedWorkloadProfile.ClusterQueue,
+					tc.profileQueue,
+					tc.wantClusterQueue,
+				)
 			}
 		})
 	}
