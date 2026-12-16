@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Metric struct {
@@ -215,19 +216,27 @@ func parseLine(line string) (Metric, error) {
 		nameEnd++
 	}
 	name := line[:nameEnd]
-	if !isValidMetricName(name) {
-		return m, fmt.Errorf("invalid metric name %q", name)
-	}
-	m.Name = name
-
 	rest := strings.TrimLeft(line[nameEnd:], " \t")
+
+	if name != "" {
+		if !isValidMetricName(name) {
+			return m, fmt.Errorf("invalid metric name %q", name)
+		}
+		m.Name = name
+	}
+
 	if strings.HasPrefix(rest, "{") {
-		labels, afterLabels, err := parseLabelBlock(rest)
+		resolvedName, labels, afterLabels, err := parseLabelBlock(rest, m.Name)
 		if err != nil {
 			return m, err
 		}
+		m.Name = resolvedName
 		m.Labels = labels
 		rest = strings.TrimLeft(afterLabels, " \t")
+	}
+
+	if m.Name == "" {
+		return m, fmt.Errorf("missing metric name")
 	}
 
 	parts := strings.Fields(rest)
@@ -292,13 +301,54 @@ func isValidLabelName(s string) bool {
 	return true
 }
 
-func parseLabelBlock(s string) (map[string]string, string, error) {
+func isValidUTF8Name(s string) bool {
+	return len(s) > 0 && utf8.ValidString(s)
+}
+
+func parseQuotedString(s string, start int) (string, int, error) {
+	if start >= len(s) || s[start] != '"' {
+		return "", start, fmt.Errorf("expected opening quote")
+	}
+
+	var out strings.Builder
+	i := start + 1
+	for i < len(s) {
+		c := s[i]
+		if c == '\\' {
+			i++
+			if i >= len(s) {
+				return "", i, fmt.Errorf("unterminated escape")
+			}
+			switch s[i] {
+			case '\\':
+				out.WriteByte('\\')
+			case '"':
+				out.WriteByte('"')
+			case 'n':
+				out.WriteByte('\n')
+			default:
+				return "", i, fmt.Errorf("invalid escape \\%c", s[i])
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			return out.String(), i + 1, nil
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return "", i, fmt.Errorf("unterminated quoted string")
+}
+
+func parseLabelBlock(s, metricName string) (string, map[string]string, string, error) {
 	if len(s) == 0 || s[0] != '{' {
-		return nil, "", fmt.Errorf("expected '{' to start label block")
+		return "", nil, "", fmt.Errorf("expected '{' to start label block")
 	}
 
 	labels := make(map[string]string)
 	i := 1
+	firstEntry := true
 	skipSpace := func() {
 		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
 			i++
@@ -308,80 +358,96 @@ func parseLabelBlock(s string) (map[string]string, string, error) {
 	for {
 		skipSpace()
 		if i >= len(s) {
-			return nil, "", fmt.Errorf("unterminated label block")
+			return "", nil, "", fmt.Errorf("unterminated label block")
 		}
 		if s[i] == '}' {
-			return labels, s[i+1:], nil
+			return metricName, labels, s[i+1:], nil
 		}
 
-		keyStart := i
-		for i < len(s) && s[i] != '=' && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' {
-			i++
-		}
-		key := s[keyStart:i]
-		if !isValidLabelName(key) {
-			return nil, "", fmt.Errorf("invalid label name %q", key)
+		var key string
+		quotedKey := false
+		if s[i] == '"' {
+			quotedKey = true
+			var err error
+			key, i, err = parseQuotedString(s, i)
+			if err != nil {
+				return "", nil, "", fmt.Errorf("invalid quoted name: %w", err)
+			}
+		} else {
+			keyStart := i
+			for i < len(s) && s[i] != '=' && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' {
+				i++
+			}
+			key = s[keyStart:i]
 		}
 
 		skipSpace()
+		if quotedKey && firstEntry && metricName == "" && i < len(s) && (s[i] == ',' || s[i] == '}') {
+			if !isValidUTF8Name(key) {
+				return "", nil, "", fmt.Errorf("invalid metric name %q", key)
+			}
+			metricName = key
+			firstEntry = false
+			if s[i] == '}' {
+				return metricName, labels, s[i+1:], nil
+			}
+			i++ // consume ','
+			continue
+		}
+		firstEntry = false
+
+		if quotedKey {
+			if !isValidUTF8Name(key) {
+				return "", nil, "", fmt.Errorf("invalid label name %q", key)
+			}
+		} else if !isValidLabelName(key) {
+			return "", nil, "", fmt.Errorf("invalid label name %q", key)
+		}
+
 		if i >= len(s) || s[i] != '=' {
-			return nil, "", fmt.Errorf("invalid label pair %q: missing '='", key)
+			return "", nil, "", fmt.Errorf("invalid label pair %q: missing '='", key)
 		}
 		i++ // consume '='
 
 		skipSpace()
 		if i >= len(s) || s[i] != '"' {
-			return nil, "", fmt.Errorf("invalid label %q: value must be quoted", key)
+			return "", nil, "", fmt.Errorf("invalid label %q: value must be quoted", key)
 		}
-		i++ // consume opening '"'
+		val, next, err := parseQuotedString(s, i)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("invalid label %q: %w", key, err)
+		}
+		if !utf8.ValidString(val) {
+			return "", nil, "", fmt.Errorf("invalid label %q: invalid UTF-8 value", key)
+		}
+		i = next
 
-		var val strings.Builder
-		closed := false
-		for i < len(s) {
-			c := s[i]
-			if c == '\\' {
-				i++
-				if i >= len(s) {
-					return nil, "", fmt.Errorf("invalid label %q: unterminated escape", key)
-				}
-				switch s[i] {
-				case '\\':
-					val.WriteByte('\\')
-				case '"':
-					val.WriteByte('"')
-				case 'n':
-					val.WriteByte('\n')
-				default:
-					return nil, "", fmt.Errorf("invalid label %q: invalid escape \\%c", key, s[i])
-				}
-				i++
-				continue
+		if key == "__name__" {
+			if metricName != "" {
+				return "", nil, "", fmt.Errorf("duplicate label name %q", key)
 			}
-			if c == '"' {
-				i++ // consume closing '"'
-				closed = true
-				break
+			if !isValidUTF8Name(val) {
+				return "", nil, "", fmt.Errorf("invalid metric name %q", val)
 			}
-			val.WriteByte(c)
-			i++
+			metricName = val
+		} else {
+			if _, exists := labels[key]; exists {
+				return "", nil, "", fmt.Errorf("duplicate label name %q", key)
+			}
+			labels[key] = val
 		}
-		if !closed {
-			return nil, "", fmt.Errorf("invalid label %q: unterminated quoted value", key)
-		}
-
-		labels[key] = val.String()
 
 		skipSpace()
 		if i >= len(s) {
-			return nil, "", fmt.Errorf("unterminated label block")
+			return "", nil, "", fmt.Errorf("unterminated label block")
 		}
 		switch s[i] {
 		case ',':
 			i++
 		case '}':
-			return labels, s[i+1:], nil
+			return metricName, labels, s[i+1:], nil
 		default:
-			return nil, "", fmt.Errorf("invalid label block: expected ',' or '}'")
+			return "", nil, "", fmt.Errorf("invalid label block: expected ',' or '}'")
 		}
 	}
 }

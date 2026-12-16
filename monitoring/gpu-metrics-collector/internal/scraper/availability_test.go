@@ -87,6 +87,51 @@ func TestScrapeAcceptsQuotedBraceInLabelValue(t *testing.T) {
 	}
 }
 
+func TestScrapeAcceptsQuotedMetricAndLabelNames(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Join([]string{
+		`DCGM_FI_DEV_XID_ERRORS{gpu="0",err_code="48"} 1`,
+		`{"driver.version"} 1`,
+		`{"gpu.info","gpu.id"="0",driver="r550"} 1`,
+		`exporter_info{"driver.branch"="r550"} 1`,
+	}, "\n") + "\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	s := New([]ScrapeTarget{{
+		Name:                  "dcgm-exporter",
+		URL:                   srv.URL + "/metrics",
+		Required:              true,
+		AvailabilityCondition: "DcgmExporterUnavailable",
+	}})
+	res, err := s.Scrape(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := statusFor(t, res, "dcgm-exporter")
+	if !got.OK {
+		t.Fatalf("expected OK status for valid quoted-name exposition, got err %q", got.Err)
+	}
+	if len(res.Metrics) != 4 {
+		t.Fatalf("expected 4 metrics, got %d", len(res.Metrics))
+	}
+	if res.Metrics[0].Name != "DCGM_FI_DEV_XID_ERRORS" || res.Metrics[0].Labels["gpu"] != "0" || res.Metrics[0].Labels["err_code"] != "48" || res.Metrics[0].Value != 1 {
+		t.Errorf("unrelated XID 48 fault sample did not survive intact: %+v", res.Metrics[0])
+	}
+	if res.Metrics[1].Name != "driver.version" || len(res.Metrics[1].Labels) != 0 || res.Metrics[1].Value != 1 {
+		t.Errorf("unexpected quoted metric sample: %+v", res.Metrics[1])
+	}
+	if res.Metrics[2].Name != "gpu.info" || res.Metrics[2].Labels["gpu.id"] != "0" || res.Metrics[2].Labels["driver"] != "r550" || res.Metrics[2].Value != 1 {
+		t.Errorf("unexpected quoted metric+label sample: %+v", res.Metrics[2])
+	}
+	if res.Metrics[3].Name != "exporter_info" || res.Metrics[3].Labels["driver.branch"] != "r550" || res.Metrics[3].Value != 1 {
+		t.Errorf("unexpected quoted label sample: %+v", res.Metrics[3])
+	}
+}
+
 func TestScrapeRejectsRequiredTargetWithoutValidMetrics(t *testing.T) {
 	t.Parallel()
 
@@ -135,6 +180,24 @@ func TestScrapeRejectsRequiredTargetWithoutValidMetrics(t *testing.T) {
 				"dcgm-exporter",
 				"line 1",
 				"value must be quoted",
+			},
+		},
+		{
+			name: "duplicate label name",
+			body: "DCGM_FI_DEV_XID_ERRORS{err_code=\"0\",err_code =\"48\"} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"duplicate label name",
+			},
+		},
+		{
+			name: "duplicate quoted and unquoted label name",
+			body: "DCGM_FI_DEV_XID_ERRORS{err_code=\"0\",\"err_code\"=\"48\"} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"duplicate label name",
 			},
 		},
 	}
