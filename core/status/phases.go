@@ -497,6 +497,8 @@ func activeRayCompute(pods []Pod) (int, []string) {
 	return active, names
 }
 
+const maxPodSchedulingMessageLen = 200
+
 func podSchedulingPhase(s Snapshot) Phase {
 	if len(s.Pods) == 0 {
 		return Phase{
@@ -517,9 +519,16 @@ func podSchedulingPhase(s Snapshot) Phase {
 	}
 	hint := ""
 	status := phaseActive
-	if reason := podSchedulingBlockReason(s); reason != "" {
+	if reason, message := podSchedulingBlock(s); reason != "" || message != "" {
 		status = phaseWarning
-		detail += " reason=" + reason
+		switch {
+		case reason != "" && message != "" && !strings.EqualFold(reason, message):
+			detail += " reason=" + reason + ": " + message
+		case reason != "":
+			detail += " reason=" + reason
+		default:
+			detail += " reason=" + message
+		}
 		hint = "check node selectors, queue admission, and DRA ResourceClaim allocation"
 	}
 	return Phase{Name: "Pod scheduling", Status: status, Detail: detail, Hint: hint, StartedAt: firstPodCreatedAt(s)}
@@ -872,20 +881,89 @@ func eventReasonIs(e Event, reasons ...string) bool {
 	return false
 }
 
-func podSchedulingBlockReason(s Snapshot) string {
+func podSchedulingBlock(s Snapshot) (string, string) {
+	scheduledPods := make(map[string]bool, len(s.Pods))
 	for _, p := range s.Pods {
+		if p.Node != "" && p.Name != "" {
+			scheduledPods[p.Name] = true
+		}
+	}
+
+	var reason string
+	var conditionMessages []string
+	seenConditionMessages := map[string]bool{}
+	for _, p := range s.Pods {
+		if p.Node != "" {
+			continue
+		}
 		for _, c := range p.Conditions {
-			if c.Type == "PodScheduled" && c.Status == "False" {
-				return firstNonEmpty(c.Reason, c.Message)
+			if c.Type != "PodScheduled" || c.Status != "False" {
+				continue
+			}
+			if r := singleLine(c.Reason); reason == "" && r != "" {
+				reason = r
+			}
+			if msg := singleLine(c.Message); msg != "" && !seenConditionMessages[msg] {
+				seenConditionMessages[msg] = true
+				conditionMessages = append(conditionMessages, msg)
 			}
 		}
 	}
-	for _, e := range s.Events {
-		if eventReasonIs(e, "FailedScheduling", "SchedulingFailed") {
-			return firstNonEmpty(e.Reason, e.Message)
+
+	if len(conditionMessages) > 0 {
+		return reason, truncateMessage(strings.Join(conditionMessages, "; "), maxPodSchedulingMessageLen)
+	}
+
+	eventReason, eventMessages := podSchedulingEventBlock(s.Events, scheduledPods)
+	if reason == "" {
+		reason = eventReason
+	}
+	if len(eventMessages) > 0 {
+		return reason, truncateMessage(strings.Join(eventMessages, "; "), maxPodSchedulingMessageLen)
+	}
+	return reason, ""
+}
+
+func podSchedulingEventBlock(events []Event, scheduledPods map[string]bool) (string, []string) {
+	var reason string
+	var podOrder []string
+	latestByPod := map[string]Event{}
+	for _, e := range events {
+		if !eventReasonIs(e, "FailedScheduling", "SchedulingFailed") {
+			continue
+		}
+		if e.InvolvedName != "" && scheduledPods[e.InvolvedName] {
+			continue
+		}
+		if r := singleLine(e.Reason); reason == "" && r != "" {
+			reason = r
+		}
+		msg := singleLine(e.Message)
+		if msg == "" {
+			continue
+		}
+		key := e.InvolvedName
+		prev, exists := latestByPod[key]
+		if !exists {
+			podOrder = append(podOrder, key)
+			latestByPod[key] = e
+			continue
+		}
+		if !e.LastSeen.Before(prev.LastSeen) {
+			latestByPod[key] = e
 		}
 	}
-	return ""
+	seen := map[string]bool{}
+	messages := make([]string, 0, len(podOrder))
+	for _, key := range podOrder {
+		msg := singleLine(latestByPod[key].Message)
+		if msg == "" || seen[msg] {
+			continue
+		}
+		seen[msg] = true
+		messages = append(messages, msg)
+	}
+	return reason, messages
 }
 
 func uniqueResourceClaimNames(s Snapshot) []string {
@@ -1167,10 +1245,17 @@ func singleLine(s string) string {
 }
 
 func trimMessage(message string) string {
+	return truncateMessage(message, 120)
+}
+
+func truncateMessage(message string, max int) string {
 	message = singleLine(message)
-	const max = 120
-	if len(message) <= max {
+	runes := []rune(message)
+	if len(runes) <= max {
 		return message
 	}
-	return message[:max-3] + "..."
+	if max <= 3 {
+		return string(runes[:max])
+	}
+	return strings.TrimRight(string(runes[:max-3]), " ") + "..."
 }

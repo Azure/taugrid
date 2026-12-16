@@ -1996,3 +1996,226 @@ func TestRender_AdmittedWorkloadOmitsMessageLine(t *testing.T) {
 		t.Errorf("admitted workload should not render a message line, got:\n%s", out)
 	}
 }
+
+func TestPodSchedulingPhaseSurfacesSchedulerMessage(t *testing.T) {
+	now := mustTime("2026-08-10T12:00:00Z")
+	longMessage := "0/32 nodes are available: 10 Insufficient cpu, 8 Insufficient memory, 6 node(s) didn't match Pod's node affinity/selector, 8 node(s) had untolerated taint(s). preemption: 0/32 nodes are available: 10 No preemption victims found for incoming pod, 22 Preemption is not helpful for scheduling."
+
+	tests := []struct {
+		name       string
+		snap       Snapshot
+		wantDetail string
+		wantPrefix string
+		wantSuffix string
+		wantMaxLen int
+		wantOnce   string
+	}{
+		{
+			name: "single unschedulable pod sanitizes and appends condition message",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Conditions: []Condition{{
+						Type:    "PodScheduled",
+						Status:  "False",
+						Reason:  "Unschedulable",
+						Message: "0/15 nodes are available:\n  1 Insufficient cpu,\t10 node(s) didn't match Pod's node affinity/selector, 4 node(s) had untolerated taint(s)",
+					}},
+				}},
+			},
+			wantDetail: "0/1 assigned to nodes reason=Unschedulable: 0/15 nodes are available: 1 Insufficient cpu, 10 node(s) didn't match Pod's node affinity/selector, 4 node(s) had untolerated taint(s)",
+		},
+		{
+			name: "multiple unschedulable pods deduplicate identical messages",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{
+					{
+						Name:  "train-001-0",
+						Phase: "Pending",
+						Conditions: []Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available: 4 Insufficient nvidia.com/gpu.",
+						}},
+					},
+					{
+						Name:  "train-001-1",
+						Phase: "Pending",
+						Conditions: []Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available:\n  4 Insufficient nvidia.com/gpu.",
+						}},
+					},
+				},
+			},
+			wantDetail: "0/2 assigned to nodes reason=Unschedulable: 0/4 nodes are available: 4 Insufficient nvidia.com/gpu.",
+			wantOnce:   "4 Insufficient nvidia.com/gpu.",
+		},
+		{
+			name: "multiple unschedulable pods join distinct messages",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{
+					{
+						Name:  "train-001-0",
+						Phase: "Pending",
+						Conditions: []Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available: 4 Insufficient cpu.",
+						}},
+					},
+					{
+						Name:  "train-001-1",
+						Phase: "Pending",
+						Conditions: []Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available: 4 Insufficient memory.",
+						}},
+					},
+				},
+			},
+			wantDetail: "0/2 assigned to nodes reason=Unschedulable: 0/4 nodes are available: 4 Insufficient cpu.; 0/4 nodes are available: 4 Insufficient memory.",
+		},
+		{
+			name: "very long scheduler message truncates cleanly",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Conditions: []Condition{{
+						Type:    "PodScheduled",
+						Status:  "False",
+						Reason:  "Unschedulable",
+						Message: longMessage,
+					}},
+				}},
+			},
+			wantPrefix: "0/1 assigned to nodes reason=Unschedulable: 0/32 nodes are available: 10 Insufficient cpu",
+			wantSuffix: "...",
+			wantMaxLen: len("0/1 assigned to nodes reason=Unschedulable: ") + maxPodSchedulingMessageLen,
+		},
+		{
+			name: "unschedulable pod with empty message has no dangling punctuation",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Conditions: []Condition{{
+						Type:    "PodScheduled",
+						Status:  "False",
+						Reason:  "Unschedulable",
+						Message: "   \n\t ",
+					}},
+				}},
+			},
+			wantDetail: "0/1 assigned to nodes reason=Unschedulable",
+		},
+		{
+			name: "empty condition message falls back to latest FailedScheduling event for unassigned pod",
+			snap: Snapshot{
+				JobFound: true,
+				Pods: []Pod{
+					{
+						Name:  "train-001-0",
+						Phase: "Running",
+						Node:  "node-a",
+					},
+					{
+						Name:  "train-001-1",
+						Phase: "Pending",
+						Conditions: []Condition{{
+							Type:   "PodScheduled",
+							Status: "False",
+							Reason: "Unschedulable",
+						}},
+					},
+				},
+				Events: []Event{
+					{
+						InvolvedKind: "Pod",
+						InvolvedName: "train-001-0",
+						Type:         "Warning",
+						Reason:       "FailedScheduling",
+						Message:      "stale scheduled pod message",
+						LastSeen:     now.Add(-2 * time.Minute),
+					},
+					{
+						InvolvedKind: "Pod",
+						InvolvedName: "train-001-1",
+						Type:         "Warning",
+						Reason:       "FailedScheduling",
+						Message:      "0/8 nodes are available: 8 Insufficient cpu",
+						LastSeen:     now.Add(-time.Minute),
+					},
+					{
+						InvolvedKind: "Pod",
+						InvolvedName: "train-001-1",
+						Type:         "Warning",
+						Reason:       "FailedScheduling",
+						Message:      "0/8 nodes are available: 2 Insufficient cpu, 6 node(s) had untolerated taint(s)",
+						LastSeen:     now,
+					},
+				},
+			},
+			wantDetail: "1/2 assigned to nodes reason=Unschedulable: 0/8 nodes are available: 2 Insufficient cpu, 6 node(s) had untolerated taint(s)",
+		},
+		{
+			name: "FailedScheduling event without PodScheduled condition surfaces reason and message",
+			snap: Snapshot{
+				JobFound: true,
+				Pods:     []Pod{{Name: "train-001-pod", Phase: "Pending"}},
+				Events: []Event{{
+					InvolvedKind: "Pod",
+					InvolvedName: "train-001-pod",
+					Type:         "Warning",
+					Reason:       "FailedScheduling",
+					Message:      "0/6 nodes are available: 6 Insufficient nvidia.com/gpu",
+					LastSeen:     now,
+				}},
+			},
+			wantDetail: "0/1 assigned to nodes reason=FailedScheduling: 0/6 nodes are available: 6 Insufficient nvidia.com/gpu",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			phase := podSchedulingPhase(tt.snap)
+			if phase.Status != PhaseWarning {
+				t.Fatalf("status = %q, want %q (detail=%q)", phase.Status, PhaseWarning, phase.Detail)
+			}
+			if phase.Hint == "" {
+				t.Fatalf("expected non-empty hint for warning phase: %+v", phase)
+			}
+			if strings.ContainsAny(phase.Detail, "\n\r\t") {
+				t.Fatalf("detail must be single-line without tabs: %q", phase.Detail)
+			}
+			if tt.wantDetail != "" && phase.Detail != tt.wantDetail {
+				t.Fatalf("detail = %q, want %q", phase.Detail, tt.wantDetail)
+			}
+			if tt.wantPrefix != "" && !strings.HasPrefix(phase.Detail, tt.wantPrefix) {
+				t.Fatalf("detail = %q, want prefix %q", phase.Detail, tt.wantPrefix)
+			}
+			if tt.wantSuffix != "" && !strings.HasSuffix(phase.Detail, tt.wantSuffix) {
+				t.Fatalf("detail = %q, want suffix %q", phase.Detail, tt.wantSuffix)
+			}
+			if tt.wantMaxLen > 0 && len([]rune(phase.Detail)) > tt.wantMaxLen {
+				t.Fatalf("detail rune len = %d, want <= %d (%q)", len([]rune(phase.Detail)), tt.wantMaxLen, phase.Detail)
+			}
+			if tt.wantOnce != "" && strings.Count(phase.Detail, tt.wantOnce) != 1 {
+				t.Fatalf("detail = %q, want %q exactly once", phase.Detail, tt.wantOnce)
+			}
+		})
+	}
+}
