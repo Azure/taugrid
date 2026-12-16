@@ -1104,6 +1104,9 @@ func WorkloadFailed(s Snapshot) bool {
 	if primaryWorkloadFailed(s) {
 		return true
 	}
+	if primaryWorkloadSucceeded(s) {
+		return false
+	}
 	return s.ManagerOnlyMultiKueueView() && s.AnyAdmissionCheckRejected()
 }
 

@@ -896,6 +896,26 @@ func TestWorkloadFailed_MultiKueueRejectedManagerView(t *testing.T) {
 	}
 }
 
+func TestWorkloadFailed_CompleteBeatsRejectedPlacement(t *testing.T) {
+	snap := Snapshot{
+		JobFound:      true,
+		JobManagedBy:  multiKueueManagedBy,
+		JobConditions: []Condition{{Type: "Complete", Status: "True"}},
+		Workloads: []Workload{{
+			Name: "w",
+			AdmissionChecks: []AdmissionCheck{
+				{Name: "multikueue", State: "Rejected", Message: "quota exceeded", ControllerName: multiKueueControllerName},
+			},
+		}},
+	}
+	if WorkloadFailed(snap) {
+		t.Fatal("completed primary workload must not be reported as failed when MultiKueue placement is rejected")
+	}
+	if !WorkloadSucceeded(snap) {
+		t.Fatal("completed primary workload must be reported as succeeded")
+	}
+}
+
 func TestExperimentRunState_MultiKueueMappings(t *testing.T) {
 	tests := []struct {
 		name string
