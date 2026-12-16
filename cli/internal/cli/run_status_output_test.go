@@ -524,3 +524,204 @@ func TestRunStatusProfileHasHumanJSONParity(t *testing.T) {
 		}
 	}
 }
+
+func TestRunStatusSurfacesPodSchedulingMessage(t *testing.T) {
+	schedMessage := "0/15 nodes are available: 1 Insufficient cpu, 10 node(s) didn't match Pod's node affinity/selector, 4 node(s) had untolerated taint(s)"
+	doc := newRunStatusDocument(status.Snapshot{
+		Name:      "train-001",
+		Namespace: "ray",
+		JobFound:  true,
+		Workloads: []status.Workload{{
+			Name: "train-001", Queue: "research", Admitted: true, Phase: "Admitted",
+		}},
+		Pods: []status.Pod{{
+			Name:  "train-001-pod",
+			Phase: "Pending",
+			Ready: "0/1",
+			Conditions: []status.Condition{{
+				Type:    "PodScheduled",
+				Status:  "False",
+				Reason:  "Unschedulable",
+				Message: schedMessage,
+			}},
+		}},
+	}, false, "", "")
+
+	var schedDiag *runStatusDiagnostic
+	for i := range doc.Diagnostics {
+		if doc.Diagnostics[i].Code == "STARTUP_POD_SCHEDULING" {
+			schedDiag = &doc.Diagnostics[i]
+			break
+		}
+	}
+	if schedDiag == nil {
+		t.Fatalf("missing STARTUP_POD_SCHEDULING diagnostic: %+v", doc.Diagnostics)
+	}
+	wantDetail := "0/1 assigned to nodes reason=Unschedulable: " + schedMessage
+	if schedDiag.Severity != "warning" || schedDiag.Message != wantDetail {
+		t.Fatalf("STARTUP_POD_SCHEDULING = %+v, want warning %q", *schedDiag, wantDetail)
+	}
+
+	var human bytes.Buffer
+	if err := writeRunStatusHuman(&human, doc); err != nil {
+		t.Fatal(err)
+	}
+	got := human.String()
+	for _, want := range []string{
+		"[!]  Pod scheduling",
+		wantDetail,
+		"[STARTUP_POD_SCHEDULING] " + wantDetail,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("human output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunStatusPodSchedulingMessageDeduplicatesTruncatesAndHandlesEmpty(t *testing.T) {
+	longMessage := "0/32 nodes are available: 10 Insufficient cpu, 8 Insufficient memory, 6 node(s) didn't match Pod's node affinity/selector, 8 node(s) had untolerated taint(s). preemption: 0/32 nodes are available: 10 No preemption victims found for incoming pod, 22 Preemption is not helpful for scheduling."
+	tests := []struct {
+		name       string
+		snap       status.Snapshot
+		wantDetail string
+		wantPrefix string
+		wantSuffix string
+		wantOnce   string
+	}{
+		{
+			name: "deduplicates identical messages across pods",
+			snap: status.Snapshot{
+				Name:      "train-001",
+				Namespace: "ray",
+				JobFound:  true,
+				Pods: []status.Pod{
+					{
+						Name:  "train-001-0",
+						Phase: "Pending",
+						Ready: "0/1",
+						Conditions: []status.Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available: 4 Insufficient cpu",
+						}},
+					},
+					{
+						Name:  "train-001-1",
+						Phase: "Pending",
+						Ready: "0/1",
+						Conditions: []status.Condition{{
+							Type:    "PodScheduled",
+							Status:  "False",
+							Reason:  "Unschedulable",
+							Message: "0/4 nodes are available: 4 Insufficient cpu",
+						}},
+					},
+				},
+			},
+			wantDetail: "0/2 assigned to nodes reason=Unschedulable: 0/4 nodes are available: 4 Insufficient cpu",
+			wantOnce:   "4 Insufficient cpu",
+		},
+		{
+			name: "truncates very long scheduler message cleanly",
+			snap: status.Snapshot{
+				Name:      "train-001",
+				Namespace: "ray",
+				JobFound:  true,
+				Pods: []status.Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Ready: "0/1",
+					Conditions: []status.Condition{{
+						Type:    "PodScheduled",
+						Status:  "False",
+						Reason:  "Unschedulable",
+						Message: longMessage,
+					}},
+				}},
+			},
+			wantPrefix: "0/1 assigned to nodes reason=Unschedulable: 0/32 nodes are available: 10 Insufficient cpu",
+			wantSuffix: "...",
+		},
+		{
+			name: "omits colon when condition message is empty",
+			snap: status.Snapshot{
+				Name:      "train-001",
+				Namespace: "ray",
+				JobFound:  true,
+				Pods: []status.Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Ready: "0/1",
+					Conditions: []status.Condition{{
+						Type:   "PodScheduled",
+						Status: "False",
+						Reason: "Unschedulable",
+					}},
+				}},
+			},
+			wantDetail: "0/1 assigned to nodes reason=Unschedulable",
+		},
+		{
+			name: "uses FailedScheduling warning event when condition message is empty",
+			snap: status.Snapshot{
+				Name:      "train-001",
+				Namespace: "ray",
+				JobFound:  true,
+				Pods: []status.Pod{{
+					Name:  "train-001-pod",
+					Phase: "Pending",
+					Ready: "0/1",
+					Conditions: []status.Condition{{
+						Type:   "PodScheduled",
+						Status: "False",
+						Reason: "Unschedulable",
+					}},
+				}},
+				Events: []status.Event{{
+					InvolvedKind: "Pod",
+					InvolvedName: "train-001-pod",
+					Type:         "Warning",
+					Reason:       "FailedScheduling",
+					Message:      "0/5 nodes are available: 5 Insufficient nvidia.com/gpu",
+				}},
+			},
+			wantDetail: "0/1 assigned to nodes reason=Unschedulable: 0/5 nodes are available: 5 Insufficient nvidia.com/gpu",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := newRunStatusDocument(tt.snap, false, "", "")
+			var schedDiag *runStatusDiagnostic
+			for i := range doc.Diagnostics {
+				if doc.Diagnostics[i].Code == "STARTUP_POD_SCHEDULING" {
+					schedDiag = &doc.Diagnostics[i]
+					break
+				}
+			}
+			if schedDiag == nil {
+				t.Fatalf("missing STARTUP_POD_SCHEDULING diagnostic: %+v", doc.Diagnostics)
+			}
+			if tt.wantDetail != "" && schedDiag.Message != tt.wantDetail {
+				t.Fatalf("diagnostic message = %q, want %q", schedDiag.Message, tt.wantDetail)
+			}
+			if tt.wantPrefix != "" && !strings.HasPrefix(schedDiag.Message, tt.wantPrefix) {
+				t.Fatalf("diagnostic message = %q, want prefix %q", schedDiag.Message, tt.wantPrefix)
+			}
+			if tt.wantSuffix != "" && !strings.HasSuffix(schedDiag.Message, tt.wantSuffix) {
+				t.Fatalf("diagnostic message = %q, want suffix %q", schedDiag.Message, tt.wantSuffix)
+			}
+			if tt.wantOnce != "" && strings.Count(schedDiag.Message, tt.wantOnce) != 1 {
+				t.Fatalf("diagnostic message = %q, want %q once", schedDiag.Message, tt.wantOnce)
+			}
+			var human bytes.Buffer
+			if err := writeRunStatusHuman(&human, doc); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(human.String(), "[STARTUP_POD_SCHEDULING] "+schedDiag.Message) {
+				t.Fatalf("human output missing diagnostic line %q:\n%s", schedDiag.Message, human.String())
+			}
+		})
+	}
+}
