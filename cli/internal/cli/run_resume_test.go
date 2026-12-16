@@ -2031,3 +2031,81 @@ func TestResumeSourceDirPreservesPreparedSourceAcrossHotVolumeCapacityRefresh(t 
 		t.Fatalf("submittedSource after capacity refresh = %+v, want pinned %q at /opt/rl with empty dir", submittedSource, wantPinned)
 	}
 }
+
+func TestResumeSourceDirRejectsVariableExpansionPathBeforePushOrCleanup(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
+		t.Fatal("buildAndPushSourceImage must not run when run.source.path contains variable expansion")
+		return "", nil
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/$PROJECT/src",
+	}
+	attachAuthoritativeProfileForTest(&targetOptions)
+	setAuthoritativeProfileCardinalityForTest(&targetOptions, 0, 1)
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	deleteCalls := 0
+	executeCalls := 0
+	err := runResumeCommand(
+		command,
+		"resume-var-path",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-var-path")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "variable expansion") {
+		t.Fatalf("resume error = %v, want variable expansion rejection", err)
+	}
+	if deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("invalid local source path must not delete old Job or submit replacement: delete=%d execute=%d", deleteCalls, executeCalls)
+	}
+}

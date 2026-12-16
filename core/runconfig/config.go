@@ -647,17 +647,36 @@ func (s *Source) Validate() error {
 	} else if err := validatePinnedImage("run.source.image", s.Image); err != nil {
 		return err
 	}
+	if s.Dir != "" {
+		return ValidateLocalSourcePath(sourcePath)
+	}
 	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
 		return err
 	}
-	if s.Dir != "" {
-		if strings.ContainsAny(sourcePath, " \t\r\n\\\x00") {
-			return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
-		}
-		for _, reserved := range []string{"/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys"} {
-			if imageAssetPathsOverlap(sourcePath, reserved) {
-				return fmt.Errorf("run.source.path %q overlaps source image system path %s when run.source.dir is set", sourcePath, reserved)
-			}
+	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
+		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
+	}
+	return nil
+}
+
+// ValidateLocalSourcePath validates a container destination path used in a
+// generated Dockerfile COPY when building a local run.source.dir image.
+func ValidateLocalSourcePath(sourcePath string) error {
+	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
+		return err
+	}
+	if strings.ContainsAny(sourcePath, " \t\r\n\v\f\\\x00") {
+		return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
+	}
+	if strings.Contains(sourcePath, "$") {
+		return fmt.Errorf("run.source.path %q must not contain '$' variable expansion when run.source.dir is set", sourcePath)
+	}
+	if strings.ContainsAny(sourcePath, `"'`) {
+		return fmt.Errorf("run.source.path %q must not contain quotes when run.source.dir is set", sourcePath)
+	}
+	for _, reserved := range []string{"/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys"} {
+		if imageAssetPathsOverlap(sourcePath, reserved) {
+			return fmt.Errorf("run.source.path %q overlaps source image system path %s when run.source.dir is set", sourcePath, reserved)
 		}
 	}
 	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {

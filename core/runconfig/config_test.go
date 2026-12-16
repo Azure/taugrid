@@ -507,6 +507,26 @@ func TestSourceDirFailsClosed(t *testing.T) {
 			want: "whitespace",
 		},
 		{
+			name: "variable expansion in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/$PROJECT/src"},
+			want: "variable expansion",
+		},
+		{
+			name: "braced variable expansion in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/${PROJECT}/src"},
+			want: "variable expansion",
+		},
+		{
+			name: "double quote in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: `/opt/"proj"/src`},
+			want: "quotes",
+		},
+		{
+			name: "single quote in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/'proj'/src"},
+			want: "quotes",
+		},
+		{
 			name: "bin system path with dir",
 			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/bin"},
 			want: "system path /bin",
@@ -540,22 +560,26 @@ func TestSourceDirFailsClosed(t *testing.T) {
 
 func TestPrebuiltSourcePreservesLiteralPathWithSpaces(t *testing.T) {
 	digest := strings.Repeat("d", 64)
-	cfg, err := parse([]byte(fmt.Sprintf(`name: prebuilt-space-path
+	for _, literalPath := range []string{"/opt/my project", "/opt/$PROJECT/src"} {
+		t.Run(literalPath, func(t *testing.T) {
+			cfg, err := parse([]byte(fmt.Sprintf(`name: prebuilt-literal-path
 engine: job
 entrypoint: train.py
 run:
   source:
     image: example.azurecr.io/research-source@sha256:%s
-    path: /opt/my project
-`, digest)), "tau.yaml")
-	if err != nil {
-		t.Fatalf("prebuilt source with spaces in path should remain valid: %v", err)
-	}
-	if cfg.Run.Source == nil || cfg.Run.Source.Path != "/opt/my project" {
-		t.Fatalf("source = %+v, want path %q", cfg.Run.Source, "/opt/my project")
-	}
-	if err := cfg.ValidateExecution("job"); err != nil {
-		t.Fatalf("ValidateExecution(job): %v", err)
+    path: %q
+`, digest, literalPath)), "tau.yaml")
+			if err != nil {
+				t.Fatalf("prebuilt source with literal path %q should remain valid: %v", literalPath, err)
+			}
+			if cfg.Run.Source == nil || cfg.Run.Source.Path != literalPath {
+				t.Fatalf("source = %+v, want path %q", cfg.Run.Source, literalPath)
+			}
+			if err := cfg.ValidateExecution("job"); err != nil {
+				t.Fatalf("ValidateExecution(job): %v", err)
+			}
+		})
 	}
 }
 

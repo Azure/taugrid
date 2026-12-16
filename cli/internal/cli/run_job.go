@@ -57,6 +57,9 @@ var runSourceImageDocker = func(ctx context.Context, stdout, stderr io.Writer, a
 }
 
 func sourceImageDockerfile(sourcePath, entrypoint string) (string, error) {
+	if err := runconfig.ValidateLocalSourcePath(sourcePath); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(entrypoint) == "" {
 		return "", fmt.Errorf("run.source.dir requires entrypoint")
 	}

@@ -1903,6 +1903,93 @@ func TestSourceImageDockerfileSetsReadableModesPreservingExecutables(t *testing.
 	}
 }
 
+func TestSourceImageDockerfileRejectsUnsafeDestinationPaths(t *testing.T) {
+	tests := []struct {
+		name       string
+		sourcePath string
+		want       string
+	}{
+		{name: "variable expansion", sourcePath: "/opt/$PROJECT/src", want: "variable expansion"},
+		{name: "braced variable expansion", sourcePath: "/opt/${PROJECT}/src", want: "variable expansion"},
+		{name: "double quotes", sourcePath: `/opt/"proj"/src`, want: "quotes"},
+		{name: "single quotes", sourcePath: "/opt/'proj'/src", want: "quotes"},
+		{name: "whitespace", sourcePath: "/opt/my project", want: "whitespace"},
+		{name: "system path", sourcePath: "/bin", want: "system path /bin"},
+		{name: "staging volume", sourcePath: "/tau-source/app", want: "staging volume"},
+		{name: "relative path", sourcePath: "opt/src", want: "clean absolute path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := sourceImageDockerfile(tt.sourcePath, "train.py"); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("sourceImageDockerfile(%q) error = %v, want %q", tt.sourcePath, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunSourceDirRejectsVariableExpansionPathBeforePush(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origRunner := newRunJobKubeRunner
+	t.Cleanup(func() { newRunJobKubeRunner = origRunner })
+	newRunJobKubeRunner = func(string) runSubmissionCleanupRunner {
+		return testRunJobCleanupRunner{
+			raw: func(_ context.Context, args []string, _ []byte) (string, error) {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "get localqueue") {
+					return `{"metadata":{"name":"jobqueue","namespace":"test-workspace"},"spec":{"clusterQueue":"test-cluster-queue"},"status":{"conditions":[{"type":"Active","status":"True"}]}}` + "\n", nil
+				}
+				if strings.Contains(joined, "create") || strings.Contains(joined, "apply") {
+					t.Fatalf("must not submit Job when run.source.path contains variable expansion: %s", joined)
+				}
+				return "{}\n", nil
+			},
+		}
+	}
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
+		t.Fatal("buildAndPushSourceImage must not run when run.source.path contains variable expansion")
+		return "", nil
+	}
+
+	zeroGPUs := 0
+	o := defaultRunDispatchOptions()
+	o.engine = "job"
+	o.profileName = "tau-cpu-smoke"
+	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	o.script = "train.py"
+	o.jobGPUs = &zeroGPUs
+	o.namespace = "test-workspace"
+	o.queue = "jobqueue"
+	o.disableDefaultPriorities = true
+	o.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/$PROJECT/src",
+	}
+	attachAuthoritativeProfileForTest(&o)
+	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
+	o.selectedWorkloadProfile.ClusterQueue = "test-cluster-queue"
+
+	var stdout, stderr bytes.Buffer
+	err := executeRunJob(context.Background(), &stdout, &stderr, &runJobRequest{
+		Name:    "rl-var-path",
+		Options: resolveRunJobOptions(o),
+	}, "tau run --config tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), "variable expansion") {
+		t.Fatalf("error = %v, want variable expansion rejection", err)
+	}
+}
+
 func writeShmSizeConfig(t *testing.T, engine string, gpus int, shmSize string) string {
 	t.Helper()
 	dir := t.TempDir()
