@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/cli/internal/manifest"
 	"github.com/Azure/taugrid/cli/internal/onboarding"
+	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/experiment"
 	"github.com/Azure/taugrid/core/runconfig"
 	runtopology "github.com/Azure/taugrid/core/topology"
@@ -146,6 +147,7 @@ See: tau run explain-config`,
 			targetOptions.kvTenantID = kvTenantID
 			targetOptions.kvClientID = kvClientID
 			targetOptions.serviceAccountName = serviceAccountName
+			var connection workspaceconnection.ActiveConnection
 			if strings.TrimSpace(targetOptions.workloadProfileSnapshot) != "" {
 				targetOptions, err = resolveSnapshotRunWorkloadProfile(cmd.Context(), targetOptions)
 				if err != nil {
@@ -168,7 +170,7 @@ See: tau run explain-config`,
 					return err
 				}
 				defer activeWorkspace.Restore()
-				connection := activeWorkspace.Connection
+				connection = activeWorkspace.Connection
 				targetOptions.workspace = firstNonEmpty(activeWorkspace.Placement.Workspace, targetOptions.workspace)
 				targetOptions.kubeContext = firstNonEmpty(activeWorkspace.Context, targetOptions.kubeContext)
 				if activeWorkspace.Connected {
@@ -244,15 +246,17 @@ See: tau run explain-config`,
 				retryDispatch.namespace = target.namespace()
 				retryNS := retryDispatch.namespace
 				return retryLoop(cmd, retryLoopOptions{
-					name:           name,
-					namespace:      retryNS,
-					kubeContext:    targetOptions.kubeContext,
-					configPath:     resolvedConfigPath,
-					maxRetries:     targetOptions.maxRetries,
-					retryOn:        targetOptions.retryOn,
-					checkpointPath: targetOptions.checkpointPath,
-					backoffInitial: targetOptions.backoffInitial,
-					backoffMax:     targetOptions.backoffMax,
+					name:            name,
+					namespace:       retryNS,
+					kubeContext:     targetOptions.kubeContext,
+					systemNamespace: systemNamespaceForConnection(cmd, connection),
+					connection:      connection,
+					configPath:      resolvedConfigPath,
+					maxRetries:      targetOptions.maxRetries,
+					retryOn:         targetOptions.retryOn,
+					checkpointPath:  targetOptions.checkpointPath,
+					backoffInitial:  targetOptions.backoffInitial,
+					backoffMax:      targetOptions.backoffMax,
 					cleanup: managerCleanupOptions{
 						Timeout:  defaultManagerCleanupTimeout,
 						Interval: defaultManagerCleanupInterval,

@@ -199,6 +199,78 @@ func TestResolveWorkspacePlacementRejectsUnverifiedTeamQueueAlias(t *testing.T) 
 	}
 }
 
+func TestResolveWorkspacePlacementRejectsCachedQueueAfterTeamWorkspaceSwitchesQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		specQueue    string
+		statusQueue  string
+		statusCQ     string
+		wantConflict string
+	}{
+		{
+			name:         "explicit queue switch",
+			specQueue:    "queue-b",
+			statusQueue:  "queue-b",
+			statusCQ:     "cq-b",
+			wantConflict: `active connection LocalQueue "queue-a" conflicts with TauWorkspace "sample" LocalQueue "queue-b"`,
+		},
+		{
+			name:         "defaulted non-managed queue",
+			specQueue:    "",
+			statusQueue:  "default-b",
+			statusCQ:     "default-b-cq",
+			wantConflict: `active connection LocalQueue "queue-a" conflicts with TauWorkspace "sample" LocalQueue "default-b"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := readyWorkspace()
+			workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "vision"}
+			workspace.Spec.Queue = tc.specQueue
+			workspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+				LocalQueue:   tc.statusQueue,
+				ClusterQueue: tc.statusCQ,
+			}
+			connection := workspaceconnection.ActiveConnection{
+				Workspace:     workspace.Metadata.Name,
+				Namespace:     workspace.Status.Target.ResolvedNamespace,
+				Queue:         "queue-a",
+				ClusterQueue:  "cq-a",
+				QueueVerified: true,
+			}
+
+			_, err := resolveWorkspacePlacement(workspace, connection)
+			if err == nil || !strings.Contains(err.Error(), tc.wantConflict) {
+				t.Fatalf("resolveWorkspacePlacement() error = %v, want %q", err, tc.wantConflict)
+			}
+		})
+	}
+
+	t.Run("prefers live workspace ClusterQueue when cached LocalQueue matches", func(t *testing.T) {
+		workspace := readyWorkspace()
+		workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "vision"}
+		workspace.Spec.Queue = "queue-a"
+		workspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+			LocalQueue:   "queue-a",
+			ClusterQueue: "cq-new",
+		}
+		connection := workspaceconnection.ActiveConnection{
+			Workspace:     workspace.Metadata.Name,
+			Namespace:     workspace.Status.Target.ResolvedNamespace,
+			Queue:         "queue-a",
+			ClusterQueue:  "cq-old",
+			QueueVerified: true,
+		}
+
+		placement, err := resolveWorkspacePlacement(workspace, connection)
+		if err != nil {
+			t.Fatalf("resolveWorkspacePlacement() error = %v", err)
+		}
+		if placement.LocalQueue != "queue-a" || placement.ClusterQueue != "cq-new" {
+			t.Fatalf("placement = %+v, want queue-a / cq-new", placement)
+		}
+	})
+}
+
 func TestResolveWorkspacePlacementRejectsStaleConnectionIdentity(t *testing.T) {
 	workspace := readyWorkspace()
 	workspace.Metadata.UID = "current-uid"

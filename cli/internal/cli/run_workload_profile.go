@@ -410,8 +410,6 @@ func applySelectedWorkloadProfile(
 	clusterQueue := ""
 	if o.workspaceQueueResolved && strings.TrimSpace(o.workspaceClusterQueue) != "" {
 		clusterQueue = o.workspaceClusterQueue
-	} else if o.selectedWorkloadProfile != nil {
-		clusterQueue = o.selectedWorkloadProfile.ClusterQueue
 	}
 	if clusterQueue == "" {
 		resolvedClusterQueue, err := selection.Profile.ClusterQueueFor(o.namespace, renderProfile.Queue)

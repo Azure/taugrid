@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"strings"
@@ -95,11 +96,82 @@ func workspaceConnectionQueueCompatible(
 	connection workspaceconnection.ActiveConnection,
 	placement workspacePlacement,
 ) bool {
-	return w.Spec.TeamRef != nil &&
+	return tauworkspace.ClassifyQueueRoute(w).AllowsCompatibleAlias() &&
 		connection.QueueVerified &&
 		strings.TrimSpace(connection.Namespace) == placement.Namespace &&
 		strings.TrimSpace(connection.Queue) != "" &&
+		strings.TrimSpace(connection.Queue) != placement.LocalQueue &&
 		strings.TrimSpace(connection.ClusterQueue) != ""
+}
+
+type compatibleQueueVerifyFunc func(ctx context.Context, kubeContext, kubeconfigPath, namespace, queue string) (string, error)
+
+func verifyCompatibleQueueWithKubectl(
+	ctx context.Context,
+	kubeContext, kubeconfigPath, namespace, queue string,
+) (string, error) {
+	return (workspaceconnection.KubectlVerifier{}).VerifyCompatibleQueue(
+		ctx,
+		workspaceconnection.Descriptor{
+			Cluster: workspaceconnection.ClusterDescriptor{ContextName: kubeContext},
+		},
+		kubeconfigPath,
+		namespace,
+		queue,
+	)
+}
+
+func revalidateCachedWorkspaceQueueConnection(
+	ctx context.Context,
+	kubeContext, expectedNamespace string,
+	currentWorkspace tauworkspace.Workspace,
+	connection workspaceconnection.ActiveConnection,
+	verifyQueue compatibleQueueVerifyFunc,
+) (workspaceconnection.ActiveConnection, error) {
+	if !tauworkspace.Ready(currentWorkspace) || currentWorkspace.Spec.TeamRef == nil {
+		return connection, nil
+	}
+	if expected := strings.TrimSpace(connection.Workspace); expected != "" && expected != strings.TrimSpace(currentWorkspace.Metadata.Name) {
+		return connection, nil
+	}
+	if expected, actual := strings.TrimSpace(connection.WorkspaceUID), strings.TrimSpace(currentWorkspace.Metadata.UID); expected != "" && actual != expected {
+		return connection, nil
+	}
+	workspaceNamespace := firstNonEmpty(
+		currentWorkspace.Status.Target.ResolvedNamespace,
+		currentWorkspace.Spec.Target.Namespace,
+		currentWorkspace.Metadata.Name,
+	)
+	if workspaceNamespace == "" || (expectedNamespace != "" && expectedNamespace != workspaceNamespace) {
+		return connection, nil
+	}
+	if strings.TrimSpace(connection.Namespace) != workspaceNamespace {
+		return connection, nil
+	}
+	cachedQueue := strings.TrimSpace(connection.Queue)
+	if cachedQueue == "" || !connection.QueueVerified {
+		return connection, nil
+	}
+	queueRoute := tauworkspace.ClassifyQueueRoute(currentWorkspace)
+	if cachedQueue == queueRoute.LocalQueue || !queueRoute.AllowsCompatibleAlias() {
+		return connection, nil
+	}
+	clusterQueue, err := verifyQueue(
+		ctx,
+		kubeContext,
+		connection.KubeconfigPath,
+		workspaceNamespace,
+		cachedQueue,
+	)
+	if err != nil {
+		return connection, fmt.Errorf("LocalQueue %s/%s: %w", workspaceNamespace, cachedQueue, err)
+	}
+	clusterQueue = strings.TrimSpace(clusterQueue)
+	if clusterQueue == "" {
+		return connection, fmt.Errorf("LocalQueue %s/%s has no backing ClusterQueue", workspaceNamespace, cachedQueue)
+	}
+	connection.ClusterQueue = clusterQueue
+	return connection, nil
 }
 
 func applyWorkspaceDefaults(o unresolvedRunOptions, w tauworkspace.Workspace, runName string) (unresolvedRunOptions, error) {

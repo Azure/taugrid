@@ -378,15 +378,7 @@ func (h resumeCommandHooks) verifyQueue(
 	if h.verifyCompatibleQueue != nil {
 		return h.verifyCompatibleQueue(ctx, kubeContext, kubeconfigPath, namespace, queue)
 	}
-	return (workspaceconnection.KubectlVerifier{}).VerifyCompatibleQueue(
-		ctx,
-		workspaceconnection.Descriptor{
-			Cluster: workspaceconnection.ClusterDescriptor{ContextName: kubeContext},
-		},
-		kubeconfigPath,
-		namespace,
-		queue,
-	)
+	return verifyCompatibleQueueWithKubectl(ctx, kubeContext, kubeconfigPath, namespace, queue)
 }
 
 func (h resumeCommandHooks) delete(
@@ -755,10 +747,19 @@ func revalidateResumeWorkspaceConnection(
 	hooks resumeCommandHooks,
 ) (workspaceconnection.ActiveConnection, error) {
 	connection := resumeWorkspaceConnection(routing, targetOptions.workspace)
+	if strings.TrimSpace(connection.Queue) != "" {
+		return revalidateCachedWorkspaceQueueConnection(
+			ctx,
+			routing.KubeContext,
+			routing.Namespace,
+			currentWorkspace,
+			connection,
+			hooks.verifyQueue,
+		)
+	}
 	if !tauworkspace.Ready(currentWorkspace) ||
 		currentWorkspace.Spec.TeamRef == nil ||
-		connection.QueueVerified ||
-		strings.TrimSpace(connection.Queue) != "" {
+		connection.QueueVerified {
 		return connection, nil
 	}
 	workspaceNamespace := firstNonEmpty(

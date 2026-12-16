@@ -13,7 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/Azure/taugrid/cli/internal/resume"
+	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
+	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -809,4 +815,288 @@ func TestAppendRetryEnvDedup(t *testing.T) {
 	if attemptCount != 1 {
 		t.Errorf("expected exactly 1 TAU_RETRY_ATTEMPT, got %d in %v", attemptCount, got)
 	}
+}
+
+func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+
+	launchWorkspace := readyTestWorkspace("training", "ws-uid", "team-alpha", "jobqueue")
+	launchWorkspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+	launchWorkspace.Status.Queue.ClusterQueue = "old-cq"
+
+	launchConnection := workspaceconnection.ActiveConnection{
+		Workspace:       "training",
+		WorkspaceUID:    "ws-uid",
+		ContextName:     "retry-context",
+		SystemNamespace: "custom-tau-system",
+		Namespace:       "team-alpha",
+		Queue:           "jobqueue",
+		ClusterQueue:    "old-cq",
+		QueueVerified:   true,
+	}
+
+	makeProfile := func(generation int64, clusterQueue string) profile.ResolvedWorkloadProfile {
+		resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, generation)
+		resolved.Name = "azure.research.training.s"
+		resolved.Applicability.Namespaces = []string{"team-alpha"}
+		resolved.Applicability.Teams = []string{"research"}
+		resolved.Applicability.Lanes = []string{"training"}
+		resolved.LocalQueues = []profile.ResolvedLocalQueue{{
+			Namespace:    "team-alpha",
+			Name:         "jobqueue",
+			ClusterQueue: clusterQueue,
+		}}
+		return resolved
+	}
+	launchProfile := makeProfile(11, "old-cq")
+
+	launchOptions := defaultRunDispatchOptions()
+	launchOptions.engine = runconfig.EngineJob
+	launchOptions.profileName = launchProfile.Name
+	launchOptions.profileNameExplicit = true
+	launchOptions.lane = "training"
+	launchOptions.explicitPolicyFields = map[string]bool{}
+	var err error
+	launchOptions, err = applyWorkspaceDefaultsWithConnection(launchOptions, launchWorkspace, "train", launchConnection)
+	if err != nil {
+		t.Fatalf("applyWorkspaceDefaultsWithConnection: %v", err)
+	}
+	launchOptions, err = selectRunWorkloadProfile(
+		context.Background(),
+		launchOptions,
+		testRunProviderForResolved(t, 11, launchProfile),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "team-alpha"
+	opts.kubeContext = "retry-context"
+	opts.systemNamespace = "custom-tau-system"
+	opts.connection = launchConnection
+	opts.dispatch = launchOptions
+
+	t.Run("accepts recreated LocalQueue when workspace and profile both report new ClusterQueue", func(t *testing.T) {
+		updatedWorkspace := launchWorkspace
+		updatedWorkspace.Status.Queue.ClusterQueue = "new-cq"
+		updatedProfile := makeProfile(12, "new-cq")
+
+		var fetchedSystemNS string
+		var gotDispatch unresolvedRunOptions
+		var buf bytes.Buffer
+		terminalCalls := 0
+		resubmits := 0
+		retryErr := retryLoopWithHooks(&buf, opts, retryHooks{
+			waitForTerminal: func() (status.Snapshot, terminalState, error) {
+				terminalCalls++
+				if terminalCalls == 1 {
+					return preemptedSnapshot(), terminalFailed, nil
+				}
+				return successSnapshot(), terminalSuccess, nil
+			},
+			prepareResubmit: func(int, string) error {
+				resolved, err := resolveRetryDispatch(
+					context.Background(),
+					cmd,
+					opts,
+					opts.dispatch,
+					retryResolutionHooks{
+						fetchWorkspace: func(_ *cobra.Command, kubeContext, systemNamespace, name string) (tauworkspace.Workspace, error) {
+							if kubeContext != "retry-context" || name != "training" {
+								t.Fatalf("fetchWorkspace(%q, %q, %q)", kubeContext, systemNamespace, name)
+							}
+							fetchedSystemNS = systemNamespace
+							return updatedWorkspace, nil
+						},
+						resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+							return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, updatedProfile))
+						},
+					},
+				)
+				if err != nil {
+					return err
+				}
+				gotDispatch = resolved
+				return nil
+			},
+			deleteWorkload: func() error { return nil },
+			resubmit: func(int, string) error {
+				resubmits++
+				return nil
+			},
+			sleep: func(time.Duration) error { return nil },
+		})
+		if retryErr != nil {
+			t.Fatalf("retry with updated LocalQueue backing failed: %v", retryErr)
+		}
+		if fetchedSystemNS != "custom-tau-system" {
+			t.Fatalf("fetched systemNamespace = %q, want custom-tau-system", fetchedSystemNS)
+		}
+		if resubmits != 1 {
+			t.Fatalf("resubmits = %d, want 1", resubmits)
+		}
+		if gotDispatch.queue != "jobqueue" ||
+			gotDispatch.workspaceClusterQueue != "new-cq" ||
+			gotDispatch.selectedWorkloadProfile == nil ||
+			gotDispatch.selectedWorkloadProfile.ClusterQueue != "new-cq" {
+			t.Fatalf("refreshed retry dispatch = %#v", gotDispatch)
+		}
+	})
+
+	t.Run("rejects genuine ClusterQueue mismatch before deleting failed workload", func(t *testing.T) {
+		driftedWorkspace := launchWorkspace
+		driftedWorkspace.Status.Queue.ClusterQueue = "drifted-cq"
+
+		var buf bytes.Buffer
+		deleteCalls := 0
+		retryErr := retryLoopWithHooks(&buf, opts, retryHooks{
+			waitForTerminal: func() (status.Snapshot, terminalState, error) {
+				return preemptedSnapshot(), terminalFailed, nil
+			},
+			prepareResubmit: func(int, string) error {
+				_, err := resolveRetryDispatch(
+					context.Background(),
+					cmd,
+					opts,
+					opts.dispatch,
+					retryResolutionHooks{
+						fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+							return driftedWorkspace, nil
+						},
+						resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+							return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, makeProfile(12, "old-cq")))
+						},
+					},
+				)
+				return err
+			},
+			deleteWorkload: func() error {
+				deleteCalls++
+				return nil
+			},
+			sleep: func(time.Duration) error { return nil },
+		})
+		if retryErr == nil ||
+			!strings.Contains(retryErr.Error(), `"drifted-cq"`) ||
+			!strings.Contains(retryErr.Error(), `"old-cq"`) {
+			t.Fatalf("expected ClusterQueue mismatch rejection, got %v", retryErr)
+		}
+		if deleteCalls != 0 {
+			t.Fatalf("mismatch deleted workload %d times", deleteCalls)
+		}
+	})
+
+	t.Run("refreshes compatible team queue alias backing and rejects drift", func(t *testing.T) {
+		aliasWorkspace := readyTestWorkspace("training", "ws-uid", "team-alpha", "tau-ws-training")
+		aliasWorkspace.Spec.Queue = "jobqueue"
+		aliasWorkspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+
+		updatedProfile := makeProfile(12, "new-cq")
+
+		refreshed, err := resolveRetryDispatch(
+			context.Background(),
+			cmd,
+			opts,
+			opts.dispatch,
+			retryResolutionHooks{
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return aliasWorkspace, nil
+				},
+				verifyCompatibleQueue: func(_ context.Context, _, _, namespace, queue string) (string, error) {
+					if namespace != "team-alpha" || queue != "jobqueue" {
+						t.Fatalf("verifyCompatibleQueue(%q, %q)", namespace, queue)
+					}
+					return "new-cq", nil
+				},
+				resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, updatedProfile))
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("compatible alias retry refresh failed: %v", err)
+		}
+		if refreshed.workspaceClusterQueue != "new-cq" ||
+			refreshed.selectedWorkloadProfile == nil ||
+			refreshed.selectedWorkloadProfile.ClusterQueue != "new-cq" {
+			t.Fatalf("refreshed alias dispatch = %#v", refreshed)
+		}
+
+		_, err = resolveRetryDispatch(
+			context.Background(),
+			cmd,
+			opts,
+			opts.dispatch,
+			retryResolutionHooks{
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return aliasWorkspace, nil
+				},
+				verifyCompatibleQueue: func(context.Context, string, string, string, string) (string, error) {
+					return "drifted-cq", nil
+				},
+				resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, updatedProfile))
+				},
+			},
+		)
+		if err == nil ||
+			!strings.Contains(err.Error(), `"drifted-cq"`) ||
+			!strings.Contains(err.Error(), `"new-cq"`) {
+			t.Fatalf("expected alias backing mismatch rejection, got %v", err)
+		}
+	})
+
+	t.Run("rejects explicit workspace queue switch against carried connection", func(t *testing.T) {
+		switchedWorkspace := readyTestWorkspace("training", "ws-uid", "team-alpha", "queue-b")
+		switchedWorkspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+
+		_, err := resolveRetryDispatch(
+			context.Background(),
+			cmd,
+			opts,
+			opts.dispatch,
+			retryResolutionHooks{
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return switchedWorkspace, nil
+				},
+				resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, makeProfile(12, "old-cq")))
+				},
+			},
+		)
+		if err == nil ||
+			!strings.Contains(err.Error(), `active connection LocalQueue "jobqueue" conflicts with TauWorkspace "training" LocalQueue "queue-b"`) {
+			t.Fatalf("expected explicit queue switch rejection, got %v", err)
+		}
+	})
+
+	t.Run("preserves managed workspace ClusterQueue exception on retry", func(t *testing.T) {
+		managedWorkspace := launchWorkspace
+		managedWorkspace.Status.Queue.ClusterQueue = "tau-ws-training"
+
+		refreshed, err := resolveRetryDispatch(
+			context.Background(),
+			cmd,
+			opts,
+			opts.dispatch,
+			retryResolutionHooks{
+				fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+					return managedWorkspace, nil
+				},
+				resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+					return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, makeProfile(12, "old-cq")))
+				},
+			},
+		)
+		if err != nil {
+			t.Fatalf("managed workspace ClusterQueue exception failed on retry: %v", err)
+		}
+		if refreshed.workspaceClusterQueue != "tau-ws-training" ||
+			refreshed.selectedWorkloadProfile == nil ||
+			refreshed.selectedWorkloadProfile.ClusterQueue != "tau-ws-training" {
+			t.Fatalf("managed retry dispatch = %#v", refreshed)
+		}
+	})
 }
