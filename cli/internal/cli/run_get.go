@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -104,57 +105,40 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 			if ref.PVC == "" {
 				return fmt.Errorf("run workload %s/%s has no %s; pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPVC)
 			}
-			resultPath := ref.Path
-			if ref.Publication == artifactpublish.ModeStaged {
-				if strings.TrimSpace(ref.PublicationID) == "" {
-					return fmt.Errorf("staged artifact publication has no generation ID")
+			if artifact != "" {
+				if _, err := cleanRelativeArtifact(artifact); err != nil {
+					return err
 				}
-				resultPath = path.Join(ref.Path, artifactpublish.GenerationsDir, ref.PublicationID)
-				marker := path.Join(resultPath, artifactpublish.CompletionMarker)
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, marker)
-				if err != nil {
-					return fmt.Errorf("staged artifacts are not completely published: %w", err)
-				}
-				if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
-					return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
-				}
+			}
+			if ref.Publication == artifactpublish.ModeStaged && strings.TrimSpace(ref.PublicationID) == "" {
+				return fmt.Errorf("staged artifact publication has no generation ID")
 			}
 
-			isDir := looksLikeDirectory(resultPath)
-			if !isDir || artifact != "" {
-				filePath := resultPath
-				if isDir {
-					cleanArtifact, err := cleanRelativeArtifact(artifact)
-					if err != nil {
-						return err
+			r := kube.New(resolvedContext)
+			return runWithPVCStreamHelperJob(
+				cmd.Context(), r, ns, "tau-get", name, ref.PVC, "tau-pvc-get",
+				pvcStreamStartupTimeout, 1*time.Second,
+				func(podName string) error {
+					client := runGetPVCClient{
+						probeType: func(ctx context.Context, targetPath string) (pvcObjectType, error) {
+							return execProbePVCObjectType(ctx, resolvedContext, ns, podName, targetPath, ref.PVC)
+						},
+						fetchFile: func(ctx context.Context, filePath string) ([]byte, error) {
+							return execFetchPVCFile(ctx, resolvedContext, ns, podName, ref.PVC, filePath)
+						},
+						streamFile: func(ctx context.Context, filePath, destPath string) (string, int64, error) {
+							return execStreamPVCFileToDest(ctx, resolvedContext, ns, podName, ref.PVC, filePath, destPath)
+						},
+						listDir: func(ctx context.Context, dirPath string) ([]string, error) {
+							return execListPVCDirectory(ctx, resolvedContext, ns, podName, ref.PVC, dirPath, true)
+						},
+						streamDir: func(ctx context.Context, dirPath, destPath string) (int, int64, error) {
+							return execStreamPVCDirectoryToDest(ctx, resolvedContext, ns, podName, ref.PVC, dirPath, destPath)
+						},
 					}
-					filePath = path.Join(resultPath, cleanArtifact)
-				}
-				if dest != "" {
-					savedPath, totalBytes, err := streamPVCFileToDest(cmd.Context(), resolvedContext, ns, name, ref.PVC, filePath, dest)
-					if err != nil {
-						return err
-					}
-					return writeRunGetSaved(cmd, output, filePath, ref.PVC, savedPath, 0, totalBytes, false)
-				}
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, filePath)
-				if err != nil {
-					return err
-				}
-				return writeRunGet(cmd, output, raw, nil, filePath, ref.PVC, "")
-			}
-			if dest != "" {
-				fileCount, totalBytes, err := streamPVCDirectoryToDest(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath, dest)
-				if err != nil {
-					return err
-				}
-				return writeRunGetSaved(cmd, output, resultPath, ref.PVC, dest, fileCount, totalBytes, true)
-			}
-			entries, err := fetchPVCListRecursive(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath)
-			if err != nil {
-				return err
-			}
-			return writeRunGet(cmd, output, nil, entries, resultPath, ref.PVC, ref.CheckpointArtifact)
+					return executeRunGet(cmd.Context(), cmd, output, ref, artifact, dest, client)
+				},
+			)
 		},
 	}
 	connection.add(cmd)
@@ -230,15 +214,107 @@ func parseRunResultRef(raw []byte, resource string) (runResultRef, error) {
 	}, nil
 }
 
-func looksLikeDirectory(p string) bool {
-	base := filepath.Base(filepath.Clean(p))
-	if base == "" || base == "." || base == "/" {
-		return true
+type runGetPVCClient struct {
+	probeType  func(ctx context.Context, targetPath string) (pvcObjectType, error)
+	fetchFile  func(ctx context.Context, filePath string) ([]byte, error)
+	streamFile func(ctx context.Context, filePath, dest string) (string, int64, error)
+	listDir    func(ctx context.Context, dirPath string) ([]string, error)
+	streamDir  func(ctx context.Context, dirPath, dest string) (int, int64, error)
+}
+
+func executeRunGet(
+	ctx context.Context,
+	cmd *cobra.Command,
+	output string,
+	ref runResultRef,
+	artifact, dest string,
+	client runGetPVCClient,
+) error {
+	var cleanArtifact string
+	if artifact != "" {
+		var err error
+		cleanArtifact, err = cleanRelativeArtifact(artifact)
+		if err != nil {
+			return err
+		}
 	}
-	if strings.HasSuffix(p, "/") {
-		return true
+
+	resultPath := ref.Path
+	if ref.Publication == artifactpublish.ModeStaged {
+		if strings.TrimSpace(ref.PublicationID) == "" {
+			return fmt.Errorf("staged artifact publication has no generation ID")
+		}
+		resultPath = path.Join(ref.Path, artifactpublish.GenerationsDir, ref.PublicationID)
+		marker := path.Join(resultPath, artifactpublish.CompletionMarker)
+		raw, err := client.fetchFile(ctx, marker)
+		if err != nil {
+			return fmt.Errorf("staged artifacts are not completely published: %w", err)
+		}
+		if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
+			return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
+		}
 	}
-	return filepath.Ext(base) == ""
+
+	resultType, err := client.probeType(ctx, resultPath)
+	if err != nil {
+		return err
+	}
+
+	targetPath := resultPath
+	targetType := resultType
+	if artifact != "" {
+		switch resultType {
+		case pvcObjectTypeDir:
+			targetPath = path.Join(resultPath, cleanArtifact)
+			targetType, err = client.probeType(ctx, targetPath)
+			if err != nil {
+				return err
+			}
+		case pvcObjectTypeFile:
+			return fmt.Errorf("--artifact %q requires a directory result path, but %s on PVC %s is a file", artifact, resultPath, ref.PVC)
+		case pvcObjectTypeMissing:
+			return fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", resultPath, ref.PVC)
+		default:
+			return fmt.Errorf("result path %s on PVC %s is neither a regular file nor a directory", resultPath, ref.PVC)
+		}
+	}
+
+	switch targetType {
+	case pvcObjectTypeFile:
+		if dest != "" {
+			savedPath, totalBytes, err := client.streamFile(ctx, targetPath, dest)
+			if err != nil {
+				return err
+			}
+			return writeRunGetSaved(cmd, output, targetPath, ref.PVC, savedPath, 0, totalBytes, false)
+		}
+		raw, err := client.fetchFile(ctx, targetPath)
+		if err != nil {
+			return err
+		}
+		return writeRunGet(cmd, output, raw, nil, targetPath, ref.PVC, "")
+	case pvcObjectTypeDir:
+		if dest != "" {
+			fileCount, totalBytes, err := client.streamDir(ctx, targetPath, dest)
+			if err != nil {
+				return err
+			}
+			return writeRunGetSaved(cmd, output, targetPath, ref.PVC, dest, fileCount, totalBytes, true)
+		}
+		entries, err := client.listDir(ctx, targetPath)
+		if err != nil {
+			return err
+		}
+		checkpointArtifact := ref.CheckpointArtifact
+		if artifact != "" {
+			checkpointArtifact = ""
+		}
+		return writeRunGet(cmd, output, nil, entries, targetPath, ref.PVC, checkpointArtifact)
+	case pvcObjectTypeMissing:
+		return fmt.Errorf("result artifact not found at %s on PVC %s — has the run finished?", targetPath, ref.PVC)
+	default:
+		return fmt.Errorf("result artifact %s on PVC %s is neither a regular file nor a directory", targetPath, ref.PVC)
+	}
 }
 
 func writeRunGet(cmd *cobra.Command, output string, raw []byte, entries []string, path, pvc, checkpointArtifact string) error {
@@ -339,6 +415,19 @@ func validateSingleNativeFilename(name string) error {
 	return nil
 }
 
+func validateExistingFileDestination(fi os.FileInfo, displayPath string) error {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlink destination %s", displayPath)
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("refusing directory destination %s", displayPath)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing non-regular destination %s", displayPath)
+	}
+	return nil
+}
+
 func resolveRunGetFileTarget(dest, remotePath string) (dir, name, displayPath string, err error) {
 	if dest == "" {
 		return "", "", "", fmt.Errorf("destination path is empty")
@@ -354,6 +443,9 @@ func resolveRunGetFileTarget(dest, remotePath string) (dir, name, displayPath st
 				return "", "", "", err
 			}
 			return filepath.Clean(dest), base, filepath.Join(dest, base), nil
+		}
+		if !fi.Mode().IsRegular() {
+			return "", "", "", fmt.Errorf("refusing non-regular destination %s", dest)
 		}
 		cleanDest := filepath.Clean(dest)
 		return filepath.Dir(cleanDest), filepath.Base(cleanDest), dest, nil
@@ -413,11 +505,8 @@ func writeStagedFileInRoot(root *os.Root, name, displayPath string, mode os.File
 	hasExisting := false
 	var existingPerm os.FileMode
 	if fi, err := root.Lstat(name); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink destination %s", displayPath)
-		}
-		if fi.IsDir() {
-			return fmt.Errorf("refusing directory destination %s", displayPath)
+		if err := validateExistingFileDestination(fi, displayPath); err != nil {
+			return err
 		}
 		hasExisting = true
 		existingPerm = fi.Mode().Perm()

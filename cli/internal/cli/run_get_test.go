@@ -18,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
@@ -36,18 +37,249 @@ func (f *fakeRunResultReader) Raw(_ context.Context, args []string, _ []byte) (s
 	return f.responses[resource], nil
 }
 
-func TestLooksLikeDirectoryHeuristic(t *testing.T) {
-	cases := map[string]bool{
-		"/data/j1/results":         true,
-		"/data/j1/results/":        true,
-		"/data/j1/profile.ncu-rep": false,
-		"/data/j1/metrics.json":    false,
-	}
-	for path, wantDirectory := range cases {
-		if got := looksLikeDirectory(path); got != wantDirectory {
-			t.Errorf("looksLikeDirectory(%q)=%v, want %v", path, got, wantDirectory)
+func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
+	newClient := func(
+		t *testing.T,
+		types map[string]pvcObjectType,
+		files map[string][]byte,
+		listings map[string][]string,
+		calls *[]string,
+	) runGetPVCClient {
+		t.Helper()
+		return runGetPVCClient{
+			probeType: func(_ context.Context, targetPath string) (pvcObjectType, error) {
+				*calls = append(*calls, "probe:"+targetPath)
+				if kind, ok := types[targetPath]; ok {
+					return kind, nil
+				}
+				return pvcObjectTypeMissing, nil
+			},
+			fetchFile: func(_ context.Context, filePath string) ([]byte, error) {
+				*calls = append(*calls, "fetchFile:"+filePath)
+				data, ok := files[filePath]
+				if !ok {
+					return nil, errors.New("result artifact not found at " + filePath)
+				}
+				return data, nil
+			},
+			streamFile: func(_ context.Context, filePath, dest string) (string, int64, error) {
+				*calls = append(*calls, "streamFile:"+filePath+"->"+dest)
+				data := files[filePath]
+				return filepath.Join(dest, filepath.Base(filePath)), int64(len(data)), nil
+			},
+			listDir: func(_ context.Context, dirPath string) ([]string, error) {
+				*calls = append(*calls, "listDir:"+dirPath)
+				return listings[dirPath], nil
+			},
+			streamDir: func(_ context.Context, dirPath, dest string) (int, int64, error) {
+				*calls = append(*calls, "streamDir:"+dirPath+"->"+dest)
+				return len(listings[dirPath]), 128, nil
+			},
 		}
 	}
+
+	t.Run("extensionless file with --dest uses file reader", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile},
+			map[string][]byte{"/data/run/checkpoint": []byte("weights")},
+			nil,
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "", "./out", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		if strings.Join(calls, ",") != "probe:/data/run/checkpoint,streamFile:/data/run/checkpoint->./out" {
+			t.Fatalf("calls = %v", calls)
+		}
+		if !strings.Contains(out.String(), "(7 bytes)") {
+			t.Fatalf("output = %q, want file byte summary", out.String())
+		}
+	})
+
+	t.Run("extensionless file without --dest uses file reader", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile},
+			map[string][]byte{"/data/run/checkpoint": []byte("weights")},
+			nil,
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "raw", ref, "", "", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		if out.String() != "weights" {
+			t.Fatalf("output = %q, want weights", out.String())
+		}
+		if strings.Join(calls, ",") != "probe:/data/run/checkpoint,fetchFile:/data/run/checkpoint" {
+			t.Fatalf("calls = %v", calls)
+		}
+	})
+
+	t.Run("dotted directory with --dest uses directory reader", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir},
+			nil,
+			map[string][]string{"/data/run/results.v2": {"metrics.json", "checkpoint"}},
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "", "./out", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		if strings.Join(calls, ",") != "probe:/data/run/results.v2,streamDir:/data/run/results.v2->./out" {
+			t.Fatalf("calls = %v", calls)
+		}
+		if !strings.Contains(out.String(), "(2 files, 128 bytes)") {
+			t.Fatalf("output = %q, want directory summary", out.String())
+		}
+	})
+
+	t.Run("dotted directory without --dest uses directory list reader", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir},
+			nil,
+			map[string][]string{"/data/run/results.v2": {"metrics.json"}},
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "", "", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		if strings.Join(calls, ",") != "probe:/data/run/results.v2,listDir:/data/run/results.v2" {
+			t.Fatalf("calls = %v", calls)
+		}
+		if !strings.Contains(out.String(), "metrics.json") {
+			t.Fatalf("output = %q, want listing", out.String())
+		}
+	})
+
+	t.Run("dotted directory with --artifact resolves child under directory", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{
+				"/data/run/results.v2":              pvcObjectTypeDir,
+				"/data/run/results.v2/metrics.json": pvcObjectTypeFile,
+			},
+			map[string][]byte{"/data/run/results.v2/metrics.json": []byte(`{"ok":true}`)},
+			nil,
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "metrics.json", "./out", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		want := "probe:/data/run/results.v2,probe:/data/run/results.v2/metrics.json,streamFile:/data/run/results.v2/metrics.json->./out"
+		if strings.Join(calls, ",") != want {
+			t.Fatalf("calls = %v, want %s", calls, want)
+		}
+	})
+
+	t.Run("dotted subdirectory via --artifact with --dest uses directory reader", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{
+				"/data/run/results.v2":            pvcObjectTypeDir,
+				"/data/run/results.v2/ckpt.step1": pvcObjectTypeDir,
+			},
+			nil,
+			map[string][]string{"/data/run/results.v2/ckpt.step1": {"shard-0"}},
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "ckpt.step1", "./out", client); err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		want := "probe:/data/run/results.v2,probe:/data/run/results.v2/ckpt.step1,streamDir:/data/run/results.v2/ckpt.step1->./out"
+		if strings.Join(calls, ",") != want {
+			t.Fatalf("calls = %v, want %s", calls, want)
+		}
+	})
+
+	t.Run("--artifact against file result path returns error", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile},
+			nil,
+			nil,
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		cmd.SetOut(io.Discard)
+		ref := runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}
+		err := executeRunGet(context.Background(), cmd, "table", ref, "sub", "", client)
+		if err == nil || !strings.Contains(err.Error(), "requires a directory result path") {
+			t.Fatalf("error = %v, want directory requirement error", err)
+		}
+	})
+
+	t.Run("missing and non-regular remote objects return errors", func(t *testing.T) {
+		var calls []string
+		client := newClient(t,
+			map[string]pvcObjectType{"/data/run/special": pvcObjectTypeOther},
+			nil,
+			nil,
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		cmd.SetOut(io.Discard)
+		if err := executeRunGet(context.Background(), cmd, "table", runResultRef{Path: "/data/run/missing", PVC: "blob-training"}, "", "", client); err == nil || !strings.Contains(err.Error(), "result artifact not found at ") {
+			t.Fatalf("missing error = %v", err)
+		}
+		if err := executeRunGet(context.Background(), cmd, "table", runResultRef{Path: "/data/run/special", PVC: "blob-training"}, "", "", client); err == nil || !strings.Contains(err.Error(), "neither a regular file nor a directory") {
+			t.Fatalf("other error = %v", err)
+		}
+	})
+
+	t.Run("staged publication verifies marker then dispatches by probed type", func(t *testing.T) {
+		var calls []string
+		genDir := "/data/run/results.v2/" + artifactpublish.GenerationsDir + "/gen-1"
+		marker := genDir + "/" + artifactpublish.CompletionMarker
+		client := newClient(t,
+			map[string]pvcObjectType{genDir: pvcObjectTypeDir},
+			map[string][]byte{marker: []byte("complete gen-1\n")},
+			map[string][]string{genDir: {"checkpoint"}},
+			&calls,
+		)
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		ref := runResultRef{
+			Path:          "/data/run/results.v2",
+			PVC:           "blob-training",
+			Publication:   artifactpublish.ModeStaged,
+			PublicationID: "gen-1",
+		}
+		if err := executeRunGet(context.Background(), cmd, "table", ref, "", "./out", client); err != nil {
+			t.Fatalf("executeRunGet staged: %v", err)
+		}
+		want := "fetchFile:" + marker + ",probe:" + genDir + ",streamDir:" + genDir + "->./out"
+		if strings.Join(calls, ",") != want {
+			t.Fatalf("calls = %v, want %s", calls, want)
+		}
+	})
 }
 
 func TestReadFramedPVCFileStreamPreservesBinaryArtifacts(t *testing.T) {

@@ -33,22 +33,25 @@ import (
 )
 
 const (
-	defaultTauPVCName            = "blob-training"
-	managedWorkflowMetricsRoot   = storage.DurableCheckpointsDir + "/finetunes"
-	pvcHelperImage               = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
-	pvcHelperPodTTL              = 60 * time.Second
-	pvcStreamStartupTimeout      = 90 * time.Second
-	pvcStreamStartupDeadline     = 180 * time.Second
-	pvcStreamIdleTimeout         = 120 * time.Second
-	pvcStreamJobTTLAfterFinished = 60 * time.Second
-	pvcStreamLockFile            = "/tmp/tau-stream.active"
-	pvcHelperNotFoundMarker      = "TAU_PVC_GET_NOT_FOUND"
-	pvcHelperBase64MissingMarker = "TAU_PVC_GET_BASE64_MISSING"
-	pvcHelperGetBeginMarker      = "TAU_PVC_GET_BEGIN"
-	pvcHelperGetEndMarker        = "TAU_PVC_GET_END"
-	pvcHelperListCompleteMarker  = "TAU_PVC_LIST_COMPLETE"
-	pvcHelperListFailedMarker    = "TAU_PVC_LIST_FAILED"
-	pvcHelperListSettleDelay     = 12 * time.Second
+	defaultTauPVCName                  = "blob-training"
+	managedWorkflowMetricsRoot         = storage.DurableCheckpointsDir + "/finetunes"
+	pvcHelperImage                     = "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+	pvcHelperPodTTL                    = 60 * time.Second
+	pvcStreamStartupTimeout            = 90 * time.Second
+	pvcStreamStartupDeadline           = 180 * time.Second
+	pvcStreamIdleTimeout               = 120 * time.Second
+	pvcStreamHeartbeatInterval         = 10 * time.Second
+	pvcStreamJobTTLAfterFinished       = 60 * time.Second
+	pvcStreamLockFile                  = "/tmp/tau-stream.active"
+	pvcHelperRestrictedID        int64 = 65532
+	pvcObjectTypePrefix                = "TAU_PVC_TYPE:"
+	pvcHelperNotFoundMarker            = "TAU_PVC_GET_NOT_FOUND"
+	pvcHelperBase64MissingMarker       = "TAU_PVC_GET_BASE64_MISSING"
+	pvcHelperGetBeginMarker            = "TAU_PVC_GET_BEGIN"
+	pvcHelperGetEndMarker              = "TAU_PVC_GET_END"
+	pvcHelperListCompleteMarker        = "TAU_PVC_LIST_COMPLETE"
+	pvcHelperListFailedMarker          = "TAU_PVC_LIST_FAILED"
+	pvcHelperListSettleDelay           = 12 * time.Second
 )
 
 type managedWorkflowArtifactIndex struct {
@@ -245,24 +248,165 @@ func runWithPVCStreamHelperJob(
 	return runFn(podName)
 }
 
+type progressHeartbeatReader struct {
+	r        io.Reader
+	interval time.Duration
+	lastSent time.Time
+	notify   chan<- struct{}
+}
+
+func (p *progressHeartbeatReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		now := time.Now()
+		if p.lastSent.IsZero() || now.Sub(p.lastSent) >= p.interval {
+			p.lastSent = now
+			select {
+			case p.notify <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return n, err
+}
+
+func startStreamProgressHeartbeat(cmd *exec.Cmd, stdout io.Reader, interval time.Duration) (io.Reader, func()) {
+	if cmd.Stdin != nil {
+		return stdout, func() {}
+	}
+	if interval <= 0 {
+		interval = pvcStreamHeartbeatInterval
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return stdout, func() {}
+	}
+	notify := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = stdin.Close() }()
+		for range notify {
+			if _, err := io.WriteString(stdin, "hb\n"); err != nil {
+				return
+			}
+		}
+	}()
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		close(notify)
+		<-done
+	}
+	return &progressHeartbeatReader{
+		r:        stdout,
+		interval: interval,
+		notify:   notify,
+	}, stop
+}
+
+type pvcObjectType string
+
+const (
+	pvcObjectTypeFile    pvcObjectType = "file"
+	pvcObjectTypeDir     pvcObjectType = "dir"
+	pvcObjectTypeMissing pvcObjectType = "missing"
+	pvcObjectTypeOther   pvcObjectType = "other"
+)
+
+func pvcObjectTypeProbeScript() string {
+	return fmt.Sprintf(`target=$1
+if [ -d "$target" ]; then
+  printf '%%sdir\n' "%s"
+elif [ -f "$target" ]; then
+  printf '%%sfile\n' "%s"
+elif [ -e "$target" ] || [ -L "$target" ]; then
+  printf '%%sother\n' "%s"
+else
+  printf '%%smissing\n' "%s"
+fi
+`, pvcObjectTypePrefix, pvcObjectTypePrefix, pvcObjectTypePrefix, pvcObjectTypePrefix)
+}
+
+func parsePVCObjectType(out string) (pvcObjectType, error) {
+	trimmed := strings.TrimSpace(out)
+	if !strings.HasPrefix(trimmed, pvcObjectTypePrefix) {
+		return "", fmt.Errorf("unexpected PVC object type probe output: %q", trimmed)
+	}
+	kind := pvcObjectType(strings.TrimPrefix(trimmed, pvcObjectTypePrefix))
+	switch kind {
+	case pvcObjectTypeFile, pvcObjectTypeDir, pvcObjectTypeMissing, pvcObjectTypeOther:
+		return kind, nil
+	default:
+		return "", fmt.Errorf("unknown PVC object type %q", kind)
+	}
+}
+
+func execProbePVCObjectType(ctx context.Context, kubeContext, namespace, podName, targetPath, pvcName string) (pvcObjectType, error) {
+	args := []string{
+		"exec", "-n", namespace, podName, "-c", "helper", "--",
+		"sh", "-c", pvcObjectTypeProbeScript(), "helper",
+		targetPath,
+	}
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "kubectl", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errText := strings.TrimSpace(stderr.String())
+		if errText != "" {
+			return "", fmt.Errorf("probe %s on PVC %s: %w (%s)", targetPath, pvcName, err, errText)
+		}
+		return "", fmt.Errorf("probe %s on PVC %s: %w", targetPath, pvcName, err)
+	}
+	kind, err := parsePVCObjectType(stdout.String())
+	if err != nil {
+		return "", fmt.Errorf("probe %s on PVC %s: %w", targetPath, pvcName, err)
+	}
+	return kind, nil
+}
+
 func pvcFileStreamHelperScript() string {
 	return fmt.Sprintf(`file=$1
 lock_file=$2
+main_pid=$$
+hb_pid=""
 cleanup() {
   status=$?
-  rm -f "$lock_file" "${lock_file}.$$"
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  rm -f "$lock_file" "${lock_file}.${main_pid}" "${lock_file}.hb.${main_pid}"
   return "$status"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
-printf '%%s\n' "$$" >"${lock_file}.$$" && mv -f "${lock_file}.$$" "$lock_file"
+printf '%%s 1\n' "$main_pid" >"${lock_file}.${main_pid}" && mv -f "${lock_file}.${main_pid}" "$lock_file"
+exec 3<&0
+(
+  seq=1
+  while IFS= read -r _ <&3; do
+    seq=$((seq + 1))
+    printf '%%s %%s\n' "$main_pid" "$seq" >"${lock_file}.hb.${main_pid}" && mv -f "${lock_file}.hb.${main_pid}" "$lock_file"
+  done
+) </dev/null >/dev/null 2>&1 &
+hb_pid=$!
+exec 3<&-
 if [ ! -f "$file" ]; then
   echo "%s" >&2
   exit 2
 fi
-raw_size=$(stat -L -c %%s -- "$file" 2>/dev/null || stat -L -f %%z -- "$file" 2>/dev/null || wc -c < "$file") || exit 4
+raw_size=$(stat -L -c %%s -- "$file" </dev/null 2>/dev/null || stat -L -f %%z -- "$file" </dev/null 2>/dev/null || wc -c < "$file") || exit 4
 size=$(printf '%%s' "$raw_size" | tr -d '[:space:]') || exit 4
 printf '%%s %%s\n' "%s" "$size"
 cat < "$file" || exit 5
@@ -310,7 +454,7 @@ func readFramedPVCFileStream(r io.Reader, w io.Writer, filePath, pvcName string)
 
 func kubectlExecFileStreamCommand(ctx context.Context, kubeContext, namespace, podName, filePath string) *exec.Cmd {
 	args := []string{
-		"exec", "-n", namespace, podName, "-c", "helper", "--",
+		"exec", "-i", "-n", namespace, podName, "-c", "helper", "--",
 		"sh", "-c", pvcFileStreamHelperScript(), "helper",
 		filePath,
 		pvcStreamLockFile,
@@ -327,16 +471,29 @@ func streamPVCFileCommand(
 	filePath, pvcName string,
 	w io.Writer,
 ) (int64, error) {
+	return streamPVCFileCommandWithHeartbeat(cancelExec, cmd, filePath, pvcName, w, pvcStreamHeartbeatInterval)
+}
+
+func streamPVCFileCommandWithHeartbeat(
+	cancelExec context.CancelFunc,
+	cmd *exec.Cmd,
+	filePath, pvcName string,
+	w io.Writer,
+	heartbeatInterval time.Duration,
+) (int64, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, err
 	}
+	streamReader, stopHeartbeat := startStreamProgressHeartbeat(cmd, stdout, heartbeatInterval)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		stopHeartbeat()
 		return 0, fmt.Errorf("start kubectl exec file stream: %w", err)
 	}
-	copied, readErr := readFramedPVCFileStream(stdout, w, filePath, pvcName)
+	copied, readErr := readFramedPVCFileStream(streamReader, w, filePath, pvcName)
+	stopHeartbeat()
 	if readErr != nil && cancelExec != nil {
 		cancelExec()
 	}
@@ -381,89 +538,74 @@ func streamPVCFileCommandToDest(
 	return displayPath, copied, nil
 }
 
-func fetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, filePath string) ([]byte, error) {
-	if pvcName == "" {
-		pvcName = defaultTauPVCName
-	}
-	r := kube.New(kubeContext)
+func execFetchPVCFile(ctx context.Context, kubeContext, namespace, podName, pvcName, filePath string) ([]byte, error) {
 	var buf bytes.Buffer
-	err := runWithPVCStreamHelperJob(
-		ctx, r, namespace, "tau-get", runName, pvcName, "tau-pvc-get",
-		pvcStreamStartupTimeout, 1*time.Second,
-		func(podName string) error {
-			execCtx, cancelExec := context.WithCancel(ctx)
-			defer cancelExec()
-			cmd := kubectlExecFileStreamCommand(execCtx, kubeContext, namespace, podName, filePath)
-			_, streamErr := streamPVCFileCommand(cancelExec, cmd, filePath, pvcName, &buf)
-			return streamErr
-		},
-	)
-	if err != nil {
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := kubectlExecFileStreamCommand(execCtx, kubeContext, namespace, podName, filePath)
+	if _, err := streamPVCFileCommand(cancelExec, cmd, filePath, pvcName, &buf); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
-func streamPVCFileToDest(ctx context.Context, kubeContext, namespace, runName, pvcName, filePath, dest string) (string, int64, error) {
+func execStreamPVCFileToDest(ctx context.Context, kubeContext, namespace, podName, pvcName, filePath, dest string) (string, int64, error) {
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := kubectlExecFileStreamCommand(execCtx, kubeContext, namespace, podName, filePath)
+	return streamPVCFileCommandToDest(cancelExec, cmd, filePath, pvcName, dest)
+}
+
+func fetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, filePath string) ([]byte, error) {
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
-	dir, name, displayPath, err := resolveRunGetFileTarget(dest, filePath)
-	if err != nil {
-		return "", 0, err
-	}
-	if fi, statErr := os.Lstat(filepath.Join(dir, name)); statErr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return "", 0, fmt.Errorf("refusing symlink destination %s", displayPath)
-		}
-		if fi.IsDir() {
-			return "", 0, fmt.Errorf("refusing directory destination %s", displayPath)
-		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", 0, statErr
-	}
-
 	r := kube.New(kubeContext)
-	var savedPath string
-	var totalBytes int64
-	err = runWithPVCStreamHelperJob(
+	var out []byte
+	err := runWithPVCStreamHelperJob(
 		ctx, r, namespace, "tau-get", runName, pvcName, "tau-pvc-get",
 		pvcStreamStartupTimeout, 1*time.Second,
 		func(podName string) error {
-			execCtx, cancelExec := context.WithCancel(ctx)
-			defer cancelExec()
-			cmd := kubectlExecFileStreamCommand(execCtx, kubeContext, namespace, podName, filePath)
-			var streamErr error
-			savedPath, totalBytes, streamErr = streamPVCFileCommandToDest(cancelExec, cmd, filePath, pvcName, dest)
-			return streamErr
+			var fetchErr error
+			out, fetchErr = execFetchPVCFile(ctx, kubeContext, namespace, podName, pvcName, filePath)
+			return fetchErr
 		},
 	)
 	if err != nil {
-		return "", 0, err
+		return nil, err
 	}
-	return savedPath, totalBytes, nil
+	return out, nil
 }
 
 func pvcStreamWatchdogScript() string {
 	return `lock_file=$1
 idle_seconds=$2
 idle=0
+last_token=""
 while [ "$idle" -lt "$idle_seconds" ]; do
   active=0
   if [ -f "$lock_file" ]; then
-    pid=$(cat "$lock_file" 2>/dev/null || true)
+    token=$(cat "$lock_file" 2>/dev/null || true)
+    pid=${token%% *}
     case "$pid" in
       ""|*[!0-9]*)
         rm -f "$lock_file"
+        last_token=""
         ;;
       *)
         if kill -0 "$pid" 2>/dev/null; then
-          active=1
+          if [ "$token" != "$last_token" ]; then
+            last_token=$token
+            active=1
+          fi
         else
           rm -f "$lock_file"
+          last_token=""
         fi
         ;;
     esac
+  else
+    last_token=""
   fi
   if [ "$active" -eq 1 ]; then
     idle=0
@@ -479,17 +621,34 @@ func pvcStreamHelperScript() string {
 	return fmt.Sprintf(`dir=$1
 settle_seconds=$2
 lock_file=$3
-probe="${lock_file}.probe.$$"
+main_pid=$$
+probe="${lock_file}.probe.${main_pid}"
+hb_pid=""
 cleanup() {
   status=$?
-  rm -f "$lock_file" "${lock_file}.$$" "$probe"
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  rm -f "$lock_file" "${lock_file}.${main_pid}" "${lock_file}.hb.${main_pid}" "$probe"
   return "$status"
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
-printf '%%s\n' "$$" >"${lock_file}.$$" && mv -f "${lock_file}.$$" "$lock_file"
+printf '%%s 1\n' "$main_pid" >"${lock_file}.${main_pid}" && mv -f "${lock_file}.${main_pid}" "$lock_file"
+exec 3<&0
+(
+  seq=1
+  while IFS= read -r _ <&3; do
+    seq=$((seq + 1))
+    printf '%%s %%s\n' "$main_pid" "$seq" >"${lock_file}.hb.${main_pid}" && mv -f "${lock_file}.hb.${main_pid}" "$lock_file"
+  done
+) </dev/null >/dev/null 2>&1 &
+hb_pid=$!
+exec 3<&-
 root=$dir
 while [ "$root" != "/" ] && [ "${root%%/}" != "$root" ]; do
   root=${root%%/}
@@ -498,67 +657,109 @@ if [ ! -d "$root" ]; then
   echo "%s" >&2
   exit 2
 fi
-if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit </dev/null >"$probe"; then
   echo "%s: initial directory probe" >&2
   exit 3
 fi
 if [ ! -s "$probe" ] && [ "$settle_seconds" -gt 0 ]; then
-  sleep "$settle_seconds"
-  if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+  sleep "$settle_seconds" </dev/null
+  if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit </dev/null >"$probe"; then
     echo "%s: post-settle directory probe" >&2
     exit 3
   fi
 fi
-tar -cf - -C "$root" .
+tar -cf - -C "$root" . </dev/null
 `, pvcHelperNotFoundMarker, pvcHelperListFailedMarker, pvcHelperListFailedMarker)
 }
 
-func streamPVCDirectoryToDest(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath, dest string) (int, int64, error) {
-	if pvcName == "" {
-		pvcName = defaultTauPVCName
+func execStreamPVCDirectoryToDest(ctx context.Context, kubeContext, namespace, podName, pvcName, dirPath, dest string) (int, int64, error) {
+	args := []string{
+		"exec", "-i", "-n", namespace, podName, "-c", "helper", "--",
+		"sh", "-c", pvcStreamHelperScript(), "helper",
+		dirPath,
+		strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
+		pvcStreamLockFile,
 	}
-	r := kube.New(kubeContext)
-	var fileCount int
-	var totalBytes int64
-	err := runWithPVCStreamHelperJob(
-		ctx, r, namespace, "tau-dl", runName, pvcName, "tau-pvc-stream",
-		pvcStreamStartupTimeout, 1*time.Second,
-		func(podName string) error {
-			args := []string{
-				"exec", "-n", namespace, podName, "-c", "helper", "--",
-				"sh", "-c", pvcStreamHelperScript(), "helper",
-				dirPath,
-				strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
-				pvcStreamLockFile,
-			}
-			if kubeContext != "" {
-				args = append([]string{"--context", kubeContext}, args...)
-			}
-			execCtx, cancelExec := context.WithCancel(ctx)
-			defer cancelExec()
-			cmd := exec.CommandContext(execCtx, "kubectl", args...)
-			var streamErr error
-			fileCount, totalBytes, streamErr = streamTarCommandToDest(cancelExec, cmd, dirPath, pvcName, dest)
-			return streamErr
-		},
-	)
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := exec.CommandContext(execCtx, "kubectl", args...)
+	return streamTarCommandToDest(cancelExec, cmd, dirPath, pvcName, dest)
+}
+
+func execListPVCDirectory(ctx context.Context, kubeContext, namespace, podName, pvcName, dirPath string, recursive bool) ([]string, error) {
+	completionMarker := pvcHelperListCompleteMarker + ":" + podName
+	args := []string{
+		"exec", "-i", "-n", namespace, podName, "-c", "helper", "--",
+		"sh", "-c", pvcListHelperScript(recursive), "helper",
+		dirPath,
+		completionMarker,
+		strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
+		pvcStreamLockFile,
+	}
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := exec.CommandContext(execCtx, "kubectl", args...)
+	return runPVCListCommand(cancelExec, cmd, dirPath, pvcName, completionMarker)
+}
+
+func runPVCListCommand(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, completionMarker string) ([]string, error) {
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	return fileCount, totalBytes, nil
+	streamReader, stopHeartbeat := startStreamProgressHeartbeat(cmd, stdout, pvcStreamHeartbeatInterval)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		stopHeartbeat()
+		return nil, fmt.Errorf("start kubectl exec directory listing: %w", err)
+	}
+	rawOut, readErr := io.ReadAll(streamReader)
+	stopHeartbeat()
+	if readErr != nil && cancelExec != nil {
+		cancelExec()
+	}
+	waitErr := cmd.Wait()
+	errText := strings.TrimSpace(stderr.String())
+	if readErr != nil || waitErr != nil {
+		if strings.Contains(errText, pvcHelperNotFoundMarker) {
+			return nil, fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", dirPath, pvcName)
+		}
+		if strings.Contains(errText, pvcHelperListFailedMarker) {
+			return nil, fmt.Errorf("enumerate result directory %s on PVC %s: storage listing failed (stderr: %s)", dirPath, pvcName, errText)
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("list %s on PVC %s: %w (%s)", dirPath, pvcName, readErr, errText)
+		}
+		return nil, fmt.Errorf("list %s on PVC %s: %w (%s)", dirPath, pvcName, waitErr, errText)
+	}
+	return decodePVCListLogs(dirPath, pvcName, completionMarker, string(rawOut))
 }
 
 func streamTarCommandToDest(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, dest string) (files int, total int64, err error) {
+	return streamTarCommandToDestWithHeartbeat(cancelExec, cmd, dirPath, pvcName, dest, pvcStreamHeartbeatInterval)
+}
+
+func streamTarCommandToDestWithHeartbeat(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, dest string, heartbeatInterval time.Duration) (files int, total int64, err error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, 0, err
 	}
+	streamReader, stopHeartbeat := startStreamProgressHeartbeat(cmd, stdout, heartbeatInterval)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		stopHeartbeat()
 		return 0, 0, fmt.Errorf("start kubectl exec tar: %w", err)
 	}
-	staged, extractErr := stageTarStream(stdout, dest)
+	staged, extractErr := stageTarStream(streamReader, dest)
+	stopHeartbeat()
 	if staged != nil {
 		defer func() {
 			err = errors.Join(err, staged.cleanup())
@@ -588,15 +789,24 @@ func streamTarCommandToDest(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPat
 }
 
 type stagedTarDownload struct {
-	cleanDest   string
-	destExisted bool
-	stageName   string
-	destRoot    *os.Root
-	dirs        []string
-	filePaths   []string
-	files       int
-	total       int64
-	cleaned     bool
+	cleanDest     string
+	destExisted   bool
+	stageName     string
+	destRoot      *os.Root
+	dirs          []string
+	filePaths     []string
+	files         int
+	total         int64
+	cleaned       bool
+	retainBackups bool
+	renameFn      func(oldname, newname string) error
+}
+
+func (s *stagedTarDownload) rename(oldname, newname string) error {
+	if s.renameFn != nil {
+		return s.renameFn(oldname, newname)
+	}
+	return s.destRoot.Rename(oldname, newname)
 }
 
 type publishedTarFile struct {
@@ -618,7 +828,7 @@ func (s *stagedTarDownload) commit() error {
 	existingPerms := make(map[string]os.FileMode, len(s.filePaths))
 	for _, rel := range s.filePaths {
 		if fi, err := s.destRoot.Lstat(rel); err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
+			if !fi.Mode().IsRegular() {
 				return fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, rel))
 			}
 			existingPerms[rel] = fi.Mode().Perm()
@@ -654,8 +864,9 @@ func (s *stagedTarDownload) commit() error {
 		for i := len(published) - 1; i >= 0; i-- {
 			entry := published[i]
 			if entry.hadExisting {
-				if err := s.destRoot.Rename(entry.backupRel, entry.rel); err != nil {
-					rbErrs = append(rbErrs, fmt.Errorf("restore %s: %w", entry.rel, err))
+				if err := s.rename(entry.backupRel, entry.rel); err != nil {
+					s.retainBackups = true
+					rbErrs = append(rbErrs, fmt.Errorf("restore %s: %w (backup retained at %s)", entry.rel, err, filepath.Join(s.cleanDest, entry.backupRel)))
 				}
 			} else {
 				if err := s.destRoot.Remove(entry.rel); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -685,21 +896,27 @@ func (s *stagedTarDownload) commit() error {
 		stageRel := filepath.Join(s.stageName, "payload", rel)
 		backupRel := filepath.Join(s.stageName, "backup", rel)
 		hadExisting := false
-		if _, err := s.destRoot.Lstat(rel); err == nil {
+		if fi, err := s.destRoot.Lstat(rel); err == nil {
+			if !fi.Mode().IsRegular() {
+				return errors.Join(fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, rel)), rollback())
+			}
 			if err := s.destRoot.MkdirAll(filepath.Dir(backupRel), 0o700); err != nil {
 				return errors.Join(err, rollback())
 			}
-			if err := s.destRoot.Rename(rel, backupRel); err != nil {
+			if err := s.rename(rel, backupRel); err != nil {
 				return errors.Join(err, rollback())
 			}
 			hadExisting = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return errors.Join(err, rollback())
 		}
-		if err := s.destRoot.Rename(stageRel, rel); err != nil {
+		if err := s.rename(stageRel, rel); err != nil {
 			var restoreCurErr error
 			if hadExisting {
-				restoreCurErr = s.destRoot.Rename(backupRel, rel)
+				if rbErr := s.rename(backupRel, rel); rbErr != nil {
+					s.retainBackups = true
+					restoreCurErr = fmt.Errorf("restore %s: %w (backup retained at %s)", rel, rbErr, filepath.Join(s.cleanDest, backupRel))
+				}
 			}
 			return errors.Join(err, restoreCurErr, rollback())
 		}
@@ -725,8 +942,19 @@ func (s *stagedTarDownload) cleanup() error {
 	var errs []error
 	if s.destRoot != nil {
 		if s.stageName != "" {
-			if err := s.destRoot.RemoveAll(s.stageName); err != nil && !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, err)
+			if s.retainBackups {
+				if runtime.GOOS != "windows" {
+					_ = s.destRoot.Chmod(s.stageName, 0o700)
+					_ = s.destRoot.Chmod(filepath.Join(s.stageName, "backup"), 0o700)
+				}
+				payloadDir := filepath.Join(s.stageName, "payload")
+				if err := s.destRoot.RemoveAll(payloadDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+			} else {
+				if err := s.destRoot.RemoveAll(s.stageName); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
 			}
 		}
 		if err := s.destRoot.Close(); err != nil {
@@ -734,7 +962,7 @@ func (s *stagedTarDownload) cleanup() error {
 		}
 		s.destRoot = nil
 	}
-	if !s.destExisted && s.cleanDest != "" {
+	if !s.destExisted && !s.retainBackups && s.cleanDest != "" {
 		_ = os.Remove(s.cleanDest)
 	}
 	return errors.Join(errs...)
@@ -906,7 +1134,7 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
 				}
 			}
-			if fi, err := destRoot.Lstat(cur); err == nil && (fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile) {
+			if fi, err := destRoot.Lstat(cur); err == nil && ((!isFile && !fi.IsDir()) || (isFile && !fi.Mode().IsRegular())) {
 				return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return nil, err
@@ -914,7 +1142,7 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 			stageExisted := false
 			if fi, err := stageRoot.Lstat(cur); err == nil {
 				stageExisted = true
-				if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() == isFile {
+				if (!isFile && !fi.IsDir()) || (isFile && !fi.Mode().IsRegular()) {
 					return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
 				}
 				if isFile {
@@ -970,14 +1198,6 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 }
 
 func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
-	return fetchPVCListWithMode(ctx, kubeContext, namespace, runName, pvcName, dirPath, false)
-}
-
-func fetchPVCListRecursive(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
-	return fetchPVCListWithMode(ctx, kubeContext, namespace, runName, pvcName, dirPath, true)
-}
-
-func fetchPVCListWithMode(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string, recursive bool) ([]string, error) {
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
@@ -994,7 +1214,7 @@ func fetchPVCListWithMode(ctx context.Context, kubeContext, namespace, runName, 
 		Image:     pvcHelperImage,
 		PVCName:   pvcName,
 		TTLSec:    int(pvcHelperPodTTL.Seconds()),
-		Script:    pvcListHelperScript(recursive),
+		Script:    pvcListHelperScript(false),
 		ScriptArgs: []string{
 			dirPath,
 			completionMarker,
@@ -1049,6 +1269,40 @@ func pvcListHelperScript(recursive bool) string {
 	return fmt.Sprintf(`dir=$1
 completion_marker=$2
 settle_seconds=$3
+lock_file=${4:-}
+main_pid=$$
+probe="/tmp/tau-pvc-list-probe.${main_pid}"
+hb_pid=""
+cleanup() {
+  status=$?
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  rm -f "$probe"
+  if [ -n "$lock_file" ]; then
+    rm -f "$lock_file" "${lock_file}.${main_pid}" "${lock_file}.hb.${main_pid}"
+  fi
+  return "$status"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
+if [ -n "$lock_file" ]; then
+  printf '%%s 1\n' "$main_pid" >"${lock_file}.${main_pid}" && mv -f "${lock_file}.${main_pid}" "$lock_file"
+  exec 3<&0
+  (
+    seq=1
+    while IFS= read -r _ <&3; do
+      seq=$((seq + 1))
+      printf '%%s %%s\n' "$main_pid" "$seq" >"${lock_file}.hb.${main_pid}" && mv -f "${lock_file}.hb.${main_pid}" "$lock_file"
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  hb_pid=$!
+  exec 3<&-
+fi
 root=$dir
 while [ "$root" != "/" ] && [ "${root%%/}" != "$root" ]; do
   root=${root%%/}
@@ -1061,13 +1315,12 @@ if ! command -v base64 >/dev/null 2>&1; then
   echo "%s" >&2
   exit 3
 fi
-probe=/tmp/tau-pvc-list-probe
-if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit >"$probe"; then
+if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit </dev/null >"$probe"; then
   echo "%s: initial directory probe" >&2
   exit 3
 fi
 if [ ! -s "$probe" ] && [ "$settle_seconds" -gt 0 ]; then
-  sleep "$settle_seconds"
+  sleep "$settle_seconds" </dev/null
 fi
 if ! find "$root" -mindepth 1 %s -exec sh -c '
   root=$1
@@ -1078,7 +1331,7 @@ if ! find "$root" -mindepth 1 %s -exec sh -c '
     printf "%%s" "$encoded" | tr -d "\n"
     printf "\n"
   done
-' sh "$root" {} +; then
+' sh "$root" {} + </dev/null; then
   echo "%s: recursive directory listing" >&2
   exit 3
 fi
@@ -1230,17 +1483,37 @@ type helperPodObjMeta struct {
 	Labels    map[string]string `yaml:"labels,omitempty"`
 }
 
+type helperPodSecurityContext struct {
+	RunAsNonRoot        *bool              `yaml:"runAsNonRoot,omitempty"`
+	RunAsUser           *int64             `yaml:"runAsUser,omitempty"`
+	RunAsGroup          *int64             `yaml:"runAsGroup,omitempty"`
+	FSGroup             *int64             `yaml:"fsGroup,omitempty"`
+	FSGroupChangePolicy string             `yaml:"fsGroupChangePolicy,omitempty"`
+	SeccompProfile      *k8sSeccompProfile `yaml:"seccompProfile,omitempty"`
+}
+
+type helperPodContainerSecurityContext struct {
+	AllowPrivilegeEscalation *bool              `yaml:"allowPrivilegeEscalation,omitempty"`
+	ReadOnlyRootFilesystem   *bool              `yaml:"readOnlyRootFilesystem,omitempty"`
+	RunAsNonRoot             *bool              `yaml:"runAsNonRoot,omitempty"`
+	RunAsUser                *int64             `yaml:"runAsUser,omitempty"`
+	RunAsGroup               *int64             `yaml:"runAsGroup,omitempty"`
+	Capabilities             *k8sCapabilities   `yaml:"capabilities,omitempty"`
+	SeccompProfile           *k8sSeccompProfile `yaml:"seccompProfile,omitempty"`
+}
+
 type helperPodVolumeMount struct {
 	Name      string `yaml:"name"`
 	MountPath string `yaml:"mountPath"`
 }
 
 type helperPodContainer struct {
-	Name         string                 `yaml:"name"`
-	Image        string                 `yaml:"image"`
-	Command      []string               `yaml:"command"`
-	Args         []string               `yaml:"args"`
-	VolumeMounts []helperPodVolumeMount `yaml:"volumeMounts,omitempty"`
+	Name            string                             `yaml:"name"`
+	Image           string                             `yaml:"image"`
+	Command         []string                           `yaml:"command"`
+	Args            []string                           `yaml:"args"`
+	SecurityContext *helperPodContainerSecurityContext `yaml:"securityContext,omitempty"`
+	VolumeMounts    []helperPodVolumeMount             `yaml:"volumeMounts,omitempty"`
 }
 
 type helperPodPVCSource struct {
@@ -1248,18 +1521,20 @@ type helperPodPVCSource struct {
 }
 
 type helperPodVolume struct {
-	Name                  string             `yaml:"name"`
-	PersistentVolumeClaim helperPodPVCSource `yaml:"persistentVolumeClaim"`
+	Name                  string              `yaml:"name"`
+	PersistentVolumeClaim *helperPodPVCSource `yaml:"persistentVolumeClaim,omitempty"`
+	EmptyDir              *k8sEmptyDir        `yaml:"emptyDir,omitempty"`
 }
 
 type helperPodPodSpec struct {
-	RestartPolicy         string               `yaml:"restartPolicy"`
-	ActiveDeadlineSeconds int                  `yaml:"activeDeadlineSeconds,omitempty"`
-	NodeSelector          map[string]string    `yaml:"nodeSelector,omitempty"`
-	Affinity              *helperPodAffinity   `yaml:"affinity,omitempty"`
-	Tolerations           []map[string]any     `yaml:"tolerations,omitempty"`
-	Containers            []helperPodContainer `yaml:"containers"`
-	Volumes               []helperPodVolume    `yaml:"volumes"`
+	RestartPolicy         string                    `yaml:"restartPolicy"`
+	ActiveDeadlineSeconds int                       `yaml:"activeDeadlineSeconds,omitempty"`
+	SecurityContext       *helperPodSecurityContext `yaml:"securityContext,omitempty"`
+	NodeSelector          map[string]string         `yaml:"nodeSelector,omitempty"`
+	Affinity              *helperPodAffinity        `yaml:"affinity,omitempty"`
+	Tolerations           []map[string]any          `yaml:"tolerations,omitempty"`
+	Containers            []helperPodContainer      `yaml:"containers"`
+	Volumes               []helperPodVolume         `yaml:"volumes"`
 }
 
 type helperPodObject struct {
@@ -1298,26 +1573,54 @@ func helperPodSpecToPodSpec(s helperPodSpec) helperPodPodSpec {
 		args = append(args, "helper")
 		args = append(args, s.ScriptArgs...)
 	}
+	podUID := pvcHelperRestrictedID
+	podGID := pvcHelperRestrictedID
+	podFSGroup := pvcHelperRestrictedID
+	containerUID := pvcHelperRestrictedID
+	containerGID := pvcHelperRestrictedID
 	return helperPodPodSpec{
 		RestartPolicy:         "Never",
 		ActiveDeadlineSeconds: s.TTLSec,
-		NodeSelector:          s.Placement.NodeSelector,
-		Affinity:              s.Placement.Affinity,
-		Tolerations:           s.Placement.Tolerations,
+		SecurityContext: &helperPodSecurityContext{
+			RunAsNonRoot:        boolPtr(true),
+			RunAsUser:           &podUID,
+			RunAsGroup:          &podGID,
+			FSGroup:             &podFSGroup,
+			FSGroupChangePolicy: "OnRootMismatch",
+			SeccompProfile:      &k8sSeccompProfile{Type: "RuntimeDefault"},
+		},
+		NodeSelector: s.Placement.NodeSelector,
+		Affinity:     s.Placement.Affinity,
+		Tolerations:  s.Placement.Tolerations,
 		Containers: []helperPodContainer{{
 			Name:    "helper",
 			Image:   s.Image,
 			Command: []string{"sh", "-c"},
 			Args:    args,
-			VolumeMounts: []helperPodVolumeMount{{
-				Name:      "data",
-				MountPath: "/data",
-			}},
+			SecurityContext: &helperPodContainerSecurityContext{
+				AllowPrivilegeEscalation: boolPtr(false),
+				ReadOnlyRootFilesystem:   boolPtr(true),
+				RunAsNonRoot:             boolPtr(true),
+				RunAsUser:                &containerUID,
+				RunAsGroup:               &containerGID,
+				Capabilities:             &k8sCapabilities{Drop: []string{"ALL"}},
+				SeccompProfile:           &k8sSeccompProfile{Type: "RuntimeDefault"},
+			},
+			VolumeMounts: []helperPodVolumeMount{
+				{Name: "data", MountPath: "/data"},
+				{Name: "tmp", MountPath: "/tmp"},
+			},
 		}},
-		Volumes: []helperPodVolume{{
-			Name:                  "data",
-			PersistentVolumeClaim: helperPodPVCSource{ClaimName: s.PVCName},
-		}},
+		Volumes: []helperPodVolume{
+			{
+				Name:                  "data",
+				PersistentVolumeClaim: &helperPodPVCSource{ClaimName: s.PVCName},
+			},
+			{
+				Name:     "tmp",
+				EmptyDir: &k8sEmptyDir{},
+			},
+		},
 	}
 }
 
