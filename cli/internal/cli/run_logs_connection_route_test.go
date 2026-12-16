@@ -16,45 +16,79 @@ import (
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 )
 
-func TestCachedRunLogsRouteUsesItsVerifiedSystemNamespace(t *testing.T) {
-	logPath := fakeKubectl(t, `
-if [ "$1 $2 $3 $4" != "--kubeconfig worker.conf --context worker" ]; then
-  echo "wrong cluster route: $*" >&2; exit 3
-fi
-shift 4
+func fakeTerminalRayJobLogKubectl(t *testing.T, prefix, systemNS, extraCases string) string {
+	t.Helper()
+	configMap := strings.ReplaceAll(
+		loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`),
+		"custom-system",
+		systemNS,
+	)
+	p := strings.TrimSpace(prefix)
+	if p != "" {
+		p += " "
+	}
+	return fakeKubectl(t, `
 case "$*" in
-  "-n custom-system get workspace.tau.azure.com research -o json")
-    printf '%s' '{"metadata":{"name":"research","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1}}' ;;
-  "-n research-ns get job train -o json")
-    echo 'jobs.batch "train" not found' >&2; exit 1 ;;
-  "-n research-ns get rayjob train -o json")
+`+extraCases+`
+  "`+p+`-n research-ns get job train -o json")
+    echo 'jobs.batch "train" not found' >&2
+    exit 1 ;;
+  "`+p+`-n research-ns get rayjob train -o json")
     printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
-  *"get workloads.kueue.x-k8s.io"*) printf '%s' '{"items":[]}' ;;
-  *status.jobId*) printf '%s' 'driver' ;;
-  *status.rayClusterName*) printf '%s' 'train-cluster' ;;
-  *"get pods"*) printf '' ;;
-  "-n custom-system get configmap tau-log-connection -o json")
-    printf '%s' '`+loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`)+`' ;;
-  *) echo "unexpected request: $*" >&2; exit 3 ;;
+  "`+p+`-n research-ns get workloads.kueue.x-k8s.io "*)
+    printf '%s' '{"items":[]}' ;;
+  "`+p+`-n research-ns "*status.jobId*)
+    printf '%s' 'driver' ;;
+  "`+p+`-n research-ns "*status.rayClusterName*)
+    printf '%s' 'train-cluster' ;;
+  "`+p+`-n research-ns get pods "*)
+    printf '' ;;
+  "`+p+`-n `+systemNS+` get configmap tau-log-connection -o json")
+    printf '%s' '`+configMap+`' ;;
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 3 ;;
 esac
 `)
+}
+
+func assertTerminalRayJobLogConfigMapRead(t *testing.T, err error, logPath, prefix, systemNS string, forbidden ...string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
+		t.Fatalf("expected ConfigMap endpoint validation error, got %v", err)
+	}
+	raw, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	calls := string(raw)
+	p := strings.TrimSpace(prefix)
+	if p != "" {
+		p += " "
+	}
+	want := p + "-n " + systemNS + " get configmap tau-log-connection -o json"
+	if strings.Count(calls, want) != 1 {
+		t.Fatalf("expected one ConfigMap read %q:\n%s", want, calls)
+	}
+	for _, unexpected := range forbidden {
+		if strings.Contains(calls, unexpected) {
+			t.Fatalf("unexpected kubectl call matching %q:\n%s", unexpected, calls)
+		}
+	}
+}
+
+func TestCachedRunLogsRouteUsesItsVerifiedSystemNamespace(t *testing.T) {
+	prefix := "--kubeconfig worker.conf --context worker"
+	logPath := fakeTerminalRayJobLogKubectl(t, prefix, "custom-system", `
+  "`+prefix+` -n custom-system get workspace.tau.azure.com research -o json")
+    printf '%s' '{"metadata":{"name":"research","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1}}' ;;`)
 	hooks := defaultRunLogsDiscoveryHooks(&cobra.Command{}, &runLifecycleConnectionFlags{})
 	err := hooks.execute(context.Background(), &bytes.Buffer{}, runLogsRoute{
 		Workspace: "research", WorkspaceUID: "research-uid",
 		KubeContext: "worker", Kubeconfig: "worker.conf",
 		SystemNamespace: "custom-system", Namespace: "research-ns",
 	}, "train", runLogsOptions{SystemNamespace: "manager-system", Namespace: "manager-ns", Tail: 10})
-	if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
-		t.Fatalf("expected discovered endpoint validation, got %v", err)
-	}
-	raw, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := string(raw)
-	if strings.Contains(calls, "manager-") || strings.Count(calls, "get configmap tau-log-connection") != 1 {
-		t.Fatalf("expected one discovery read on verified route: %s", calls)
-	}
+	assertTerminalRayJobLogConfigMapRead(t, err, logPath, prefix, "custom-system", "manager-")
 }
 
 func TestRunLifecycleExplicitSystemNamespaceOverridesConnection(t *testing.T) {
@@ -81,13 +115,13 @@ printf '%s' '{"metadata":{"name":"research","generation":1},"spec":{"target":{"n
 	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
 		ContextName: "worker", Namespace: "research", SystemNamespace: "connection-system",
 	}}
-	kubeContext, namespace, restore, err := flags.resolveWithEnsurer(cmd, ensurer)
+	route, restore, err := flags.resolveWithEnsurer(cmd, ensurer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer restore()
-	if kubeContext != "worker" || namespace != "explicit-research" || flags.systemNamespace != "explicit-system" || ensurer.calls != 1 {
-		t.Fatalf("route = %s/%s, system namespace = %s, calls = %d", kubeContext, namespace, flags.systemNamespace, ensurer.calls)
+	if route.KubeContext != "worker" || route.Namespace != "explicit-research" || route.SystemNamespace != "explicit-system" || ensurer.calls != 1 {
+		t.Fatalf("route = %#v, calls = %d", route, ensurer.calls)
 	}
 }
 
@@ -123,40 +157,15 @@ func TestRootLogsSystemNamespaceRouting(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			configMap := strings.ReplaceAll(loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`), "custom-system", tc.systemNS)
-			logPath := fakeKubectl(t, `
-	case "$*" in
-	  "`+prefix+` -n custom-system get workspace.tau.azure.com research -o json")
-	    printf '%s' '{"metadata":{"name":"research","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1}}' ;;
-	  "`+prefix+` -n research-ns get job train -o json")
-	    echo 'jobs.batch "train" not found' >&2; exit 1 ;;
-	  "`+prefix+` -n research-ns get rayjob train -o json")
-	    printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
-	  "`+prefix+` -n research-ns get workloads.kueue.x-k8s.io "*) printf '%s' '{"items":[]}' ;;
-	  "`+prefix+` -n research-ns "*status.jobId*) printf '%s' 'driver' ;;
-	  "`+prefix+` -n research-ns "*status.rayClusterName*) printf '%s' 'train-cluster' ;;
-	  "`+prefix+` -n research-ns get pods "*) printf '' ;;
-	  "`+prefix+` -n `+tc.systemNS+` get configmap tau-log-connection -o json")
-	    printf '%s' '`+configMap+`' ;;
-	  *) echo "unexpected request: $*" >&2; exit 3 ;;
-	esac
-	`)
+			logPath := fakeTerminalRayJobLogKubectl(t, prefix, tc.systemNS, `
+  "`+prefix+` -n custom-system get workspace.tau.azure.com research -o json")
+    printf '%s' '{"metadata":{"name":"research","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1}}' ;;`)
 			root := NewRoot()
 			root.SetOut(&bytes.Buffer{})
 			root.SetErr(&bytes.Buffer{})
 			root.SetArgs(tc.args)
 			err := root.ExecuteContext(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
-				t.Fatalf("expected selected ConfigMap endpoint validation through real command tree, got %v", err)
-			}
-			raw, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := prefix + " -n " + tc.systemNS + " get configmap tau-log-connection -o json"
-			if strings.Count(string(raw), want) != 1 || strings.Contains(string(raw), "wrong-default-system") {
-				t.Fatalf("expected one metadata read on selected route %q:\n%s", want, raw)
-			}
+			assertTerminalRayJobLogConfigMapRead(t, err, logPath, prefix, tc.systemNS, "wrong-default-system")
 		})
 	}
 }

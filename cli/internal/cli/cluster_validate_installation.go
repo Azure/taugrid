@@ -12,7 +12,6 @@ import (
 	"io"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 const defaultInstallationValidationPollInterval = 5 * time.Second
 
 var (
-	helmListPageSize           = 256
 	helmChartVersionPattern    = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 	newInstallationCheckRunner = func(kubeContext string) installationcheck.Runner {
 		return kube.New(kubeContext)
@@ -212,40 +210,30 @@ type helmRelease struct {
 }
 
 func listActiveHelmReleases(cmd *cobra.Command, kubeContext string) ([]helmRelease, error) {
-	pageSize := helmListPageSize
-	if pageSize <= 0 {
-		pageSize = 256
+	args := []string{
+		"list",
+		"--all-namespaces",
+		"--deployed",
+		"--failed",
+		"--pending",
+		"--max", "0",
+		"--output", "json",
 	}
-	var active []helmRelease
-	for offset := 0; ; {
-		args := []string{
-			"list",
-			"--all-namespaces",
-			"--deployed",
-			"--failed",
-			"--pending",
-			"--max", strconv.Itoa(pageSize),
-			"--offset", strconv.Itoa(offset),
-			"--output", "json",
-		}
-		var listOut bytes.Buffer
-		if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &listOut, io.Discard, appendKubeContext(args, kubeContext)); err != nil {
-			return nil, err
-		}
-		var page []helmRelease
-		if err := json.Unmarshal(listOut.Bytes(), &page); err != nil {
-			return nil, err
-		}
-		for _, r := range page {
-			if !isInactiveHelmReleaseStatus(r.Status) {
-				active = append(active, r)
-			}
-		}
-		if len(page) < pageSize {
-			return active, nil
-		}
-		offset += len(page)
+	var listOut bytes.Buffer
+	if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &listOut, io.Discard, appendKubeContext(args, kubeContext)); err != nil {
+		return nil, err
 	}
+	var listed []helmRelease
+	if err := json.Unmarshal(listOut.Bytes(), &listed); err != nil {
+		return nil, err
+	}
+	active := make([]helmRelease, 0, len(listed))
+	for _, r := range listed {
+		if !isInactiveHelmReleaseStatus(r.Status) {
+			active = append(active, r)
+		}
+	}
+	return active, nil
 }
 
 func isInactiveHelmReleaseStatus(status string) bool {

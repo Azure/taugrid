@@ -64,11 +64,12 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			resolvedContext, ns, restore, err := connection.resolve(cmd)
+			route, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return err
 			}
 			defer restore()
+			resolvedContext, ns := route.KubeContext, route.Namespace
 			switch output {
 			case "table", "json", "raw":
 			default:

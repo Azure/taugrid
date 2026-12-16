@@ -59,9 +59,9 @@ func TestResolveRunStatusConnectionKeepsJSONStdoutClean(t *testing.T) {
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 
-	_, _, _, err := resolveRunStatusConnection(cmd, "json", func(cmd *cobra.Command) (string, string, func(), error) {
+	_, _, err := resolveRunStatusConnection(cmd, "json", func(cmd *cobra.Command) (runLifecycleRoute, func(), error) {
 		_, _ = io.WriteString(cmd.OutOrStdout(), "Activating workspace connection...\n")
-		return "research", "ray", func() {}, nil
+		return runLifecycleRoute{KubeContext: "research", Namespace: "ray", SystemNamespace: "tau-system"}, func() {}, nil
 	})
 	if err != nil {
 		t.Fatal(err)

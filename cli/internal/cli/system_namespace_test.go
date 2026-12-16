@@ -1053,57 +1053,26 @@ func TestRunLogsWithWorkspaceUsesDiscoveredSystemNamespaceForOffloadedLogs(t *te
 	t.Setenv("KUBECONFIG", "")
 	t.Setenv(systemNamespaceEnvironment, "")
 
-	configMap := strings.ReplaceAll(
-		loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`),
-		"custom-system",
-		"tau-platform",
-	)
-	logPath := fakeKubectl(t, `
-case "$*" in
+	logPath := fakeTerminalRayJobLogKubectl(t, "--context worker", "tau-platform", `
   "--context worker -n tau-system get workspaces.tau.azure.com research -o json")
     echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
-    exit 1;;
+    exit 1 ;;
   "--context worker get workspaces.tau.azure.com --all-namespaces -o json")
-    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research","namespace":"tau-platform","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;
-  "--context worker -n research-ns get job train -o json")
-    echo 'jobs.batch "train" not found' >&2
-    exit 1;;
-  "--context worker -n research-ns get rayjob train -o json")
-    printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
-  "--context worker -n research-ns get workloads.kueue.x-k8s.io "*)
-    printf '%s' '{"items":[]}' ;;
-  "--context worker -n research-ns "*status.jobId*)
-    printf '%s' 'driver' ;;
-  "--context worker -n research-ns "*status.rayClusterName*)
-    printf '%s' 'train-cluster' ;;
-  "--context worker -n research-ns get pods "*)
-    printf '' ;;
-  "--context worker -n tau-platform get configmap tau-log-connection -o json")
-    printf '%s' '`+configMap+`' ;;
-  *)
-    echo "unexpected kubectl args: $*" >&2
-    exit 3 ;;
-esac
-`)
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research","namespace":"tau-platform","uid":"research-uid","generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;`)
 
 	cmd := NewRoot()
 	cmd.SetOut(&bytes.Buffer{})
-	var errOut bytes.Buffer
-	cmd.SetErr(&errOut)
+	cmd.SetErr(&bytes.Buffer{})
 	cmd.SetArgs([]string{"run", "logs", "train", "--workspace", "research", "--context", "worker"})
 	err := cmd.ExecuteContext(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
-		t.Fatalf("expected discovered ConfigMap endpoint validation, got %v\nstderr:\n%s", err, errOut.String())
-	}
-	raw, readErr := os.ReadFile(logPath)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	calls := string(raw)
-	want := "--context worker -n tau-platform get configmap tau-log-connection -o json"
-	if strings.Count(calls, want) != 1 || strings.Contains(calls, "-n tau-system get configmap tau-log-connection") {
-		t.Fatalf("expected ConfigMap read from discovered system namespace %q:\n%s", want, calls)
-	}
+	assertTerminalRayJobLogConfigMapRead(
+		t,
+		err,
+		logPath,
+		"--context worker",
+		"tau-platform",
+		"-n tau-system get configmap tau-log-connection",
+	)
 }
 
 func TestDiscoverSystemWorkspacesPropagatesPinResolutionErrors(t *testing.T) {
@@ -1216,6 +1185,15 @@ esac
 }
 
 func TestRunLogsImplicitContextUsesDiscoveredSystemNamespaceForOffloadedLogs(t *testing.T) {
+	discoveryCases := `
+  "--context worker -n tau-system get workspaces.tau.azure.com taugrid-default -o json")
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
+    exit 1 ;;
+  "--context worker -n tau-system get workspaces.tau.azure.com -o json")
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[]}' ;;
+  "--context worker get workspaces.tau.azure.com --all-namespaces -o json")
+    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research-primary","namespace":"tau-platform","uid":"research-uid","creationTimestamp":"2026-01-01T00:00:00Z","annotations":{"` + workloadmeta.AnnotationV0PrimaryWorkspace + `":"true"},"generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;`
+
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -1235,59 +1213,21 @@ func TestRunLogsImplicitContextUsesDiscoveredSystemNamespaceForOffloadedLogs(t *
 			t.Setenv("KUBECONFIG", "")
 			t.Setenv(systemNamespaceEnvironment, "")
 
-			configMap := strings.ReplaceAll(
-				loggingConfigMapJSON(t, `{"schema":"tau.logs.connection.v1","endpoint":"invalid-endpoint","database":"Logs","cluster":"worker"}`),
-				"custom-system",
-				"tau-platform",
-			)
-			logPath := fakeKubectl(t, `
-case "$*" in
-  "--context worker -n tau-system get workspaces.tau.azure.com taugrid-default -o json")
-    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
-    exit 1;;
-  "--context worker -n tau-system get workspaces.tau.azure.com -o json")
-    printf '%s' '{"apiVersion":"v1","kind":"List","items":[]}' ;;
-  "--context worker get workspaces.tau.azure.com --all-namespaces -o json")
-    printf '%s' '{"apiVersion":"v1","kind":"List","items":[{"metadata":{"name":"research-primary","namespace":"tau-platform","uid":"research-uid","creationTimestamp":"2026-01-01T00:00:00Z","annotations":{"`+workloadmeta.AnnotationV0PrimaryWorkspace+`":"true"},"generation":1},"spec":{"target":{"namespace":"research-ns"}},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":"research-ns"}}}]}' ;;
-  "--context worker -n research-ns get job train -o json")
-    echo 'jobs.batch "train" not found' >&2
-    exit 1;;
-  "--context worker -n research-ns get rayjob train -o json")
-    printf '%s' '{"metadata":{"name":"train"},"status":{"jobStatus":"SUCCEEDED","rayClusterName":"train-cluster","jobId":"driver"}}' ;;
-  "--context worker -n research-ns get workloads.kueue.x-k8s.io "*)
-    printf '%s' '{"items":[]}' ;;
-  "--context worker -n research-ns "*status.jobId*)
-    printf '%s' 'driver' ;;
-  "--context worker -n research-ns "*status.rayClusterName*)
-    printf '%s' 'train-cluster' ;;
-  "--context worker -n research-ns get pods "*)
-    printf '' ;;
-  "--context worker -n tau-platform get configmap tau-log-connection -o json")
-    printf '%s' '`+configMap+`' ;;
-  *)
-    echo "unexpected kubectl args: $*" >&2
-    exit 3 ;;
-esac
-`)
+			logPath := fakeTerminalRayJobLogKubectl(t, "--context worker", "tau-platform", discoveryCases)
 
 			cmd := NewRoot()
 			cmd.SetOut(&bytes.Buffer{})
-			var errOut bytes.Buffer
-			cmd.SetErr(&errOut)
+			cmd.SetErr(&bytes.Buffer{})
 			cmd.SetArgs(tc.args)
 			err := cmd.ExecuteContext(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "absolute HTTPS") {
-				t.Fatalf("expected discovered ConfigMap endpoint validation, got %v\nstderr:\n%s", err, errOut.String())
-			}
-			raw, readErr := os.ReadFile(logPath)
-			if readErr != nil {
-				t.Fatal(readErr)
-			}
-			calls := string(raw)
-			want := "--context worker -n tau-platform get configmap tau-log-connection -o json"
-			if strings.Count(calls, want) != 1 || strings.Contains(calls, "-n tau-system get configmap tau-log-connection") {
-				t.Fatalf("expected ConfigMap read from discovered system namespace %q:\n%s", want, calls)
-			}
+			assertTerminalRayJobLogConfigMapRead(
+				t,
+				err,
+				logPath,
+				"--context worker",
+				"tau-platform",
+				"-n tau-system get configmap tau-log-connection",
+			)
 		})
 	}
 }

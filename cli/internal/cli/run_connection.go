@@ -31,11 +31,16 @@ type exactRunConnectionEnsurer interface {
 
 type runConnectionEnsurerFactory func(*cobra.Command) runConnectionEnsurer
 
+type runLifecycleRoute struct {
+	KubeContext     string
+	Namespace       string
+	SystemNamespace string
+}
+
 type runLifecycleConnectionFlags struct {
-	namespace       string
-	workspace       string
-	kubeContext     string
-	systemNamespace string
+	namespace   string
+	workspace   string
+	kubeContext string
 }
 
 func (f *runLifecycleConnectionFlags) add(cmd *cobra.Command) {
@@ -48,24 +53,16 @@ func lifecycleFlagsContextExplicit(cmd *cobra.Command) bool {
 	return runContextExplicit(cmd)
 }
 
-func (f *runLifecycleConnectionFlags) resolve(cmd *cobra.Command) (string, string, func(), error) {
+func (f *runLifecycleConnectionFlags) resolve(cmd *cobra.Command) (runLifecycleRoute, func(), error) {
 	return f.resolveWithEnsurer(cmd, defaultRunLifecycleConnectionManager(cmd))
 }
 
-func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, underlying runConnectionEnsurer) (string, string, func(), error) {
-	f.systemNamespace = systemNamespaceFromCommandForContext(cmd, f.kubeContext)
+func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, underlying runConnectionEnsurer) (runLifecycleRoute, func(), error) {
 	var activeConnection workspaceconnection.ActiveConnection
 	ensurer := &observedRunConnectionEnsurer{
 		underlying: underlying,
 		connected: func(connection workspaceconnection.ActiveConnection) {
 			activeConnection = connection
-			f.systemNamespace = systemNamespaceForConnection(cmd, connection)
-		},
-		systemNamespace: func(ns string) {
-			if flag := cmd.Flag("system-namespace"); flag != nil && flag.Changed {
-				return
-			}
-			f.systemNamespace = ns
 		},
 	}
 	return resolveRunLifecycleConnectionWithWorkspaceUsing(
@@ -76,7 +73,7 @@ func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, und
 		lifecycleFlagsContextExplicit(cmd),
 		cmd.Flags().Changed("namespace"),
 		cmd.Flags().Changed("workspace"),
-		func(cmd *cobra.Command, kubeContext, namespace string, contextExplicit, namespaceExplicit, workspaceRouting bool) (string, string, func(), error) {
+		func(cmd *cobra.Command, kubeContext, namespace string, contextExplicit, namespaceExplicit, workspaceRouting bool) (runLifecycleRoute, func(), error) {
 			return resolveRunLifecycleConnectionUsing(
 				cmd,
 				kubeContext,
@@ -87,16 +84,13 @@ func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, und
 				ensurer,
 			)
 		},
-		func(cmd *cobra.Command, kubeContext, _ string, name string) (tauworkspace.Workspace, error) {
-			workspaceStatus, err := fetchWorkspace(cmd, kubeContext, f.systemNamespace, name)
+		func(cmd *cobra.Command, kubeContext, systemNamespace, name string) (tauworkspace.Workspace, error) {
+			workspaceStatus, err := fetchWorkspace(cmd, kubeContext, systemNamespace, name)
 			if err != nil {
 				return tauworkspace.Workspace{}, err
 			}
 			if err := validateFetchedLifecycleWorkspace(cmd, workspaceStatus, activeConnection); err != nil {
 				return tauworkspace.Workspace{}, err
-			}
-			if resolvedSystemNamespace := strings.TrimSpace(workspaceStatus.Metadata.Namespace); resolvedSystemNamespace != "" {
-				f.systemNamespace = resolvedSystemNamespace
 			}
 			return workspaceStatus, nil
 		},
@@ -148,30 +142,33 @@ func validateFetchedLifecycleWorkspace(
 	return nil
 }
 
-type lifecycleSystemNamespaceObserver interface {
-	ObserveSystemNamespace(string)
+func resolveLifecycleSystemNamespace(cmd *cobra.Command, kubeContext, resolved string) string {
+	if cmd != nil {
+		if flag := cmd.Flag("system-namespace"); flag != nil && flag.Changed {
+			return systemNamespaceFromCommand(cmd)
+		}
+	}
+	if ns := strings.TrimSpace(resolved); ns != "" {
+		return ns
+	}
+	return systemNamespaceFromCommandForContext(cmd, kubeContext)
 }
 
-func observeLifecycleSystemNamespace(ensurer runConnectionEnsurer, systemNamespace string) {
-	ns := strings.TrimSpace(systemNamespace)
-	if ns == "" {
-		return
+func resolveWorkloadLifecycleRoute(cmd *cobra.Command, kubeContext, namespace string) (runLifecycleRoute, error) {
+	ns, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+	if err != nil {
+		return runLifecycleRoute{}, err
 	}
-	if observer, ok := ensurer.(lifecycleSystemNamespaceObserver); ok {
-		observer.ObserveSystemNamespace(ns)
-	}
+	return runLifecycleRoute{
+		KubeContext:     kubeContext,
+		Namespace:       ns,
+		SystemNamespace: resolveLifecycleSystemNamespace(cmd, kubeContext, discoveredSystemNS),
+	}, nil
 }
 
 type observedRunConnectionEnsurer struct {
-	underlying      runConnectionEnsurer
-	connected       func(workspaceconnection.ActiveConnection)
-	systemNamespace func(string)
-}
-
-func (e *observedRunConnectionEnsurer) ObserveSystemNamespace(ns string) {
-	if e.systemNamespace != nil && strings.TrimSpace(ns) != "" {
-		e.systemNamespace(strings.TrimSpace(ns))
-	}
+	underlying runConnectionEnsurer
+	connected  func(workspaceconnection.ActiveConnection)
 }
 
 func (e *observedRunConnectionEnsurer) Ensure(ctx context.Context, startDir string) (workspaceconnection.ActiveConnection, error) {
@@ -197,7 +194,7 @@ type runLifecycleBaseResolver func(
 	bool,
 	bool,
 	bool,
-) (string, string, func(), error)
+) (runLifecycleRoute, func(), error)
 
 type runLifecycleWorkspaceFetcher func(
 	*cobra.Command,
@@ -212,16 +209,16 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 	contextExplicit, namespaceExplicit, workspaceExplicit bool,
 	resolveConnection runLifecycleBaseResolver,
 	fetch runLifecycleWorkspaceFetcher,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	workspaceName := strings.TrimSpace(workspace)
 	useWorkspace := workspaceExplicit && workspaceName != ""
 	if useWorkspace {
 		source, err := discoverRunLifecycleProjectSource(cmd)
 		if err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
 		if err := validateWorkspaceSelection(source, "", workspaceName); err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
 	}
 
@@ -232,7 +229,7 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 		}
 	}
 
-	resolvedContext, resolvedNamespace, restore, err := resolveConnection(
+	route, restore, err := resolveConnection(
 		cmd,
 		kubeContext,
 		routingNamespace,
@@ -241,16 +238,18 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 		useWorkspace,
 	)
 	if err != nil {
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
 	if !useWorkspace {
-		return resolvedContext, resolvedNamespace, restore, nil
+		route.SystemNamespace = resolveLifecycleSystemNamespace(cmd, route.KubeContext, route.SystemNamespace)
+		return route, restore, nil
 	}
 
-	workspaceStatus, err := fetch(cmd, resolvedContext, systemNamespaceFromCommandForContext(cmd, resolvedContext), workspaceName)
+	lookupSystemNamespace := resolveLifecycleSystemNamespace(cmd, route.KubeContext, route.SystemNamespace)
+	workspaceStatus, err := fetch(cmd, route.KubeContext, lookupSystemNamespace, workspaceName)
 	if err != nil {
 		restore()
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
 	workspaceNamespace := firstNonEmpty(
 		workspaceTargetNamespace(workspaceStatus),
@@ -260,14 +259,16 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 		explicitNamespace != "" &&
 		explicitNamespace != workspaceNamespace {
 		restore()
-		return "", "", nil, fmt.Errorf(
+		return runLifecycleRoute{}, nil, fmt.Errorf(
 			"namespace %q conflicts with TauWorkspace %q target namespace %q",
 			explicitNamespace,
 			workspaceStatus.Metadata.Name,
 			workspaceNamespace,
 		)
 	}
-	return resolvedContext, workspaceNamespace, restore, nil
+	route.Namespace = workspaceNamespace
+	route.SystemNamespace = resolveLifecycleSystemNamespace(cmd, route.KubeContext, firstNonEmpty(workspaceStatus.Metadata.Namespace, lookupSystemNamespace))
+	return route, restore, nil
 }
 
 func defaultRunConnectionEnsurer(cmd *cobra.Command) runConnectionEnsurer {
@@ -626,7 +627,7 @@ func resolveRunLifecycleConnection(
 	kubeContext, namespace string,
 	contextExplicit bool,
 	namespaceExplicit bool,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	return resolveRunLifecycleConnectionUsing(
 		cmd,
 		kubeContext,
@@ -643,13 +644,13 @@ func resolveRunLifecycleConnectionUsing(
 	kubeContext, namespace string,
 	contextExplicit, namespaceExplicit, workspaceRouting bool,
 	ensurer runConnectionEnsurer,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	projectName := ""
 	if cmd.Flags().Lookup("project") != nil {
 		var err error
 		projectName, err = cmd.Flags().GetString("project")
 		if err != nil {
-			return "", "", nil, fmt.Errorf("read inherited --project flag: %w", err)
+			return runLifecycleRoute{}, nil, fmt.Errorf("read inherited --project flag: %w", err)
 		}
 	}
 	return resolveRunLifecycleConnectionWithEnsurer(
@@ -672,7 +673,7 @@ func resolveRunLifecycleConnectionWithEnsurer(
 	workspaceRouting bool,
 	projectName string,
 	ensurer runConnectionEnsurer,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	if contextExplicit && kubeContext != "" && strings.TrimSpace(projectName) == "" {
 		source, err := discoverRunLifecycleConnectionSource(projectName, true)
 		if err == nil {
@@ -688,21 +689,20 @@ func resolveRunLifecycleConnectionWithEnsurer(
 			)
 		}
 		if !strings.Contains(err.Error(), "lifecycle routing is ambiguous") {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
 		if err := checkDescriptorContextConflict(kubeContext, cmd.Flags().Changed("context"), descriptorForStartDir()); err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
-		ns, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+		route, err := resolveWorkloadLifecycleRoute(cmd, kubeContext, namespace)
 		if err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
-		observeLifecycleSystemNamespace(ensurer, discoveredSystemNS)
-		return kubeContext, ns, func() {}, nil
+		return route, func() {}, nil
 	}
 	source, err := discoverRunLifecycleConnectionSource(projectName, contextExplicit && kubeContext != "")
 	if err != nil {
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
 	return resolveRunLifecycleConnectionFromSource(
 		cmd,
@@ -795,10 +795,10 @@ func resolveRunLifecycleConnectionFromSource(
 	workspaceRouting bool,
 	source runConnectionSource,
 	ensurer runConnectionEnsurer,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	if contextExplicit && kubeContext != "" {
 		if err := checkDescriptorContextConflict(kubeContext, cmd.Flags().Changed("context"), descriptorFor(source)); err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
 		if workspaceName := strings.TrimSpace(source.Workspace); workspaceName != "" {
 			placement, err := fetchLifecycleWorkspacePlacement(
@@ -809,91 +809,95 @@ func resolveRunLifecycleConnectionFromSource(
 				workspaceconnection.ActiveConnection{Workspace: workspaceName, ContextName: kubeContext},
 			)
 			if err != nil {
-				return "", "", nil, err
+				return runLifecycleRoute{}, nil, err
 			}
 			if explicitNamespace := strings.TrimSpace(namespace); namespaceExplicit &&
 				explicitNamespace != "" &&
 				explicitNamespace != placement.Namespace {
-				return "", "", nil, fmt.Errorf(
+				return runLifecycleRoute{}, nil, fmt.Errorf(
 					"namespace %q conflicts with TauWorkspace %q target namespace %q",
 					explicitNamespace,
 					placement.Workspace,
 					placement.Namespace,
 				)
 			}
-			observeLifecycleSystemNamespace(ensurer, placement.SystemNamespace)
-			return kubeContext, placement.Namespace, func() {}, nil
+			return runLifecycleRoute{
+				KubeContext:     kubeContext,
+				Namespace:       placement.Namespace,
+				SystemNamespace: resolveLifecycleSystemNamespace(cmd, kubeContext, placement.SystemNamespace),
+			}, func() {}, nil
 		}
-		ns, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+		route, err := resolveWorkloadLifecycleRoute(cmd, kubeContext, namespace)
 		if err != nil {
-			return "", "", nil, err
+			return runLifecycleRoute{}, nil, err
 		}
-		observeLifecycleSystemNamespace(ensurer, discoveredSystemNS)
-		return kubeContext, ns, func() {}, nil
+		return route, func() {}, nil
 	}
 	if !source.Git {
 		if namespaceExplicit || workspaceRouting {
-			ns, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+			route, err := resolveWorkloadLifecycleRoute(cmd, kubeContext, namespace)
 			if err != nil {
-				return "", "", nil, err
+				return runLifecycleRoute{}, nil, err
 			}
-			observeLifecycleSystemNamespace(ensurer, discoveredSystemNS)
-			return kubeContext, ns, func() {}, nil
+			return route, func() {}, nil
 		}
-		return "", "", nil, fmt.Errorf("lifecycle commands outside a Git repository require explicit --context or --namespace")
+		return runLifecycleRoute{}, nil, fmt.Errorf("lifecycle commands outside a Git repository require explicit --context or --namespace")
 	}
 	connection, err := ensureRunConnection(cmd.Context(), ensurer, source)
 	if err != nil {
 		if !source.Catalog && errors.Is(err, workspaceconnection.ErrDescriptorNotFound) {
-			ns, discoveredSystemNS, nsErr := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+			route, nsErr := resolveWorkloadLifecycleRoute(cmd, kubeContext, namespace)
 			if nsErr != nil {
-				return "", "", nil, nsErr
+				return runLifecycleRoute{}, nil, nsErr
 			}
-			observeLifecycleSystemNamespace(ensurer, discoveredSystemNS)
-			return kubeContext, ns, func() {}, nil
+			return route, func() {}, nil
 		}
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
 	restore, err := useKubeconfig(connection.KubeconfigPath)
 	if err != nil {
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
+	systemNamespace := systemNamespaceForConnection(cmd, connection)
 	if workspaceName := strings.TrimSpace(source.Workspace); workspaceName != "" {
 		selectedConnection := connectionForWorkspaceSelection(connection, workspaceName)
 		placement, placementErr := fetchLifecycleWorkspacePlacement(
 			cmd,
 			connection.ContextName,
-			systemNamespaceForConnection(cmd, connection),
+			systemNamespace,
 			workspaceName,
 			selectedConnection,
 		)
 		if placementErr != nil {
 			restore()
-			return "", "", nil, placementErr
+			return runLifecycleRoute{}, nil, placementErr
 		}
 		if explicitNamespace := strings.TrimSpace(namespace); namespaceExplicit &&
 			explicitNamespace != "" &&
 			explicitNamespace != placement.Namespace {
 			restore()
-			return "", "", nil, fmt.Errorf(
+			return runLifecycleRoute{}, nil, fmt.Errorf(
 				"namespace %q conflicts with TauWorkspace %q target namespace %q",
 				explicitNamespace,
 				placement.Workspace,
 				placement.Namespace,
 			)
 		}
-		observeLifecycleSystemNamespace(ensurer, placement.SystemNamespace)
+		systemNamespace = resolveLifecycleSystemNamespace(cmd, connection.ContextName, firstNonEmpty(placement.SystemNamespace, systemNamespace))
 		namespace = placement.Namespace
 	} else if !namespaceExplicit {
 		namespace = connection.Namespace
 	}
-	resolvedNamespace, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+	resolvedNamespace, discoveredSystemNS, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, firstNonEmpty(connection.ContextName, kubeContext), namespace)
 	if err != nil {
 		restore()
-		return "", "", nil, err
+		return runLifecycleRoute{}, nil, err
 	}
-	observeLifecycleSystemNamespace(ensurer, discoveredSystemNS)
-	return connection.ContextName, resolvedNamespace, restore, nil
+	return runLifecycleRoute{
+		KubeContext:     connection.ContextName,
+		Namespace:       resolvedNamespace,
+		SystemNamespace: resolveLifecycleSystemNamespace(cmd, connection.ContextName, firstNonEmpty(discoveredSystemNS, systemNamespace)),
+	}, restore, nil
 }
 
 var runLifecycleWorkspaceFetcherOverride runLifecycleWorkspaceFetcher
@@ -992,11 +996,15 @@ func resolveWorkspaceControlPlaneConnectionWithEnsurer(
 }
 
 func resolveWorkloadDataConnection(cmd *cobra.Command, kubeContext, namespace string) (string, string, func(), error) {
-	return resolveRunLifecycleConnection(
+	route, restore, err := resolveRunLifecycleConnection(
 		cmd,
 		kubeContext,
 		namespace,
 		runContextExplicit(cmd),
 		cmd.Flags().Changed("namespace"),
 	)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return route.KubeContext, route.Namespace, restore, nil
 }
