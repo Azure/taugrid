@@ -38,7 +38,7 @@ runtime dependencies work. Follow with client rendering, using an explicit
 | `run.working_dir` | RayJob only: local project directory packaged for Ray, relative to the config; entrypoint must be inside it |
 | `run.working_dir_excludes` | Additional archive exclusions; do not package datasets, credentials, caches, or large checkpoints |
 | `runtime.working_dir` | Direct Job only: absolute **container** working directory, not source delivery; incompatible with `run.source` and `run.working_dir` |
-| `run.ttl_seconds_after_finished` | Direct Job only: 1–2147483647 seconds; explicit run value overrides workspace retention, otherwise the built-in fallback is 28800 seconds |
+| `run.ttl_seconds_after_finished` | Direct Job only: 1–2147483647 seconds; explicit run value overrides workspace retention, otherwise the built-in fallback is 28800 seconds, or 600 seconds when the Job has a hot-volume claim |
 
 Nested `run.name`, `run.engine`, `run.entrypoint`, `run.script`, and
 `run.image` also exist; avoid conflicting top-level/nested values.
@@ -62,6 +62,7 @@ managed manifest; `workflow.extra_scripts`, `main_script`, and
 | `runtime.env_secret` | `NAME: "secret-name:key"` becomes `valueFrom.secretKeyRef`; client dry-run redacts the reference, not just a value |
 | `runtime.env_kv` | Managed workflow only; direct Job/RayJob configs reject it |
 | `runtime.pip` | Ray runtime-env packages; direct Jobs must bake dependencies into their image |
+| `runtime.shm_size` | Direct only: positive Kubernetes quantity (e.g. `16Gi`, `64Gi`) for memory-backed `/dev/shm` (`dshm`). Multi-GPU direct Jobs, multi-process/multi-node `torchrun` Jobs, and RayJobs default to `16Gi` (`32Gi` with `runtime.rdma.enabled: true`) when omitted |
 | `runtime.security.mode` | `restricted` applies Restricted Pod Security fields to generated containers/init containers; the image must support running non-root |
 
 Key Vault-backed managed workflows require tenant/client identity, a pod
@@ -84,7 +85,7 @@ match it; CPU/memory settings remain workload settings.
 | `compute.gpus` | GPUs per pod; explicitly `0` for a CPU Job | Use `gpus_per_worker` |
 | `compute.workers` | Rejected | Execution worker pods, excluding the CPU-only head |
 | `compute.gpus_per_worker` | Rejected | GPUs per dedicated worker |
-| `compute.cpu_request`, `cpu_limit`, `memory_request`, `memory_limit` | Main container | Per-pod defaults |
+| `compute.cpu_request`, `cpu_limit`, `memory_request`, `memory_limit` | Main container; a CPU Job must set CPU or memory | Per-pod defaults |
 | `compute.head_cpu_*`, `head_memory_*`, `worker_cpu_*`, `worker_memory_*` | Rejected | Role-specific sizing |
 | `execution.launcher` | `python` (default), `torchrun` | `ray-train` (default), `ray-tune` |
 | `execution.nodes` | Indexed Job pod count for multi-node torchrun | Do not use for Ray worker count |
@@ -144,7 +145,7 @@ Read [Workload profiles](workload-profiles.md) before resolving placement.
 | `storage.volumes`, `mounts` | Extra direct Job volumes/mounts; RayJobs reject them |
 | `storage.image_assets` | Direct Job only: `{name, image, source_path, mount_path}` entries copy digest-pinned image directories to read-only main-container mounts |
 | `storage.publish` | Direct `staged` publication exposes pod-local `TAU_OUTPUT_STAGING_DIR`, verifies closed files into durable output, and writes a completion marker |
-| `storage.hot_size` | Direct only: Kubernetes quantity (e.g. `500Gi`) that becomes the `sizeLimit` of the pod-local `/mnt` scratch volume; direct Jobs mount `/mnt` and set `TAU_HOT_DIR` whenever it is set, even without `/data` |
+| `storage.hot_size` | Direct only: Kubernetes quantity (e.g. `500Gi`) that sizes the pod-local `/mnt` scratch volume: the `emptyDir` `sizeLimit`, or the claim size when the workload profile declares `hotVolume` (must not exceed its `maxSize`); direct Jobs mount `/mnt` and set `TAU_HOT_DIR` whenever it is set, even without `/data` |
 
 On a direct Job, `storage.data_pvc` cannot be combined with
 `storage.volumes`; use a consistent volume/mount layout rather than both
@@ -383,4 +384,5 @@ metrics:
 | Local import not shipped | Package Ray project sources or use a Job source image |
 | `runtime.env_kv` rejected | Use direct Secret references or the managed-workflow path |
 | `storage.output` outside workspace root | Use the assigned workspace result scope |
+| `tau storage error: /mnt is ...; TAU_HOT_REQUIRE_LOCAL=1 forbids falling back` | The profile's hot volume isn't a dedicated local mount, or it failed the free-space or write check; platform checks the `hotVolume` StorageClass and node disks |
 | RayJob rejects mounts / Job rejects Ray fields | Choose the correct engine-specific fields; do not silence validation |

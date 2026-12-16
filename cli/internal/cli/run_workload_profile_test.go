@@ -6,11 +6,14 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
@@ -486,6 +489,69 @@ policy:
 	}
 }
 
+func TestRunConfigPolicyWorkspaceResolvesNamespace(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.sh"), []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(`name: policy-workspace
+engine: job
+entrypoint: train.sh
+runtime:
+  image: busybox:1.36
+compute:
+  gpus: 1
+policy:
+  workspace: development
+  team: research
+  lane: training
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	originalWorkspaceFetcher, originalClient := fetchRunWorkspace, newClusterProfileClient
+	t.Cleanup(func() { fetchRunWorkspace, newClusterProfileClient = originalWorkspaceFetcher, originalClient })
+	newClusterProfileClient = func(string) (dynamic.Interface, error) {
+		return readyClusterProfileClient(t, 9, false), nil
+	}
+	for _, tt := range []struct {
+		name          string
+		args          []string
+		wantWorkspace string
+	}{
+		{name: "config client dry-run", args: []string{"--dry-run=client"}, wantWorkspace: "development"},
+		{name: "flag overrides config", args: []string{"--dry-run=client", "--workspace", "override"}, wantWorkspace: "override"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var fetched []string
+			fetchRunWorkspace = func(_ *cobra.Command, _, _, name string) (tauworkspace.Workspace, error) {
+				fetched = append(fetched, name)
+				workspace := readyWorkspace()
+				workspace.Metadata.Name = name
+				workspace.Spec.Target.Namespace, workspace.Status.Target.ResolvedNamespace = "alpha", "alpha"
+				workspace.Spec.Queue, workspace.Status.Queue.LocalQueue = "jobqueue", "jobqueue"
+				return workspace, nil
+			}
+			cmd := newRunCmdWithConnectionFactory(func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} })
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs(append([]string{"--config", config}, tt.args...))
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("run: %v\nstderr:\n%s", err, stderr.String())
+			}
+			if len(fetched) == 0 || fetched[len(fetched)-1] != tt.wantWorkspace {
+				t.Fatalf("fetched workspaces = %v, want %q", fetched, tt.wantWorkspace)
+			}
+			for _, want := range []string{"namespace: alpha", workloadmeta.AnnotationWorkloadProfileName + ": research-1gpu"} {
+				if !strings.Contains(stdout.String(), want) {
+					t.Fatalf("render missing %q:\n%s", want, stdout.String())
+				}
+			}
+		})
+	}
+}
+
 func TestOfflineSnapshotClientDryRunSkipsConnectionAndTauCluster(t *testing.T) {
 	dir := t.TempDir()
 	writeOfflineSnapshotRun(t, dir)
@@ -768,6 +834,17 @@ func TestRunSelectionAuthorizesReadyProfileForCustomWorkspaceNamespace(t *testin
 	options.namespace = "team-alpha"
 	options.team = "research"
 	options.lane = "training"
+	options.queue = "auto"
+	options.explicitPolicyFields = map[string]bool{"queue": true, "profile": true}
+	workspace := readyWorkspace()
+	workspace.Spec.Target.Namespace = "team-alpha"
+	workspace.Status.Target.ResolvedNamespace = "team-alpha"
+	workspace.Status.Queue.LocalQueue = "workspace-default"
+	workspace.Status.Queue.ClusterQueue = "gpu-cq"
+	options, err := applyWorkspaceDefaults(options, workspace, "nightly")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	selected, err := selectRunWorkloadProfile(
 		context.Background(),
@@ -1300,5 +1377,49 @@ func testRunResolvedProfile(
 			ObservedGeneration: generation,
 			Reason:             "Ready",
 		}},
+	}
+}
+
+func TestAwaitHotVolumeCapacity(t *testing.T) {
+	withDeferral := func(deferred bool) unresolvedRunOptions {
+		var o unresolvedRunOptions
+		o.selectedWorkloadProfile = &selectedWorkloadProfile{Selection: profile.Selection{
+			Profile:                   profile.ResolvedWorkloadProfile{WorkloadProfile: profile.WorkloadProfile{Name: "hot"}},
+			HotVolumeCapacityDeferred: deferred,
+		}}
+		return o
+	}
+
+	var out bytes.Buffer
+	calls := 0
+	got, err := awaitHotVolumeCapacity(context.Background(), &out,
+		func(_ context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+			calls++
+			if !o.deferHotVolumeCapacity {
+				t.Fatal("awaitHotVolumeCapacity() resolved without deferring capacity")
+			}
+			return withDeferral(calls < 3), nil
+		}, unresolvedRunOptions{}, time.Minute, time.Millisecond)
+	if err != nil || hotVolumeCapacityDeferred(got) || calls != 3 {
+		t.Fatalf("awaitHotVolumeCapacity() = deferred %t, calls %d, error %v", hotVolumeCapacityDeferred(got), calls, err)
+	}
+	if strings.Count(out.String(), "waiting up to 1m0s for hot-volume capacity") != 1 {
+		t.Fatalf("output = %q", out.String())
+	}
+
+	_, err = awaitHotVolumeCapacity(context.Background(), io.Discard,
+		func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return withDeferral(true), nil
+		}, unresolvedRunOptions{}, 0, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), `workload profile "hot" still has no free hot-volume capacity`) {
+		t.Fatalf("timeout error = %v", err)
+	}
+
+	_, err = awaitHotVolumeCapacity(context.Background(), io.Discard,
+		func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return unresolvedRunOptions{}, errors.New("does not authorize team")
+		}, unresolvedRunOptions{}, time.Minute, time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "does not authorize team") {
+		t.Fatalf("resolution error = %v", err)
 	}
 }

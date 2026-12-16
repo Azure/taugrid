@@ -4,7 +4,7 @@ Integration tests that deploy the vendored Helm charts to a real AKS cluster and
 
 ## Prerequisites
 
-- **Go 1.27.3**
+- **Go 1.27.5**
 - **kubectl** configured with a kubeconfig pointing to an AKS cluster
 - All 3 Helm charts installed on the cluster:
   - Kueue (`kueue-system` namespace)
@@ -371,8 +371,19 @@ the cluster again and requires the node capability signature to match the
 preflight snapshot. Active GPU requests are not compared because the cluster is
 shared and unrelated workloads may start or finish during the matrix run.
 
-The workload job creates one run-scoped namespace and one LocalQueue per
-hardware target. Every available target runs:
+The workload job uses the existing authorized namespace selected by
+`rdmaNamespace`, with platform-owned `matrix-<target>` LocalQueues and the IB
+queue. It verifies workspace identity and queue bindings without relabeling or
+deleting platform resources. A separate `always()` cleanup task cancels only
+the exact matrix and cross-site run names suffixed with the build/attempt ID,
+before artifact publication; the in-task trap also performs this cleanup and
+postflight capability comparison. Native cancellation waits for compute release.
+All named runs receive concurrent cancellation attempts under a shared 16-minute
+cleanup deadline; a stalled or failed attempt does not skip the remaining runs.
+The cleanup task allows 20 minutes including authentication. The matrix job
+allows 45 minutes cancellation grace for the in-task cleanup and independent
+cleanup task; deadline expiry is a failure, never a successful release.
+Every available target runs:
 
 | Target | Single GPU | Native multi-GPU | Cross-node |
 |--------|------------|------------------|------------|
@@ -386,6 +397,16 @@ requests and report its hostname/device. Train requires every rank to initialize
 the collective, execute optimizer steps on CUDA, and report rank-zero evidence
 that a non-empty checkpoint was serialized. Durable remote checkpoint upload is
 covered only by storage-backed extended workloads.
+The pipeline builds `tau` from the checked-out revision. Every matrix RayJob,
+cross-site GPU Job, and required IB RayJob is submitted through
+`tau run --config <generated tau.yaml>`, not direct Kubernetes create/apply.
+Go tests remain the evidence/assertion harness. Generated Tau configs, shipped
+source files, and submission logs are retained in the job's `tau-runs` artifact
+directory. Direct Kubernetes access remains for infrastructure inventory,
+namespace/LocalQueue contract checks, diagnostics, and owned cleanup.
+Missing Tau binaries or failed Tau submissions fail the test; they never fall
+back to raw Kubernetes workloads. Other E2E suites retain their original
+submission path unless `E2E_TAU_RUN=1` is explicitly selected.
 Kueue TAS assignments and observed pod placement must match the requested
 same-host or same-site/spread contract. A separate test requires available
 hardware targets to be Running concurrently on distinct authoritative sites.
@@ -395,9 +416,105 @@ after coordinating exclusive capacity; disabled targets are recorded rather
 than silently omitted.
 
 The `smoke` profile runs the one-GPU row for each target. The scheduled `full`
-profile adds all native and cross-node shapes. `rdmaConformance=true` adds the
-existing synthetic 16-GPU H200 FSDP/NCCL test with positive InfiniBand evidence;
-it is not part of the default hardware matrix.
+profile adds all native and cross-node shapes. The generic matrix sets
+`NCCL_IB_DISABLE=1` for ordinary GPU workers, retaining CUDA/NCCL collectives
+without requiring InfiniBand resources or memory-locking privileges.
+The configured immutable `AKS_AI_RUNTIME_RAY_E2E_IMAGE` must provide global
+Python `3.12`, the requested Ray version, and a working bare `python` command as
+the default nonroot user. ConfigMap-mounted init checks verify that base before
+Ray starts; Torch need not be preinstalled. Existing job and Serve runtime
+environments install Torch on demand using
+`https://download.pytorch.org/whl/cu128` as the sole primary index.
+The driver and every GPU worker require exact Torch `2.7.1+cu128` / CUDA `12.8`
+after installation, retaining all CUDA numerical and placement assertions.
+Matching pip environments reuse an installation within a Ray node, not across
+Pods. Downloads and extraction require multiple GiB per Pod; this
+repair does not establish a scratch-space reservation or peak-storage bound,
+hash-lock transitive downloads, or serialize overlapping runs.
+Every run also requires the synthetic 16-GPU H200 FSDP/NCCL test with positive
+InfiniBand evidence and no socket fallback, including the `smoke` profile.
+The legacy `rdmaConformance` parameter is accepted for compatibility but ignored:
+even `false` cannot disable this stage. It runs after matrix cleanup when
+preflight succeeded, including after a matrix failure, unless the run is canceled.
+Insufficient IB capacity fails or times out rather than passing without IB.
+
+All nightly GPU Jobs and RayJobs, including dependent fixtures, use the existing
+`aks-low-priority` Kueue WorkloadPriorityClass (value 100) and the dedicated
+`tau-nightly-low` Kubernetes PriorityClass (value -100, `globalDefault: false`,
+`preemptionPolicy: Never`). Ray heads, workers, submitters, and Job Pods use
+the matching `preemptionPolicy: Never`. Kubernetes rejects an explicit pod policy
+that differs from its PriorityClass; a pod field cannot override a preempting
+class. The nightly pod priority is below ordinary priority-zero pods.
+Preflight requires this exact contract. A platform owner must review and provision
+`.pipelines/taugrid-flex-nightly-priority.yaml` before activation; the pipeline
+does not create classes or change existing queue/preemption policy.
+The IB namespace must also have an approved pod-security contract admitting the
+worker's `IPC_LOCK` and `SYS_RESOURCE` capabilities. Baseline/restricted policy
+rejects those worker pods even when the RayJob itself passes server-side dry-run.
+Use a dedicated authorized nightly namespace with reviewed policy and storage;
+do not weaken a research namespace or reuse its PVC without authorization.
+Pod nonpreemption does not disable Kueue preemption: a selected ClusterQueue
+with `withinClusterQueue: LowerPriority` can still evict admitted workloads
+below priority 100. Managed medium/high workload priorities are 500/1000;
+unmanaged/default-priority workloads require a separate platform policy decision
+if strict Kueue nonpreemption is required.
+`E2E_WORKLOAD_PRIORITY_CLASS` and `E2E_POD_PRIORITY_CLASS` opt other E2E runs into
+the same priority propagation; unset values preserve their existing priorities.
+
+Native Tau runs also require Ready platform-managed TauCluster profiles.
+Profiles use `team: research`, `lane: training`, mode `fixed`, the low classes
+above, and platform-owned `nodeSelector` entries matching the inventory's GPU
+selector and authoritative site. Namespace and LocalQueue authorization must
+include the dedicated nightly namespace and its `matrix-<target>` queues.
+The pipeline never creates or edits these profiles or relaxes their policy.
+
+| Profile | Worker Pods | GPUs per worker | Placement |
+|---------|-------------|-----------------|-----------|
+| `nightly.a100.1gpu`, `nightly.h200.1gpu` | 1 | 1 | same-host |
+| `nightly.a100.8gpu`, `nightly.h200.8gpu` | 8 | 1 | same-host |
+| `nightly.a100.16gpu`, `nightly.h200.16gpu` | 16 | 1 | same-site |
+| `nightly.dgx-spark.1gpu` | 1 | 1 | same-host |
+| `nightly.dgx-spark.2gpu` | 2 | 1 | same-site |
+| `nightly.h200.ib` | 16 | 1 | same-network-domain |
+
+The IB stage uses an existing authorized namespace and LocalQueue instead of
+creating/deleting a namespace containing checkpoint storage. Configure
+`FLEX_NIGHTLY_RDMA_NAMESPACE`, `FLEX_NIGHTLY_RDMA_QUEUE`, and
+`FLEX_NIGHTLY_CHECKPOINT_PVC` (manual overrides: `rdmaNamespace`, `rdmaQueue`,
+`checkpointPVC`). The queue must bind to the selected ClusterQueue; the PVC
+must already be Bound, writable, and ReadWriteMany in that namespace. Configure
+`nightly.h200.ib` for this namespace/queue. Tau mounts the claim at `/data` and
+the IB job writes a fresh run-specific checkpoint beneath
+`/data/checkpoints/nightly/<run-name>`. Cleanup cancels only the run-specific
+RayJob, preserving the namespace, claim, and checkpoint. A separate `always()`
+task performs IB cancellation with a 20-minute task limit and 30-minute job
+cancellation grace. Its shared cleanup deadline is 16 minutes. The execution
+trap only captures diagnostics, so interruption cannot consume the cancellation
+budget waiting for teardown inside that trap. Runtime RDMA setup
+stages libibverbs/providers in worker Pods; the existing positive `NET/IB`,
+no `NET/Socket`, 8+8 placement, FSDP steps, and checkpoint-byte assertions remain.
+
+Activation requires deploying the compatible Tau controller/CRD (including
+profile `nodeSelector`), registering these profiles and existing IB resources,
+and merging the pipeline source. Old default-priority workspace profiles do
+not satisfy this contract. Offline native rendering validates the Tau path;
+an earlier direct-Kubernetes hardware run is not evidence for this conversion.
+
+`FLEX_NIGHTLY_WORKSPACE` must name a Ready TauWorkspace in `tau-platform`
+whose resolved target is exactly `rdmaNamespace`. Submission and cancellation
+both pass that workspace and system namespace explicitly; they must not
+autodiscover another primary workspace. Matrix and cross-site configs use
+`policy.queue: auto` so the authoritative profile selects its LocalQueue
+instead of conflicting with the workspace default. The IB config explicitly
+uses `rdmaQueue`, which must also match the workspace default.
+
+A namespace label alone does not establish a valid workspace. The controller
+requires UID-bound namespace ownership/adoption and reconciles the workspace
+label even when `createNamespace: false`. Platform owners must approve a
+coherent dedicated workspace, namespace ownership, and ClusterQueue namespace
+selector contract before activation. Do not repoint an existing researcher
+workspace, weaken its queue selector, or create another team allocation merely
+to bypass this prerequisite.
 
 The optional `AKS_AI_RUNTIME_FLEX_NIGHTLY_GPU_BINDING_WORKAROUND_NODE` pipeline
 variable enables a narrowly guarded recovery for the current managed-scheduler
@@ -416,15 +533,68 @@ hostname-only topology and intentionally fail preflight. DGX opt-in additionally
 requires an externally managed topology-aware flavor and quota; the checked-in
 overlay deliberately does not publish the environment-specific DGX selector.
 
+For an existing equivalent platform-managed allocation, set the pipeline
+parameters `workspace`, `clusterQueue`, `a100Flavor`, and `h200Flavor`
+explicitly; `dgxFlavor` applies only when DGX Spark is enabled. Defaults retain
+the nightly workspace and shared v2 queue contract above. The hardware matrix
+and required RDMA job check the existing namespace's workspace identity and
+LocalQueue bindings without relabeling or deleting them. Each target's
+`matrix-<target>` LocalQueue must already bind its configured ClusterQueue.
+The workspace value must match that queue's
+namespace selector and be authorized to share its allocation. These
+parameters do not create or increase quota, relabel existing namespaces, or
+relax the required topology and hardware checks.
+
+For recurring runs, configure `FLEX_NIGHTLY_WORKSPACE`,
+`FLEX_NIGHTLY_CLUSTER_QUEUE`, `FLEX_NIGHTLY_A100_FLAVOR`, and
+`FLEX_NIGHTLY_H200_FLAVOR` as nonsecret pipeline-definition variables;
+`FLEX_NIGHTLY_DGX_FLAVOR` applies only to the optional target. The parameter
+defaults reference these variables so scheduled runs retain the configured
+routing. An explicit runtime parameter takes precedence, including an explicit
+legacy default value. Missing, empty, or unresolved routing variables retain
+the public defaults above. Template parameters expand before task-time
+variable macros; the shared routing helper resolves any remaining unset values.
+These settings do not change the default `full` profile, enable optional
+targets, or alter the schedule. A candidate branch/manual run does not update
+the scheduled `main` source; recurring runs require the source change to be
+reviewed and landed separately.
+
+Offline contract checks clear inherited `FLEX_NIGHTLY_*` settings only within
+the test process before constructing their fake inventory. The real inventory
+and workload tasks retain the configured deployment values.
+
+Serialize nightly runs; capacity checks are snapshots, not exclusive
+reservations. Existing GPU requests inform shape skips, while admission
+remains subject to shared queue contention and its approved preemption policy.
+The harness cleans up only its own uniquely named workloads; the namespace,
+LocalQueues, and checkpoint PVC remain platform-owned.
+
 Create the pipeline in the AKS AI Runtime Azure DevOps project from
-`.pipelines/taugrid-flex-nightly.yml`. It uses the existing
-`aks ai runtime - prod` Azure service connection. The selected Ray image must
+`.pipelines/taugrid-flex-nightly.yml`. Configure `azureServiceConnection` in
+the pipeline definition to reference an authorized service connection with
+access to the target subscription and cluster. The YAML deliberately has no
+service-connection default. Each cluster task explicitly selects
+`AKS_AI_RUNTIME_FLEX_SUBSCRIPTION_ID` before obtaining credentials and fails
+without attempting cluster access if the variable is missing or unresolved,
+or if subscription selection fails. Diagnostic directories are initialized
+in a separate step before authentication so failure artifacts can still publish.
+After collecting all target inventories, preflight saves `hardware-matrix.json`
+before checking node readiness, RDMA capacity, and controller availability.
+Failed checks still fail the job and prevent workloads from starting; the
+published snapshot and nightly report retain the collected failure details.
+The presence of a hardware snapshot is not proof of successful qualification.
+The selected Ray image must
 include `linux/amd64`; manual runs with `includeDGXSpark=true` additionally
 require `linux/arm64` because DGX Spark is arm64.
+For a `tag@digest` image, preflight inspects `repository@digest` so a moved tag
+cannot redirect manifest inspection. Version checks and workloads retain the
+original image reference and immutable digest.
 Configure:
 
 | Name | Secret | Purpose |
 |------|--------|---------|
+| `azureServiceConnection` | no | Pipeline-definition variable naming the authorized service connection; required with no YAML default |
+| `AKS_AI_RUNTIME_FLEX_SUBSCRIPTION_ID` | no | Target subscription explicitly selected before cluster credential retrieval; must be accessible to the service connection |
 | `AKS_AI_RUNTIME_FLEX_RESOURCE_GROUP`, `AKS_AI_RUNTIME_FLEX_CLUSTER_NAME` | no | Persistent Flex target |
 | `AKS_AI_RUNTIME_FLEX_NIGHTLY_A100_SITE`, `AKS_AI_RUNTIME_FLEX_NIGHTLY_H200_SITE` | no | Environment-specific authoritative site-label values for the default targets |
 | `AKS_AI_RUNTIME_FLEX_NIGHTLY_DGX_SELECTOR`, `AKS_AI_RUNTIME_FLEX_NIGHTLY_DGX_SITE` | no | Environment-specific DGX selector and site; required only when `includeDGXSpark=true` |

@@ -42,6 +42,7 @@ type runPlacement struct {
 	queue                     string
 	workloadProfileSnapshot   string
 	selectedWorkloadProfile   *selectedWorkloadProfile
+	deferHotVolumeCapacity    bool
 	directJobProfile          *profile.Profile
 	team                      string
 	lane                      string
@@ -52,6 +53,7 @@ type runPlacement struct {
 	priorityTier              string
 	workloadPriorityClass     string
 	podPriorityClass          string
+	podPreemptionPolicy       string
 	nodeSelectors             []string
 	clearNodeSelector         bool
 	disableDefaultPriorities  bool
@@ -112,6 +114,7 @@ func (w dispatchWorkingDir) jobContainerPath() string {
 
 type runContainerRuntime struct {
 	image                 string
+	shmSize               string
 	env                   []string
 	envSecrets            []string
 	securityMode          string
@@ -229,6 +232,7 @@ type runExecutionInput struct {
 	nodes                   int
 	nodesExplicit           bool
 	ttlSecondsAfterFinished int64
+	ttlExplicit             bool
 	configs                 map[string]any
 	smokePairs              int
 	upstreamCheckpoint      string

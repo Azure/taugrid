@@ -25,10 +25,6 @@ prewarm:
   images:
     - mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.56.0-cuda13.0
 
-spegel:
-  enabled: false
-  namespace: spegel
-
 stellar:
   enabled: false
   replicaCount: 1
@@ -61,7 +57,7 @@ stellar:
     idempotencyKey: tau-stellar-expstore-init
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/taugrid-portal
-    tag: "0.4.8"
+    tag: "0.4.11"
     pullPolicy: IfNotPresent
   imagePullSecrets: []
   deploymentAnnotations: {}
@@ -136,7 +132,7 @@ lifecycleRecorder:
     resourceName: taugrid-lifecycle-schema
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/tau
-    tag: "0.4.8"
+    tag: "0.4.11"
     digest: ""
     pullPolicy: IfNotPresent
   imagePullSecrets: []
@@ -248,7 +244,7 @@ portal:
     create: false
   image:
     repository: mcr.microsoft.com/aks/ai-runtime/taugrid-portal
-    tag: "0.4.8"
+    tag: "0.4.11"
     digest: ""
     pullPolicy: IfNotPresent
   imagePullSecrets: []

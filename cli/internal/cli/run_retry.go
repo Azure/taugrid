@@ -36,6 +36,7 @@ type retryHooks struct {
 	waitForTerminal func() (status.Snapshot, terminalState, error)
 	deleteWorkload  func() error
 	prepareResubmit func(attempt int, reason string) error
+	awaitCapacity   func() error
 	resubmit        func(attempt int, reason string) error
 	emitEvent       func(attempt int, reason string, message string) error
 	sleep           func(d time.Duration) error
@@ -52,6 +53,14 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 	w := cmd.OutOrStdout()
 	var preparedTarget resolvedRunTarget
 	var preparedExperiment runExperimentMetadata
+	var preparedInput unresolvedRunOptions
+	preparedDeferred := false
+	resolveProfile := func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+		if strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
+			return resolveSnapshotRunWorkloadProfile(ctx, dispatch)
+		}
+		return resolveClusterRunWorkloadProfile(ctx, dispatch)
+	}
 
 	hooks := retryHooks{
 		waitForTerminal: func() (status.Snapshot, terminalState, error) {
@@ -70,14 +79,32 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			retryDispatch.artifactPublicationID = ""
 			retryDispatch.submissionID = ""
 			retryDispatch.nameFromConfig = true
+			retryDispatch.deferHotVolumeCapacity = true
+			preparedInput = retryDispatch
 			var err error
-			if strings.TrimSpace(retryDispatch.workloadProfileSnapshot) != "" {
-				retryDispatch, err = resolveSnapshotRunWorkloadProfile(cmd.Context(), retryDispatch)
-			} else {
-				retryDispatch, err = resolveClusterRunWorkloadProfile(cmd.Context(), retryDispatch)
-			}
+			retryDispatch, err = resolveProfile(cmd.Context(), retryDispatch)
 			if err != nil {
 				return fmt.Errorf("resolving current workload profile for retry: %w", err)
+			}
+			if err := validateRunDispatchOptions(retryDispatch); err != nil {
+				return fmt.Errorf("validating retry dispatch: %w", err)
+			}
+			preparedTarget, err = resolveRunTarget(retryDispatch, opts.name)
+			if err != nil {
+				return err
+			}
+			preparedExperiment = retryDispatch.experiment
+			preparedDeferred = hotVolumeCapacityDeferred(retryDispatch)
+			return nil
+		},
+		awaitCapacity: func() error {
+			if !preparedDeferred {
+				return nil
+			}
+			retryDispatch, err := awaitHotVolumeCapacity(cmd.Context(), w, resolveProfile, preparedInput,
+				hotVolumeCapacityWaitTimeout, hotVolumeCapacityPollInterval)
+			if err != nil {
+				return err
 			}
 			if err := validateRunDispatchOptions(retryDispatch); err != nil {
 				return fmt.Errorf("validating retry dispatch: %w", err)
@@ -182,6 +209,11 @@ func retryLoopWithHooks(w io.Writer, opts retryLoopOptions, hooks retryHooks) er
 		if err := hooks.deleteWorkload(); err != nil {
 			return fmt.Errorf("deleting workload for retry: %w", err)
 		}
+		if hooks.awaitCapacity != nil {
+			if err := hooks.awaitCapacity(); err != nil {
+				return fmt.Errorf("waiting for hot-volume capacity for retry %d/%d: %w", attempt, opts.maxRetries, err)
+			}
+		}
 
 		if err := hooks.resubmit(attempt, reason.String()); err != nil {
 			return fmt.Errorf("submitting retry %d/%d: %w", attempt, opts.maxRetries, err)
@@ -198,18 +230,34 @@ const (
 )
 
 func pollForTerminal(ctx context.Context, r *kube.Runner, ns, name string) (status.Snapshot, terminalState, error) {
+	return pollForTerminalWithFetch(ctx, func() (status.Snapshot, error) {
+		return status.Fetch(ctx, r, ns, name)
+	}, retryPollInterval)
+}
+
+func pollForTerminalWithFetch(
+	ctx context.Context,
+	fetch func() (status.Snapshot, error),
+	interval time.Duration,
+) (status.Snapshot, terminalState, error) {
+	var observedPods []status.Pod
+	var observedEvents []status.Event
 	for {
-		snap, err := status.Fetch(ctx, r, ns, name)
+		snap, err := fetch()
 		if err != nil {
 			return status.Snapshot{}, 0, fmt.Errorf("fetching status for retry watch: %w", err)
 		}
+		observedPods = mergeRetryPods(observedPods, snap.Pods)
+		observedEvents = mergeRetryEvents(observedEvents, snap.Events)
 		if status.WorkloadSucceeded(snap) {
 			return snap, terminalSuccess, nil
 		}
 		if status.WorkloadFailed(snap) {
+			snap.Pods = observedPods
+			snap.Events = observedEvents
 			return snap, terminalFailed, nil
 		}
-		timer := time.NewTimer(retryPollInterval)
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -217,6 +265,49 @@ func pollForTerminal(ctx context.Context, r *kube.Runner, ns, name string) (stat
 		case <-timer.C:
 		}
 	}
+}
+
+func mergeRetryPods(existing, current []status.Pod) []status.Pod {
+	byKey := make(map[string]status.Pod, len(existing)+len(current))
+	order := make([]string, 0, len(existing)+len(current))
+	for _, pod := range append(existing, current...) {
+		key := pod.UID
+		if key == "" {
+			key = pod.Name
+		}
+		if key == "" {
+			continue
+		}
+		if _, ok := byKey[key]; !ok {
+			order = append(order, key)
+		}
+		byKey[key] = pod
+	}
+	out := make([]status.Pod, 0, len(order))
+	for _, key := range order {
+		out = append(out, byKey[key])
+	}
+	return out
+}
+
+func mergeRetryEvents(existing, current []status.Event) []status.Event {
+	seen := make(map[string]bool, len(existing)+len(current))
+	out := make([]status.Event, 0, len(existing)+len(current))
+	for _, event := range append(existing, current...) {
+		key := strings.Join([]string{
+			event.InvolvedKind,
+			event.InvolvedName,
+			event.Reason,
+			event.Message,
+			event.FirstSeen.String(),
+		}, "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, event)
+	}
+	return out
 }
 
 func retryOnMatch(retryOn []string, reason resume.FailureReason) bool {

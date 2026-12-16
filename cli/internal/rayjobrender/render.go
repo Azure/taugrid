@@ -20,6 +20,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/podsecurity"
 	"github.com/Azure/taugrid/cli/internal/raylogoffload"
 	"github.com/Azure/taugrid/cli/internal/storage"
+	"github.com/Azure/taugrid/cli/internal/storageprobe"
 	"github.com/Azure/taugrid/core/envspec"
 	"github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
@@ -31,6 +32,8 @@ const (
 	RayVersion      = "2.56.0"
 	DefaultGPUImage = "mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.56.0-cuda13.0"
 	DefaultCPUImage = "mcr.microsoft.com/aks/ai-runtime/ray:py3.12-ray2.54.0"
+
+	rayOverwriteContainerCmdKey = "ray.io/overwrite-container-cmd"
 
 	metricsPort              = 8080
 	dashboardPort            = 8265
@@ -55,33 +58,35 @@ const projectArchiveFilename = "_tau_project.zip"
 const MaxProjectArchiveBytes = 45 << 10
 
 type Options struct {
-	Name               string
-	Namespace          string
-	ServiceAccountName string
-	ScriptName         string
-	Script             []byte
-	ProjectArchive     []byte
-	Image              string
-	Workers            int
-	GPUsPerWorker      int
-	Launcher           string
-	GPUResourceMode    string
-	MIGProfile         string
-	RuntimePip         []string
-	Env                map[string]string
-	EnvSecrets         []envspec.Var
-	RedactSecrets      bool
-	SecurityMode       string
-	RDMA               runconfig.NormalizedRDMA
-	DataPVC            string
-	Profile            profile.Profile
-	TopologyOptions    topology.Options
-	NodeSelector       map[string]string
-	Labels             map[string]string
-	Annotations        map[string]string
-	Resources          Resources
-	OutputDir          string
-	ArtifactPublish    artifactpublish.Runtime
+	Name                    string
+	Namespace               string
+	ServiceAccountName      string
+	ScriptName              string
+	Script                  []byte
+	ProjectArchive          []byte
+	Image                   string
+	Workers                 int
+	GPUsPerWorker           int
+	Launcher                string
+	GPUResourceMode         string
+	MIGProfile              string
+	RuntimePip              []string
+	Env                     map[string]string
+	EnvSecrets              []envspec.Var
+	RedactSecrets           bool
+	SecurityMode            string
+	ShmSize                 string
+	RDMA                    runconfig.NormalizedRDMA
+	TTLSecondsAfterFinished int64
+	DataPVC                 string
+	Profile                 profile.Profile
+	TopologyOptions         topology.Options
+	NodeSelector            map[string]string
+	Labels                  map[string]string
+	Annotations             map[string]string
+	Resources               Resources
+	OutputDir               string
+	ArtifactPublish         artifactpublish.Runtime
 
 	CheckpointArtifact string
 	HotSize            string
@@ -97,6 +102,8 @@ type Options struct {
 
 	RayTrainConfig    map[string]any
 	AllowNCCLOverride bool
+
+	hotClaimSize string
 }
 
 type Resources struct {
@@ -146,6 +153,12 @@ func Render(o Options) ([]byte, error) {
 	}
 	if plan.QueueName == "" {
 		plan.QueueName = topology.SharedGPUQueueName
+	}
+	if hot := o.Profile.HotVolume; hot != nil {
+		o.hotClaimSize, err = hot.ClaimSize(o.HotSize)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	rayJob, err := buildRayJob(o, plan, encodedPayload, payloadDigest)
@@ -215,6 +228,9 @@ func (o Options) validate() error {
 		WorkerCPULimit: o.Resources.Worker.CPULimit,
 		WorkerMemLimit: o.Resources.Worker.MemoryLimit,
 	}).ValidateResourceQuantities(); err != nil {
+		return err
+	}
+	if err := runconfig.ValidateShmSize(o.ShmSize); err != nil {
 		return err
 	}
 	for _, pkg := range o.RuntimePip {
@@ -380,6 +396,17 @@ func buildRayJob(o Options, plan topology.Plan, encodedPayload, payloadDigest st
 		"labels":      podLabels,
 		"annotations": podAnnotations,
 	}
+	workerPodMetadata := podMetadata
+	if o.hotClaimSize != "" || o.RDMA.Enabled {
+		workerPodAnnotations := map[string]any{rayOverwriteContainerCmdKey: "true"}
+		for k, v := range podAnnotations {
+			workerPodAnnotations[k] = v
+		}
+		workerPodMetadata = map[string]any{
+			"labels":      podLabels,
+			"annotations": workerPodAnnotations,
+		}
+	}
 	headPodAnnotations := topology.WithoutKueueTopologyAnnotations(stringMapFromAnyMap(podAnnotations))
 	headPodMetadata := map[string]any{
 		"labels":      podLabels,
@@ -395,6 +422,10 @@ func buildRayJob(o Options, plan topology.Plan, encodedPayload, payloadDigest st
 	workerPod, err := buildPodSpec(o, image, "ray-worker", workerNodeSelector, plan.PodPriorityClassName, encodedPayload, payloadDigest, false)
 	if err != nil {
 		return nil, err
+	}
+	if plan.PodPreemptionPolicy != "" {
+		headPod["preemptionPolicy"] = plan.PodPreemptionPolicy
+		workerPod["preemptionPolicy"] = plan.PodPreemptionPolicy
 	}
 
 	headStartParams := map[string]any{
@@ -420,7 +451,7 @@ func buildRayJob(o Options, plan topology.Plan, encodedPayload, payloadDigest st
 				"num-gpus": fmt.Sprintf("%d", o.GPUsPerWorker),
 			},
 			"template": map[string]any{
-				"metadata": podMetadata,
+				"metadata": workerPodMetadata,
 				"spec":     workerPod,
 			},
 		})
@@ -430,10 +461,17 @@ func buildRayJob(o Options, plan topology.Plan, encodedPayload, payloadDigest st
 	if err != nil {
 		return nil, err
 	}
+	ttl := o.TTLSecondsAfterFinished
+	if ttl == 0 {
+		ttl = rayJobTTLSecondsAfterFinished
+	}
+	if ttl < 0 || ttl > runconfig.MaxTTLSecondsAfterFinished {
+		return nil, fmt.Errorf("run.ttl_seconds_after_finished must be between 1 and %d", runconfig.MaxTTLSecondsAfterFinished)
+	}
 	spec := map[string]any{
 		"suspend":                  true,
 		"shutdownAfterJobFinishes": true,
-		"ttlSecondsAfterFinished":  int64(rayJobTTLSecondsAfterFinished),
+		"ttlSecondsAfterFinished":  ttl,
 		"submissionMode":           "HTTPMode",
 		"entrypoint":               jobEntrypoint,
 		"rayClusterSpec": map[string]any{
@@ -473,6 +511,17 @@ func buildPodSpec(o Options, image, containerName string, nodeSelector map[strin
 		"env":          env,
 		"resources":    resources(o, containerName),
 		"volumeMounts": volumeMounts(o, isHead),
+	}
+	if !isHead && o.hotClaimSize != "" {
+		container["command"] = []any{"bash", "-lc", hotWorkerStartScript()}
+	}
+	if !isHead && o.RDMA.Enabled {
+		start := ""
+		if o.hotClaimSize != "" {
+			start = storageprobe.Script()
+		}
+		start += "export LD_LIBRARY_PATH=\"/opt/ib/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nulimit -n \"${RAY_START_ULIMIT_OPEN_FILES:-65536}\"\nexec bash -c \"$KUBERAY_GEN_RAY_START_CMD\"\n"
+		container["command"] = []any{"bash", "-c", start}
 	}
 	if !isHead && o.RDMA.Enabled {
 		container["securityContext"] = map[string]any{
@@ -526,6 +575,10 @@ func buildPodSpec(o Options, image, containerName string, nodeSelector map[strin
 			payloadInitContainer(image, encodedPayload, payloadDigest),
 		}
 	}
+	if !isHead && o.RDMA.Enabled {
+		initContainers, _ := pod["initContainers"].([]any)
+		pod["initContainers"] = append([]any{rdmaLibrariesInitContainer()}, initContainers...)
+	}
 	if len(nodeSelector) > 0 {
 		pod["nodeSelector"] = nodeSelector
 	}
@@ -542,6 +595,9 @@ func buildPodSpec(o Options, image, containerName string, nodeSelector map[strin
 			map[string]any{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
 		}
 	}
+	if !isHead && o.hotClaimSize != "" {
+		storage.ApplyEphemeralFSGroup(pod)
+	}
 	if o.SecurityMode == runconfig.SecurityModeRestricted {
 		group := int64(65532)
 		if err := podsecurity.ApplyRestricted(pod, &group); err != nil {
@@ -551,6 +607,37 @@ func buildPodSpec(o Options, image, containerName string, nodeSelector map[strin
 		return nil, fmt.Errorf("unsupported runtime security mode %q", o.SecurityMode)
 	}
 	return pod, nil
+}
+
+func hotWorkerStartScript() string {
+	return storageprobe.Script() + "ulimit -n \"${RAY_START_ULIMIT_OPEN_FILES:-65536}\"\nexec bash -lc \"$KUBERAY_GEN_RAY_START_CMD\"\n"
+}
+
+func rdmaLibrariesInitContainer() map[string]any {
+	return map[string]any{
+		"name":  "inject-ib-libs",
+		"image": "mcr.microsoft.com/azurelinux/base/core:3.0",
+		"command": []any{"/bin/sh", "-c", `set -eu
+tdnf install -y libibverbs librdmacm libnl3
+mkdir -p /ib/lib /ib/providers /ib/drivers
+cp -aP /usr/lib/libibverbs.so* /ib/lib/
+cp -aP /usr/lib/librdmacm.so* /ib/lib/
+cp -aP /usr/lib/libnl-3.so.200* /ib/lib/
+cp -aP /usr/lib/libnl-route-3.so.200* /ib/lib/
+cp -aL /usr/lib/libibverbs/* /ib/providers/
+cp -aP /etc/libibverbs.d/* /ib/drivers/
+ls -la /ib/lib /ib/providers /ib/drivers
+`},
+		"securityContext": map[string]any{
+			"runAsUser":                int64(0),
+			"runAsGroup":               int64(0),
+			"allowPrivilegeEscalation": false,
+			"seccompProfile":           map[string]any{"type": "RuntimeDefault"},
+		},
+		"volumeMounts": []any{
+			map[string]any{"name": "ib-libs", "mountPath": "/ib"},
+		},
+	}
 }
 
 func payloadInitContainer(image, encodedPayload, payloadDigest string) map[string]any {
@@ -828,6 +915,12 @@ func envList(o Options, isHead bool) ([]any, error) {
 	for k, v := range o.Env {
 		env[k] = v
 	}
+	if !isHead && o.RDMA.Enabled {
+		env["IBV_DRIVERS_PATH"] = "/usr/lib/libibverbs"
+	}
+	if !isHead && o.hotClaimSize != "" {
+		env[storage.HotRequireLocalEnv] = "1"
+	}
 
 	backend := "gloo"
 	if o.GPUsPerWorker > 0 {
@@ -901,6 +994,14 @@ func volumes(o Options, isHead bool) []any {
 		data["emptyDir"] = map[string]any{}
 	}
 	vols := []any{}
+	shmSize := runconfig.DefaultShmSize
+	if !isHead && o.RDMA.Enabled {
+		shmSize = runconfig.DefaultRDMAShmSize
+		vols = append(vols, map[string]any{"name": "ib-libs", "emptyDir": map[string]any{}})
+	}
+	if o.ShmSize != "" {
+		shmSize = o.ShmSize
+	}
 	if !isHead && workerNeedsSourcePayload(o) {
 		vols = append(vols, map[string]any{
 			"name":     "script",
@@ -916,19 +1017,33 @@ func volumes(o Options, isHead bool) []any {
 			vols = append(vols, metricsoffload.RuntimeVolume())
 		}
 	}
+	return append(vols,
+		data,
+		hotVolume(o, isHead),
+		map[string]any{"name": "dshm", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": shmSize}},
+	)
+}
+
+func hotVolume(o Options, isHead bool) map[string]any {
+	if !isHead && o.hotClaimSize != "" {
+		return storage.EphemeralVolume("tau-hot", o.Profile.HotVolume.StorageClassName, o.hotClaimSize)
+	}
 	hot := map[string]any{}
 	if o.HotSize != "" {
 		hot["sizeLimit"] = o.HotSize
 	}
-	return append(vols,
-		data,
-		map[string]any{"name": "tau-hot", "emptyDir": hot},
-		map[string]any{"name": "dshm", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "16Gi"}},
-	)
+	return map[string]any{"name": "tau-hot", "emptyDir": hot}
 }
 
 func volumeMounts(o Options, isHead bool) []any {
 	mounts := []any{}
+	if !isHead && o.RDMA.Enabled {
+		mounts = append(mounts,
+			map[string]any{"name": "ib-libs", "mountPath": "/opt/ib/lib", "subPath": "lib", "readOnly": true},
+			map[string]any{"name": "ib-libs", "mountPath": "/usr/lib/libibverbs", "subPath": "providers", "readOnly": true},
+			map[string]any{"name": "ib-libs", "mountPath": "/etc/libibverbs.d", "subPath": "drivers", "readOnly": true},
+		)
+	}
 	if !isHead && workerNeedsSourcePayload(o) {
 		mounts = append(mounts,
 			map[string]any{"name": "script", "mountPath": payloadTargetDir, "readOnly": true},
@@ -967,12 +1082,12 @@ func stringMapFromAnyMap(m map[string]any) map[string]string {
 func mergeSelectors(first, second map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range first {
-		if k != "" && v != "" {
+		if k != "" {
 			out[k] = v
 		}
 	}
 	for k, v := range second {
-		if k != "" && v != "" {
+		if k != "" {
 			out[k] = v
 		}
 	}

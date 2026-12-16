@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
@@ -38,6 +40,9 @@ const (
 	ConditionResourceFlavorsReady = "ResourceFlavorsReady"
 	ConditionTopologiesReady      = "TopologiesReady"
 	ConditionPriorityClassesReady = "PriorityClassesReady"
+	ConditionHotVolumeReady       = "HotVolumeReady"
+
+	ReasonHotVolumeCapacityUnavailable = "HotVolumeCapacityUnavailable"
 
 	ProfileSnapshotAPIVersion = "tau.azure.com/v1alpha1"
 	ProfileSnapshotKind       = "TauWorkloadProfileSnapshot"
@@ -64,6 +69,18 @@ type WorkloadProfile struct {
 	// +kubebuilder:validation:Enum=singleCluster;multiKueue
 	ExecutionTarget ExecutionTarget   `json:"executionTarget,omitempty" yaml:"executionTarget,omitempty"`
 	Priorities      ProfilePriorities `json:"priorities" yaml:"priorities"`
+	NodeSelector    map[string]string `json:"nodeSelector,omitempty" yaml:"nodeSelector,omitempty"`
+	HotVolume       *HotVolume        `json:"hotVolume,omitempty" yaml:"hotVolume,omitempty"`
+}
+
+type HotVolume struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	StorageClassName string `json:"storageClassName" yaml:"storageClassName"`
+	// +kubebuilder:validation:MinLength=1
+	DefaultSize string `json:"defaultSize" yaml:"defaultSize"`
+	// +kubebuilder:validation:MinLength=1
+	MaxSize string `json:"maxSize" yaml:"maxSize"`
 }
 
 type ProfileApplicability struct {
@@ -136,6 +153,7 @@ func NormalizeWorkloadProfile(in WorkloadProfile) WorkloadProfile {
 	out := in
 	out.Name = normalizeName(in.Name)
 	out.Description = strings.TrimSpace(in.Description)
+	out.NodeSelector = maps.Clone(in.NodeSelector)
 	out.Applicability.Teams = normalizeList(in.Applicability.Teams, normalizeLabel)
 	out.Applicability.Lanes = normalizeList(in.Applicability.Lanes, normalizeLabel)
 	out.Applicability.Namespaces = normalizeList(in.Applicability.Namespaces, normalizeName)
@@ -152,6 +170,13 @@ func NormalizeWorkloadProfile(in WorkloadProfile) WorkloadProfile {
 	}
 	out.Priorities.WorkloadPriorityClassName = normalizeName(in.Priorities.WorkloadPriorityClassName)
 	out.Priorities.PodPriorityClassName = normalizeName(in.Priorities.PodPriorityClassName)
+	if in.HotVolume != nil {
+		out.HotVolume = &HotVolume{
+			StorageClassName: normalizeName(in.HotVolume.StorageClassName),
+			DefaultSize:      normalizeQuantity(in.HotVolume.DefaultSize),
+			MaxSize:          normalizeQuantity(in.HotVolume.MaxSize),
+		}
+	}
 	return out
 }
 
@@ -160,6 +185,9 @@ func ValidateWorkloadProfile(p WorkloadProfile) error {
 		return errors.New("workload profile must be normalized before validation")
 	}
 	if err := validateDNSName("name", p.Name); err != nil {
+		return err
+	}
+	if err := ValidateNodeSelector(p.NodeSelector); err != nil {
 		return err
 	}
 	for field, values := range map[string][]string{
@@ -220,6 +248,12 @@ func ValidateWorkloadProfile(p WorkloadProfile) error {
 			p.ExecutionTarget,
 		)
 	}
+	if p.HotVolume != nil && p.ExecutionTarget == ExecutionTargetMultiKueue {
+		return fmt.Errorf("hotVolume is not supported with executionTarget %q", ExecutionTargetMultiKueue)
+	}
+	if err := validateHotVolume(p.HotVolume); err != nil {
+		return err
+	}
 	priorities := p.Priorities
 	if priorities.DisableDefaultPriorities {
 		if priorities.WorkloadPriorityClassName != "" || priorities.PodPriorityClassName != "" {
@@ -234,6 +268,76 @@ func ValidateWorkloadProfile(p WorkloadProfile) error {
 		return err
 	}
 	return validateDNSName("priorities.podPriorityClassName", priorities.PodPriorityClassName)
+}
+
+func validateHotVolume(hot *HotVolume) error {
+	if hot == nil {
+		return nil
+	}
+	if err := validateDNSName("hotVolume.storageClassName", hot.StorageClassName); err != nil {
+		return err
+	}
+	defaultSize, err := positiveQuantity("hotVolume.defaultSize", hot.DefaultSize)
+	if err != nil {
+		return err
+	}
+	maxSize, err := positiveQuantity("hotVolume.maxSize", hot.MaxSize)
+	if err != nil {
+		return err
+	}
+	if defaultSize.Cmp(maxSize) > 0 {
+		return fmt.Errorf("hotVolume.defaultSize %s must not exceed hotVolume.maxSize %s", hot.DefaultSize, hot.MaxSize)
+	}
+	return nil
+}
+
+func (h HotVolume) ClaimSize(requested string) (string, error) {
+	if requested == "" {
+		return h.DefaultSize, nil
+	}
+	size, err := positiveQuantity("storage.hot_size", requested)
+	if err != nil {
+		return "", err
+	}
+	maxSize, err := positiveQuantity("hotVolume.maxSize", h.MaxSize)
+	if err != nil {
+		return "", err
+	}
+	if size.Cmp(maxSize) > 0 {
+		return "", fmt.Errorf("storage.hot_size %s exceeds the profile's hotVolume.maxSize %s", requested, h.MaxSize)
+	}
+	return requested, nil
+}
+
+func positiveQuantity(field, value string) (resource.Quantity, error) {
+	if value == "" {
+		return resource.Quantity{}, fmt.Errorf("%s is required", field)
+	}
+	quantity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return resource.Quantity{}, fmt.Errorf("%s %q is not a valid Kubernetes resource quantity", field, value)
+	}
+	if quantity.Sign() <= 0 {
+		return resource.Quantity{}, fmt.Errorf("%s must be > 0, got %q", field, value)
+	}
+	return quantity, nil
+}
+
+func ValidateNodeSelector(selector map[string]string) error {
+	keys := make([]string, 0, len(selector))
+	for key := range selector {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if errs := validation.IsQualifiedName(key); len(errs) != 0 {
+			return fmt.Errorf("nodeSelector key %q is invalid: %s", key, strings.Join(errs, ", "))
+		}
+		if errs := validation.IsValidLabelValue(selector[key]); len(errs) != 0 {
+			return fmt.Errorf("nodeSelector[%q] value %q is invalid: %s", key, selector[key], strings.Join(errs, ", "))
+		}
+	}
+	return nil
 }
 
 func NormalizeAndValidateWorkloadProfile(in WorkloadProfile) (WorkloadProfile, error) {
@@ -402,6 +506,11 @@ func (p ResolvedWorkloadProfile) RenderProfile(namespace, team, lane string) (Pr
 	if !containsOrGlobal(normalized.Applicability.Lanes, lane) {
 		return Profile{}, fmt.Errorf("profile %q does not apply to lane %q", normalized.Name, lane)
 	}
+	var hotVolume *HotVolume
+	if normalized.HotVolume != nil {
+		hot := *normalized.HotVolume
+		hotVolume = &hot
+	}
 	queue := normalized.DefaultLocalQueue
 	for _, ref := range normalized.LocalQueues {
 		if ref.Namespace == namespace {
@@ -414,6 +523,7 @@ func (p ResolvedWorkloadProfile) RenderProfile(namespace, team, lane string) (Pr
 		Lane:            lane,
 		Queue:           queue,
 		ExecutionTarget: normalized.ExecutionTarget,
+		NodeSelector:    maps.Clone(normalized.NodeSelector),
 		Topology: Topology{
 			Team:                      team,
 			Mode:                      normalized.Mode,
@@ -423,6 +533,7 @@ func (p ResolvedWorkloadProfile) RenderProfile(namespace, team, lane string) (Pr
 			DisableDefaultPriorities:  normalized.Priorities.DisableDefaultPriorities,
 		},
 		Resources: Resources{GPU: GPUContract{Count: int(normalized.GPUsPerWorker)}},
+		HotVolume: hotVolume,
 	}, nil
 }
 
@@ -555,6 +666,15 @@ func normalizeName(value string) string {
 	return strings.Trim(strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " ", "-"), ".")
 }
 
+func normalizeQuantity(value string) string {
+	value = strings.TrimSpace(value)
+	quantity, err := resource.ParseQuantity(value)
+	if err != nil {
+		return value
+	}
+	return quantity.String()
+}
+
 func normalizeLabel(value string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " ", "-")
 }
@@ -579,9 +699,14 @@ func containsOrGlobal(values []string, value string) bool {
 
 func (in *WorkloadProfile) DeepCopyInto(out *WorkloadProfile) {
 	*out = *in
+	out.NodeSelector = maps.Clone(in.NodeSelector)
 	out.Applicability.Teams = append([]string(nil), in.Applicability.Teams...)
 	out.Applicability.Lanes = append([]string(nil), in.Applicability.Lanes...)
 	out.Applicability.Namespaces = append([]string(nil), in.Applicability.Namespaces...)
+	if in.HotVolume != nil {
+		hot := *in.HotVolume
+		out.HotVolume = &hot
+	}
 }
 
 func (in *ResolvedWorkloadProfile) DeepCopyInto(out *ResolvedWorkloadProfile) {

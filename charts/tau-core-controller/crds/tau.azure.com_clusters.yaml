@@ -207,6 +207,23 @@ spec:
                       format: int32
                       minimum: 0
                       type: integer
+                    hotVolume:
+                      properties:
+                        defaultSize:
+                          minLength: 1
+                          type: string
+                        maxSize:
+                          minLength: 1
+                          type: string
+                        storageClassName:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                      required:
+                      - defaultSize
+                      - maxSize
+                      - storageClassName
+                      type: object
                     mode:
                       enum:
                       - fixed
@@ -215,6 +232,10 @@ spec:
                     name:
                       pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                       type: string
+                    nodeSelector:
+                      additionalProperties:
+                        type: string
+                      type: object
                     placement:
                       enum:
                       - unconstrained
@@ -528,6 +549,23 @@ spec:
                           format: int32
                           minimum: 0
                           type: integer
+                        hotVolume:
+                          properties:
+                            defaultSize:
+                              minLength: 1
+                              type: string
+                            maxSize:
+                              minLength: 1
+                              type: string
+                            storageClassName:
+                              maxLength: 253
+                              minLength: 1
+                              type: string
+                          required:
+                          - defaultSize
+                          - maxSize
+                          - storageClassName
+                          type: object
                         localQueues:
                           items:
                             properties:
@@ -555,6 +593,10 @@ spec:
                         name:
                           pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
                           type: string
+                        nodeSelector:
+                          additionalProperties:
+                            type: string
+                          type: object
                         placement:
                           enum:
                           - unconstrained

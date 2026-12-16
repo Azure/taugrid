@@ -14,9 +14,10 @@ supported GPU SKU. The GPU ResourceFlavor labels match the node-pool labels.
 - Terraform 1.9 or later
 - Approved Azure credentials usable by both the AzureRM and AzAPI providers
 - `tau`, `helm`, and `kubectl` on PATH. Install the matching released `tau`
-  binary for Linux or macOS with `install.sh`. On Windows amd64, download the
-  release `install.ps1`, run it, and add `%LOCALAPPDATA%\TauGrid\bin` to PATH;
-  alternatively pass the installed executable path to the verification script.
+  binary for macOS or Linux (amd64/arm64) with `install.sh`. On Windows amd64,
+  download the release `install.ps1`, run it, and add
+  `%LOCALAPPDATA%\TauGrid\bin` to PATH; alternatively pass the installed
+  executable path to the verification script.
 - PowerShell 7. Terraform uses it for local installation commands and the
   maintainer verification entry point on Windows, Linux, and macOS. Linux,
   WSL, and macOS deployments can instead set
@@ -71,10 +72,28 @@ offline or CI test suite.
 
 The script resolves `tau` for the active OS and, before it accesses Azure,
 requires `tau version --short` to be exactly `v<TauGridVersion>` (by default
-`v0.4.8`). It rejects development builds and stale CLIs because the CLI and
+`v0.4.11`). It rejects development builds and stale CLIs because the CLI and
 chart readiness contracts must match. Pass `-TauCommand` with an absolute path
 to a matching released binary when it is not on PATH; paths containing spaces
 are supported.
+
+For a source build (for example, to enable CGO macOS Keychain caching), check
+out the matching release tag and pass its version explicitly to the install
+target. Running `make install-tau-cli` without `VERSION` produces a `dev` build
+even from a release tag:
+
+```bash
+TAUGRID_VERSION=0.4.11
+git fetch origin "refs/tags/v${TAUGRID_VERSION}:refs/tags/v${TAUGRID_VERSION}"
+git switch --detach "v${TAUGRID_VERSION}"
+GOBIN="$HOME/.local/bin" make install-tau-cli VERSION="v${TAUGRID_VERSION}"
+export PATH="$HOME/.local/bin:$PATH"
+test "$(tau version --short)" = "v${TAUGRID_VERSION}"
+```
+
+Use the same version for the verifier's `-TauGridVersion` parameter. Do not
+bypass its exact-version check.
+
 It accepts the ADX SKU and capacity, plus the GPU VM SKU and its matching
 monitoring, class, and series metadata. The script queries the Azure Resource
 Manager ADX SKU catalog as an early validation; Azure service-side creation

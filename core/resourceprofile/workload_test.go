@@ -67,6 +67,8 @@ func TestValidateWorkloadProfileCrossFields(t *testing.T) {
 		{"duplicate applicability", func(p *WorkloadProfile) { p.Applicability.Teams = []string{"research", "research"} }, "duplicate"},
 		{"missing priority", func(p *WorkloadProfile) { p.Priorities.PodPriorityClassName = "" }, "required unless"},
 		{"disabled with priority", func(p *WorkloadProfile) { p.Priorities.DisableDefaultPriorities = true }, "cannot be combined"},
+		{"invalid selector key", func(p *WorkloadProfile) { p.NodeSelector = map[string]string{"bad key": "h200"} }, "nodeSelector"},
+		{"invalid selector value", func(p *WorkloadProfile) { p.NodeSelector = map[string]string{"tau.azure.com/site": "bad value"} }, "nodeSelector"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -218,6 +220,7 @@ func TestProfileSetSnapshotRoundTripAndVersionRejection(t *testing.T) {
 
 func TestResolvedWorkloadProfileRenderProfile(t *testing.T) {
 	resolved := testResolvedProfile("research-1gpu")
+	resolved.NodeSelector = map[string]string{"tau.azure.com/site": "nightly-site"}
 	render, err := resolved.RenderProfile("alpha", "research", "training")
 	if err != nil {
 		t.Fatalf("RenderProfile() error = %v", err)
@@ -230,6 +233,18 @@ func TestResolvedWorkloadProfileRenderProfile(t *testing.T) {
 	if render.Topology.WorkloadPriorityClassName != "tau-default" || render.Topology.PodPriorityClassName != "tau-default" {
 		t.Fatalf("render priorities = %#v", render.Topology)
 	}
+	if render.NodeSelector["tau.azure.com/site"] != "nightly-site" {
+		t.Fatalf("render node selector = %v", render.NodeSelector)
+	}
+	render.NodeSelector["tau.azure.com/site"] = "changed"
+	var copied WorkloadProfile
+	resolved.WorkloadProfile.DeepCopyInto(&copied)
+	copied.NodeSelector["tau.azure.com/site"] = "copied"
+	normalized := NormalizeWorkloadProfile(resolved.WorkloadProfile)
+	normalized.NodeSelector["tau.azure.com/site"] = "normalized"
+	if resolved.NodeSelector["tau.azure.com/site"] != "nightly-site" {
+		t.Fatal("rendering, normalization or deepcopy shared the profile node selector")
+	}
 	clusterQueue, err := resolved.ClusterQueueFor("alpha", render.Queue)
 	if err != nil || clusterQueue != "gpu-cq" {
 		t.Fatalf("ClusterQueueFor() = %q, %v", clusterQueue, err)
@@ -237,6 +252,54 @@ func TestResolvedWorkloadProfileRenderProfile(t *testing.T) {
 	resolved.ClusterQueues = append(resolved.ClusterQueues, "other-cq")
 	if _, err := resolved.ClusterQueueFor("other", render.Queue); err == nil {
 		t.Fatal("ClusterQueueFor() accepted an unobserved namespace binding")
+	}
+}
+
+func TestRenderProfileCarriesHotVolume(t *testing.T) {
+	resolved := testResolvedProfile("research-1gpu")
+	render, err := resolved.RenderProfile("alpha", "research", "training")
+	if err != nil || render.HotVolume != nil {
+		t.Fatalf("RenderProfile() hotVolume = %#v, %v; want nil", render.HotVolume, err)
+	}
+	resolved.HotVolume = &HotVolume{StorageClassName: "tau-hot", DefaultSize: "1Ti", MaxSize: "2Ti"}
+	render, err = resolved.RenderProfile("alpha", "research", "training")
+	if err != nil {
+		t.Fatalf("RenderProfile() error = %v", err)
+	}
+	if render.HotVolume == nil || *render.HotVolume != *resolved.HotVolume {
+		t.Fatalf("RenderProfile() hotVolume = %#v, want %#v", render.HotVolume, resolved.HotVolume)
+	}
+	render.HotVolume.MaxSize = "4Ti"
+	if resolved.HotVolume.MaxSize != "2Ti" {
+		t.Fatal("RenderProfile() shared the hotVolume pointer")
+	}
+}
+
+func TestHotVolumeClaimSize(t *testing.T) {
+	hot := HotVolume{StorageClassName: "tau-hot", DefaultSize: "1Ti", MaxSize: "2Ti"}
+	tests := []struct {
+		requested string
+		want      string
+		wantErr   string
+	}{
+		{requested: "", want: "1Ti"},
+		{requested: "500Gi", want: "500Gi"},
+		{requested: "2048Gi", want: "2048Gi"},
+		{requested: "3Ti", wantErr: "exceeds the profile's hotVolume.maxSize 2Ti"},
+		{requested: "lots", wantErr: "not a valid Kubernetes resource quantity"},
+		{requested: "0", wantErr: "must be > 0"},
+	}
+	for _, tt := range tests {
+		got, err := hot.ClaimSize(tt.requested)
+		if tt.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ClaimSize(%q) error = %v, want containing %q", tt.requested, err, tt.wantErr)
+			}
+			continue
+		}
+		if err != nil || got != tt.want {
+			t.Fatalf("ClaimSize(%q) = %q, %v; want %q", tt.requested, got, err, tt.want)
+		}
 	}
 }
 
@@ -273,5 +336,89 @@ func testResolvedProfile(name string) ResolvedWorkloadProfile {
 		Topologies:              []string{"default"},
 		WorkloadPriorityClasses: []string{"tau-default"},
 		PodPriorityClasses:      []string{"tau-default"},
+	}
+}
+
+func TestWorkloadProfileHotVolume(t *testing.T) {
+	p := testWorkloadProfile()
+	p.HotVolume = &HotVolume{StorageClassName: " Tau-Hot ", DefaultSize: " 1024Gi ", MaxSize: "2Ti"}
+	got, err := NormalizeAndValidateWorkloadProfile(p)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidateWorkloadProfile() error = %v", err)
+	}
+	want := HotVolume{StorageClassName: "tau-hot", DefaultSize: "1Ti", MaxSize: "2Ti"}
+	if got.HotVolume == nil || *got.HotVolume != want {
+		t.Fatalf("hotVolume = %#v, want %#v", got.HotVolume, want)
+	}
+	if p.HotVolume.StorageClassName != " Tau-Hot " {
+		t.Fatalf("normalization mutated input: %#v", p.HotVolume)
+	}
+
+	var copied WorkloadProfile
+	got.DeepCopyInto(&copied)
+	copied.HotVolume.MaxSize = "4Ti"
+	if got.HotVolume.MaxSize != "2Ti" {
+		t.Fatal("DeepCopyInto shared the hotVolume pointer")
+	}
+
+	valid := got
+	tests := []struct {
+		name    string
+		mutate  func(*HotVolume)
+		wantErr string
+	}{
+		{"missing storage class", func(h *HotVolume) { h.StorageClassName = "" }, "storageClassName"},
+		{"invalid storage class", func(h *HotVolume) { h.StorageClassName = "tau..hot" }, "storageClassName"},
+		{"missing default", func(h *HotVolume) { h.DefaultSize = "" }, "defaultSize is required"},
+		{"invalid default", func(h *HotVolume) { h.DefaultSize = "lots" }, "defaultSize"},
+		{"zero max", func(h *HotVolume) { h.MaxSize = "0" }, "maxSize must be > 0"},
+		{"negative default", func(h *HotVolume) { h.DefaultSize = "-1Gi" }, "defaultSize must be > 0"},
+		{"default above max", func(h *HotVolume) { h.DefaultSize = "3Ti" }, "must not exceed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := valid
+			hot := *valid.HotVolume
+			tt.mutate(&hot)
+			p.HotVolume = &hot
+			if err := ValidateWorkloadProfile(p); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ValidateWorkloadProfile() error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	remote := valid
+	remote.ExecutionTarget = ExecutionTargetMultiKueue
+	if err := ValidateWorkloadProfile(remote); err == nil || !strings.Contains(err.Error(), "not supported with executionTarget") {
+		t.Fatalf("ValidateWorkloadProfile() error = %v, want multiKueue rejection", err)
+	}
+
+	unnormalized := valid
+	unnormalized.HotVolume = &HotVolume{StorageClassName: "tau-hot", DefaultSize: "1024Gi", MaxSize: "2Ti"}
+	if err := ValidateWorkloadProfile(unnormalized); err == nil {
+		t.Fatal("ValidateWorkloadProfile() accepted a non-canonical size")
+	}
+}
+
+func TestProfileSetHashOmitsUnsetHotVolume(t *testing.T) {
+	profile := testResolvedProfile("research-1gpu")
+	encoded, err := json.Marshal(profile.WorkloadProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "hotVolume") {
+		t.Fatalf("unset hotVolume serialized: %s", encoded)
+	}
+	before, err := ProfileSetHash([]ResolvedWorkloadProfile{profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.HotVolume = &HotVolume{StorageClassName: "tau-hot", DefaultSize: "1Ti", MaxSize: "2Ti"}
+	after, err := ProfileSetHash([]ResolvedWorkloadProfile{profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == after {
+		t.Fatal("hash did not change when hotVolume was set")
 	}
 }

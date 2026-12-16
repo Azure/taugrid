@@ -222,6 +222,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		EnvSecrets:              envSecrets,
 		RedactSecrets:           o.dryRun == "client",
 		SecurityMode:            o.securityMode,
+		ShmSize:                 o.shmSize,
 		RDMA:                    runconfig.NormalizeRDMA(o.rdma),
 		Profile:                 profileOptions,
 		NodeSelector:            nodeSelector,
@@ -231,6 +232,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		CheckpointArtifact:      o.checkpointArtifact,
 		HotSize:                 o.hotSize,
 		TTLSecondsAfterFinished: o.ttlSecondsAfterFinished,
+		TTLExplicit:             o.ttlExplicit,
 		Annotations:             annotations,
 	}
 	topoWarnings, err := topo.applyWithChangedAndWorkspaceQueue(&opts, func(flag string) bool {
@@ -363,6 +365,9 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	}
 	warnings = append(warnings, autoWarnings...)
 	if o.dryRun != "client" {
+		if err := validateRenderedPodPreemptionPolicy(ctx, kube.New(kubeContext), manifest, o.podPreemptionPolicy); err != nil {
+			return err
+		}
 		manifest, err = prepareGeneratedQueueTopology(
 			ctx,
 			kube.New(kubeContext),
@@ -462,6 +467,7 @@ func resolvedRunTopologyFlags(o runPlacement) topologyFlags {
 		priorityTier:             o.priorityTier,
 		workloadPriorityClass:    o.workloadPriorityClass,
 		podPriorityClass:         o.podPriorityClass,
+		podPreemptionPolicy:      o.podPreemptionPolicy,
 		disableDefaultPriorities: o.disableDefaultPriorities,
 	}
 }

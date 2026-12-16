@@ -34,6 +34,8 @@ const (
 	c10dPort = 29500
 
 	HeadlessSuffix = "-headless"
+
+	HotVolumeTTLSecondsAfterFinished int64 = 600
 )
 
 type Options struct {
@@ -55,6 +57,7 @@ type Options struct {
 	Source     *runconfig.Source
 
 	WorkingDir string
+	ShmSize    string
 
 	ScriptArgs []string
 
@@ -79,6 +82,8 @@ type Options struct {
 	ActiveDeadlineSeconds int64
 
 	TTLSecondsAfterFinished int64
+
+	TTLExplicit bool
 
 	PVCMount string
 
@@ -119,14 +124,17 @@ type Options struct {
 	PriorityTier                    string
 	WorkloadPriorityClassName       string
 	PodPriorityClassName            string
+	PodPreemptionPolicy             string
 	DisableKueueTopologyAnnotations bool
 	DisableDefaultPriorities        bool
 }
 
 type Volume struct {
-	Name      string
-	PVC       string
-	SizeLimit string
+	Name             string
+	PVC              string
+	SizeLimit        string
+	StorageClassName string
+	ClaimSize        string
 }
 
 type VolumeMount struct {
@@ -179,6 +187,7 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 		PriorityTier:                    o.PriorityTier,
 		WorkloadPriorityClassName:       o.WorkloadPriorityClassName,
 		PodPriorityClassName:            o.PodPriorityClassName,
+		PodPreemptionPolicy:             o.PodPreemptionPolicy,
 		DisableKueueTopologyAnnotations: o.DisableKueueTopologyAnnotations,
 		DisableDefaultPriorities:        o.DisableDefaultPriorities,
 	}
@@ -190,7 +199,11 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 		return nil, err
 	}
 
-	storagePlan, err := buildStoragePlan(o)
+	hot, err := hotVolume(p, o)
+	if err != nil {
+		return nil, err
+	}
+	storagePlan, err := buildStoragePlan(o, hot)
 	if err != nil {
 		return nil, err
 	}
@@ -202,9 +215,14 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 	}
 	if storagePlan.HasDurableData {
 		env = mergeEnv(storage.RuntimeEnv(), env)
-		cmd = wrapCommandWithStoragePreflight(cmd)
-	} else if o.HotSize != "" {
+	} else if o.HotSize != "" || hot.StorageClassName != "" {
 		env = mergeEnv(map[string]string{"TAU_HOT_DIR": storage.HotRoot}, env)
+	}
+	if storagePlan.hasHotClaim() {
+		env = mergeEnv(env, map[string]string{storage.HotRequireLocalEnv: "1"})
+	}
+	if storagePlan.HasDurableData || storagePlan.hasHotClaim() {
+		cmd = wrapCommandWithStoragePreflight(cmd)
 	}
 
 	if o.profileOptions().Mode != "" {
@@ -315,6 +333,9 @@ func (o Options) validate() error {
 		return err
 	}
 	if err := runconfig.ValidateContainerWorkingDir(o.WorkingDir); err != nil {
+		return err
+	}
+	if err := runconfig.ValidateShmSize(o.ShmSize); err != nil {
 		return err
 	}
 	if o.Source != nil && o.WorkingDir != "" {
@@ -676,6 +697,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	if topologyPlan.PodPriorityClassName != "" {
 		pod["priorityClassName"] = topologyPlan.PodPriorityClassName
 	}
+	if topologyPlan.PodPreemptionPolicy != "" {
+		pod["preemptionPolicy"] = topologyPlan.PodPreemptionPolicy
+	}
 	if o.ClearNodeSelector {
 		delete(pod, "nodeSelector")
 	}
@@ -687,7 +711,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 			}
 		}
 		for k, v := range topologyPlan.NodeSelector {
-			if k != "" && v != "" {
+			if k != "" {
 				selector[k] = v
 			}
 		}
@@ -758,6 +782,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		resources["limits"] = p.Resources.Limits
 	}
 	applyContainerResourceOverrides(resources, o)
+	if gpu.Count == 0 && !hasCPUOrMemory(resources) {
+		return nil, errors.New("CPU-only jobs must set compute.cpu_request or compute.memory_request; Kueue cannot admit a pod without resource requests")
+	}
 	profile.AddGPUResources(resources, gpu.Count)
 	if o.Launcher == "torchrun" && o.Nodes > 1 {
 		addIntegerResource(resources, workloadmeta.ResourceTorchrunHostSlot, 1)
@@ -765,6 +792,7 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	if len(resources) > 0 {
 		container["resources"] = resources
 	}
+	hotClaim := false
 	if len(storagePlan.Volumes) > 0 {
 		volumes := make([]any, 0, len(storagePlan.Volumes))
 		for _, v := range storagePlan.Volumes {
@@ -775,6 +803,12 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 						"claimName": v.PVC,
 					},
 				})
+				continue
+			}
+			if v.StorageClassName != "" {
+				volumes = append(volumes, storage.EphemeralVolume(v.Name, v.StorageClassName, v.ClaimSize))
+				storage.ApplyEphemeralFSGroup(pod)
+				hotClaim = true
 				continue
 			}
 			emptyDir := map[string]any{}
@@ -804,10 +838,13 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		container["workingDir"] = storage.DurableRoot
 	}
 
-	if o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1) && !hasVolume(pod, "dshm") {
-		shmSize := "16Gi"
+	if (o.ShmSize != "" || gpu.Count > 1 || (o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1))) && !hasVolume(pod, "dshm") && !hasMountPath(container, "/dev/shm") {
+		shmSize := runconfig.DefaultShmSize
 		if o.RDMA.Enabled {
 			shmSize = runconfig.DefaultRDMAShmSize
+		}
+		if o.ShmSize != "" {
+			shmSize = o.ShmSize
 		}
 		shmVol := map[string]any{
 			"name":     "dshm",
@@ -915,6 +952,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 	}
 	if o.TTLSecondsAfterFinished > 0 {
 		jobSpec["ttlSecondsAfterFinished"] = o.TTLSecondsAfterFinished
+	}
+	if hotClaim && !o.TTLExplicit {
+		jobSpec["ttlSecondsAfterFinished"] = HotVolumeTTLSecondsAfterFinished
 	}
 	if o.Nodes > 1 {
 		jobSpec["completionMode"] = "Indexed"
@@ -1117,6 +1157,16 @@ func applyContainerResourceOverrides(resources map[string]any, o Options) {
 	}
 }
 
+func hasCPUOrMemory(resources map[string]any) bool {
+	for _, key := range []string{"requests", "limits"} {
+		values := copyResourceQuantities(resources[key])
+		if values["cpu"] != nil || values["memory"] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func addIntegerResource(resources map[string]any, name string, value int) {
 	for _, key := range []string{"requests", "limits"} {
 		values := copyResourceQuantities(resources[key])
@@ -1152,7 +1202,18 @@ func copyResourceQuantities(existing any) map[string]any {
 	return out
 }
 
-func buildStoragePlan(o Options) (storagePlan, error) {
+func hotVolume(p profile.Profile, o Options) (Volume, error) {
+	if p.HotVolume == nil {
+		return Volume{Name: "tau-hot", SizeLimit: o.HotSize}, nil
+	}
+	size, err := p.HotVolume.ClaimSize(o.HotSize)
+	if err != nil {
+		return Volume{}, err
+	}
+	return Volume{Name: "tau-hot", StorageClassName: p.HotVolume.StorageClassName, ClaimSize: size}, nil
+}
+
+func buildStoragePlan(o Options, hot Volume) (storagePlan, error) {
 	var plan storagePlan
 	if o.PVCMount != "" {
 		plan.removeMountPath(storage.DurableRoot)
@@ -1186,9 +1247,9 @@ func buildStoragePlan(o Options) (storagePlan, error) {
 	if o.HotSize != "" && plan.hasMountPath(storage.HotRoot) {
 		return storagePlan{}, fmt.Errorf("storage.hot_size sizes the Tau-managed %s volume; remove the custom mount at %s", storage.HotRoot, storage.HotRoot)
 	}
-	if (plan.HasDurableData || o.HotSize != "") && !plan.hasMountPath(storage.HotRoot) {
+	if (plan.HasDurableData || o.HotSize != "" || hot.StorageClassName != "") && !plan.hasMountPath(storage.HotRoot) {
 		if err := plan.addVolumeMount(
-			Volume{Name: "tau-hot", SizeLimit: o.HotSize},
+			hot,
 			VolumeMount{Name: "tau-hot", MountPath: storage.HotRoot},
 		); err != nil {
 			return storagePlan{}, err
@@ -1256,6 +1317,15 @@ func (p *storagePlan) validateReferences() error {
 		}
 	}
 	return nil
+}
+
+func (p *storagePlan) hasHotClaim() bool {
+	for _, v := range p.Volumes {
+		if v.PVC == "" && v.StorageClassName != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *storagePlan) hasVolumeName(name string) bool {
@@ -1619,6 +1689,22 @@ func hasVolume(pod map[string]any, name string) bool {
 	for _, v := range vols {
 		if m, ok := v.(map[string]any); ok && m["name"] == name {
 			return true
+		}
+	}
+	return false
+}
+
+func hasMountPath(container map[string]any, mountPath string) bool {
+	mounts, ok := container["volumeMounts"].([]any)
+	if !ok {
+		return false
+	}
+	want := path.Clean(mountPath)
+	for _, item := range mounts {
+		if m, ok := item.(map[string]any); ok {
+			if p, ok := m["mountPath"].(string); ok && path.Clean(p) == want {
+				return true
+			}
 		}
 	}
 	return false

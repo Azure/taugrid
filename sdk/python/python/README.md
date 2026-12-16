@@ -213,8 +213,8 @@ Pinned installs and troubleshooting:
 
 Public API: `tau.train`, `tau.eval`, `tau.serve`, `tau.config`,
 `tau.secret_from_env`, `tau.secret_from_file`, `tau.secret_ref`,
-`tau.pvc_mount`, `tau.dataset_file_reference`,
-`tau.read_jsonl_objects`, `tau.load_staged_module`,
+`tau.pvc_mount`, `tau.dataset_file_reference`, `tau.datasets.stage`,
+`tau.datasets.timed`, `tau.read_jsonl_objects`, `tau.load_staged_module`,
 `tau.load_staged_function`, `tau.call_staged_function`, `tau.stellar`.
 
 ## Dataset and staged-script helpers
@@ -355,6 +355,93 @@ Logging is local-first and needs no CLI at all. Only `sync=True` shells out, and
 it uses the `taugrid-portal` binary — Stellar ships separately from `tau`.
 Install it with `make install-taugrid-portal`, or point at one explicitly with
 `TAUGRID_PORTAL_BINARY=/path/to/taugrid-portal` (or `stellar.init(tau_binary=...)`).
+
+### Data-loading wait
+
+Wrap a training loop's data iterable in `tau.datasets.timed` to record how long
+each step waits for its next batch:
+
+```python
+from tau import datasets, stellar
+
+stellar.init(project="nanogpt", run="baseline")
+for epoch in range(epochs):
+    offset = epoch * len(loader)
+    with datasets.timed(loader, start_step=offset) as batches:
+        for step, batch in enumerate(batches, start=offset):
+            stellar.log({"train/loss": train_step(batch)}, step=step)
+stellar.finish()
+```
+
+Each item is one step. The wrapper logs `data/wait_seconds` (time blocked
+fetching the batch) and `data/step_seconds` (time from requesting this batch to
+requesting the next, so it includes the wait). The last step of each pass also
+logs `data/epoch_wait_seconds` and `data/epoch_seconds`. `name="val_data"`
+changes the `data/` prefix, `start_step` sets the first step number, and
+`log=callable` sends `(metrics, step)` somewhere other than the active run.
+Without `log` or an active `stellar.init(...)` run, items pass through
+untimed. A row is written when the next batch arrives. The last row is written
+when the iterable is exhausted or the iterator is closed. Closing also closes
+the source iterator if it has a `close()` method, so loader workers, open files,
+and streaming generators are released on an early exit, with or without an
+active run. A `for` loop that breaks early does not close the iterator, so use
+`with datasets.timed(...)` as above or call `close()` on the returned iterator
+after the loop.
+
+The wait covers everything the iterable does to produce a batch, such as
+reading, decoding, collation, and device transfer, so it is batch-preparation
+time rather than storage time alone. In distributed training, each rank times
+only its own iterator.
+
+### Staging datasets to the hot volume
+
+`tau.datasets.stage` copies a dataset's files onto the pod's local hot volume
+before training reads them. It consumes the environment printed by
+`tau data dataset ref NAME@VERSION -o env`: comma-separated
+`${PREFIX}_URIS` and `${PREFIX}_SHA256S` (`--env-prefix`, default
+`FINEWEB_DATASET`).
+
+```python
+from tau import datasets, stellar
+
+stellar.init(project="nanogpt", run="baseline")
+root = datasets.stage("fineweb-edu-sample-10bt@v1", env_prefix="FINEWEB_DATASET")
+shards = sorted(root.rglob("*.bin"))
+```
+
+Files land in `$TAU_DATASETS_DIR/<name>/<version>`, falling back to
+`$TAU_HOT_DIR/datasets` and then `/mnt/datasets`, and keep their paths relative
+to the sources' common directory. `dest=` picks another directory. The ref only
+names the directory; it is not resolved against the dataset registry. Pass
+`uris=[...]` and `sha256s=[...]` instead of the environment to stage an explicit
+list, and `sizes=[...]` when byte counts are known. Sources can be `file://`,
+`https://`, or `http://` URIs or local paths.
+
+Up to `max_workers` files (default 8) download in parallel, and transient
+network errors are retried `retries` times (default 3) with backoff. A response
+that ends before its `Content-Length` counts as one of those errors. Each file
+is written under a temporary name, hashed while it streams, and renamed into
+place only when its SHA-256 matches, so an interrupted or corrupt download never
+appears under its final name. Files already present with the right hash are
+kept without reading the source. When sizes are known from `sizes=`, local
+sources, or `Content-Length`, free space is checked before writing; a full or
+over-quota volume raises `tau.datasets.StageError` naming `storage.hot_size`,
+the `tau.yaml` field that sizes the hot volume. A hash mismatch also raises
+`StageError` and names the file.
+
+With the default `per="node"`, processes staging into the same directory take
+turns holding a file lock on it, so each node fetches each file once. The first
+process stages the files and writes a completion marker that records each
+file's size, modification time, and inode. Later processes accept the marker
+only when every file still matches it, without rehashing. Otherwise they stage
+the files themselves, so files that were deleted or changed, or that a failed
+process never finished, are staged again. A process waits up to `timeout`
+seconds (default 3600) for the lock and then raises `StageError`. The lock is
+released when its holder exits, even after a crash. `per="none"` stages in
+every calling process without coordination. Each call logs `data/stage_seconds`
+(including any wait for the lock), `data/stage_bytes` (bytes it downloaded),
+and `data/stage_skipped_bytes` (bytes already present) to the active Stellar
+run, or to `log=callable`.
 
 ### PyTorch Lightning migration from W&B
 
