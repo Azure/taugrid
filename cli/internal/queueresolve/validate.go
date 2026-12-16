@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/Azure/taugrid/core/kueueapi"
 	"github.com/Azure/taugrid/core/topology"
 )
@@ -35,6 +37,7 @@ type ValidationOptions struct {
 	PodTolerations          [][]kueueapi.Toleration
 	GPUCount                int
 	CPURequest              bool
+	CPURequestQuantity      resource.Quantity
 	GPUResourceName         string
 }
 
@@ -63,6 +66,7 @@ type validationTarget struct {
 	PodTolerations          [][]kueueapi.Toleration
 	GPUCount                int
 	CPURequest              bool
+	CPURequestQuantity      resource.Quantity
 	GPUResourceName         string
 }
 
@@ -296,7 +300,8 @@ func (o ValidationOptions) resolve() validationTarget {
 		NodeSelector:            o.NodeSelector,
 		PodTolerations:          o.PodTolerations,
 		GPUCount:                o.GPUCount,
-		CPURequest:              o.CPURequest,
+		CPURequest:              o.CPURequest || o.CPURequestQuantity.Sign() > 0,
+		CPURequestQuantity:      o.CPURequestQuantity.DeepCopy(),
 		GPUResourceName:         strings.TrimSpace(o.GPUResourceName),
 	}
 	if target.Namespace == "" {
@@ -632,14 +637,16 @@ func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueap
 	if !target.CPURequest || target.GPUCount > 0 || !target.TopologyRequest {
 		return nil
 	}
-	flavorNames := resourceFlavorNames(cq, "cpu")
-	if target.ResourceFlavor != "" {
-		flavorNames = []string{target.ResourceFlavor}
-	}
-	if len(flavorNames) == 0 {
+	flavorNames, hasCPUResource := compatibleCPUFlavorNames(cq, target.ResourceFlavor, target.CPURequestQuantity)
+	if !hasCPUResource && target.ResourceFlavor == "" {
 		return nil
 	}
-	var topologyFlavors []string
+	if len(flavorNames) == 0 {
+		return fmt.Errorf(
+			"CPU workload sets policy.topology, but no CPU ResourceFlavor in ClusterQueue %q has enough CPU capacity to support TopologyAwareScheduling; use a topology-capable CPU flavor with sufficient quota or omit independent/unconstrained topology for this queue",
+			target.ClusterQueue,
+		)
+	}
 	var unreadable []string
 	for _, name := range flavorNames {
 		rf, err := getResourceFlavor(ctx, r, name)
@@ -654,7 +661,7 @@ func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueap
 			continue
 		}
 		if strings.TrimSpace(rf.Spec.TopologyName) != "" {
-			topologyFlavors = append(topologyFlavors, name)
+			return nil
 		}
 	}
 	if len(unreadable) > 0 {
@@ -664,26 +671,35 @@ func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueap
 			strings.Join(unreadable, ", "),
 		)
 	}
-	if len(topologyFlavors) > 0 {
-		return nil
-	}
 	return fmt.Errorf(
 		"CPU workload sets policy.topology, but compatible CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
 		target.ClusterQueue,
 	)
 }
 
-func resourceFlavorNames(cq kueueapi.ClusterQueue, resourceName string) []string {
+func compatibleCPUFlavorNames(cq kueueapi.ClusterQueue, pinnedFlavor string, requested resource.Quantity) ([]string, bool) {
+	inCohort := cq.Cohort() != ""
 	seen := map[string]bool{}
 	var names []string
+	hasCPUResource := false
+	pinnedHasCPUResource := false
 	for _, group := range cq.Spec.ResourceGroups {
 		for _, flavor := range group.Flavors {
+			if pinnedFlavor != "" && flavor.Name != pinnedFlavor {
+				continue
+			}
 			if seen[flavor.Name] {
 				continue
 			}
-			for _, resource := range flavor.Resources {
-				if resource.Name != resourceName ||
-					resource.NominalQuota.Int64()+resource.BorrowingLimit.Int64() <= 0 {
+			for _, res := range flavor.Resources {
+				if res.Name != "cpu" {
+					continue
+				}
+				hasCPUResource = true
+				if pinnedFlavor != "" {
+					pinnedHasCPUResource = true
+				}
+				if !flavorResourceFitsRequest(inCohort, res.NominalQuota, res.BorrowingLimit, requested) {
 					continue
 				}
 				seen[flavor.Name] = true
@@ -692,8 +708,28 @@ func resourceFlavorNames(cq kueueapi.ClusterQueue, resourceName string) []string
 			}
 		}
 	}
+	if pinnedFlavor != "" && !pinnedHasCPUResource {
+		return []string{pinnedFlavor}, hasCPUResource
+	}
 	sort.Strings(names)
-	return names
+	return names, hasCPUResource
+}
+
+func flavorResourceFitsRequest(inCohort bool, nominalQuota, borrowingLimit kueueapi.Quantity, requested resource.Quantity) bool {
+	if inCohort && !borrowingLimit.IsSet() {
+		return true
+	}
+	ceiling, _ := nominalQuota.Parse()
+	if borrowing, ok := borrowingLimit.Parse(); ok {
+		ceiling.Add(borrowing)
+	}
+	if ceiling.Sign() <= 0 {
+		return false
+	}
+	if requested.Sign() > 0 && ceiling.Cmp(requested) < 0 {
+		return false
+	}
+	return true
 }
 
 func compatibleGPUFlavorNames(cq kueueapi.ClusterQueue, target validationTarget) []string {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/Azure/taugrid/core/kueueapi"
 	"github.com/Azure/taugrid/core/topology"
 )
@@ -664,6 +666,255 @@ func TestValidateSelectionFiltersCPUTopologyFlavorsByPodConstraints(t *testing.T
 		}},
 	}); err != nil {
 		t.Fatalf("expected compatible TAS flavor to be accepted, got %v", err)
+	}
+}
+
+func TestValidateSelectionAcceptsVerifiedCPUTASMatchDespitePartialForbidden(t *testing.T) {
+	forbiddenErr := errors.New("Error from server (Forbidden): resourceflavors.kueue.x-k8s.io is forbidden")
+
+	t.Run("readable match after forbidden flavor", func(t *testing.T) {
+		runner := &validationFakeRunner{
+			outputs: map[string]string{
+				validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): localQueueObject("cpu-queue", "cpu-cq", nil),
+				validationKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"): `{
+					"metadata":{"name":"cpu-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"a-restricted","resources":[{"name":"cpu","nominalQuota":"100"}]},
+						{"name":"b-cpu-tas","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]}
+				}`,
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "b-cpu-tas", "-o", "json"): resourceFlavorObject("b-cpu-tas", "", "default-node-topology", ""),
+			},
+			errors: map[string]error{
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "a-restricted", "-o", "json"): forbiddenErr,
+			},
+		}
+		if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+			Namespace:          "workspace",
+			QueueName:          "cpu-queue",
+			TopologyRequest:    true,
+			CPURequest:         true,
+			CPURequestQuantity: resource.MustParse("1"),
+		}); err != nil {
+			t.Fatalf("expected verified TAS match to succeed despite partial Forbidden, got %v", err)
+		}
+	})
+
+	t.Run("readable match before forbidden flavor", func(t *testing.T) {
+		runner := &validationFakeRunner{
+			outputs: map[string]string{
+				validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): localQueueObject("cpu-queue", "cpu-cq", nil),
+				validationKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"): `{
+					"metadata":{"name":"cpu-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"a-cpu-tas","resources":[{"name":"cpu","nominalQuota":"100"}]},
+						{"name":"b-restricted","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]}
+				}`,
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "a-cpu-tas", "-o", "json"): resourceFlavorObject("a-cpu-tas", "", "default-node-topology", ""),
+			},
+			errors: map[string]error{
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "b-restricted", "-o", "json"): forbiddenErr,
+			},
+		}
+		if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+			Namespace:          "workspace",
+			QueueName:          "cpu-queue",
+			TopologyRequest:    true,
+			CPURequest:         true,
+			CPURequestQuantity: resource.MustParse("1"),
+		}); err != nil {
+			t.Fatalf("expected verified TAS match to succeed despite partial Forbidden, got %v", err)
+		}
+	})
+
+	t.Run("reports read error when readable flavor does not match", func(t *testing.T) {
+		runner := &validationFakeRunner{
+			outputs: map[string]string{
+				validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): localQueueObject("cpu-queue", "cpu-cq", nil),
+				validationKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"): `{
+					"metadata":{"name":"cpu-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"a-restricted","resources":[{"name":"cpu","nominalQuota":"100"}]},
+						{"name":"b-cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]}
+				}`,
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "b-cpu-plain", "-o", "json"): resourceFlavorObject("b-cpu-plain", "", "", ""),
+			},
+			errors: map[string]error{
+				validationKey("get", "resourceflavor.kueue.x-k8s.io", "a-restricted", "-o", "json"): forbiddenErr,
+			},
+		}
+		_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+			Namespace:          "workspace",
+			QueueName:          "cpu-queue",
+			TopologyRequest:    true,
+			CPURequest:         true,
+			CPURequestQuantity: resource.MustParse("1"),
+		})
+		if err == nil || !strings.Contains(err.Error(), "Forbidden") || !strings.Contains(err.Error(), "grant read access to ResourceFlavors") {
+			t.Fatalf("expected read error when no TAS match could be verified, got %v", err)
+		}
+	})
+}
+
+func TestValidateSelectionCPUTopologyQuotaCeilings(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clusterQueue string
+		requested    string
+		wantErr      bool
+	}{
+		{
+			name: "cohort zero nominal with omitted borrowingLimit accepts TAS flavor",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{
+					"cohortName":"shared",
+					"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"0"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]
+				}
+			}`,
+			requested: "2",
+			wantErr:   false,
+		},
+		{
+			name: "v1beta1 cohort zero nominal with omitted borrowingLimit accepts TAS flavor",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{
+					"cohort":"shared",
+					"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"0"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]
+				}
+			}`,
+			requested: "2",
+			wantErr:   false,
+		},
+		{
+			name: "cohort zero nominal with zero borrowingLimit rejects TAS flavor",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{
+					"cohortName":"shared",
+					"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"0","borrowingLimit":"0"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]
+				}
+			}`,
+			requested: "500m",
+			wantErr:   true,
+		},
+		{
+			name: "cohort bounded fractional ceiling accepts fitting request",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{
+					"cohortName":"shared",
+					"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"500m","borrowingLimit":"1"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]
+				}
+			}`,
+			requested: "1500m",
+			wantErr:   false,
+		},
+		{
+			name: "cohort bounded fractional ceiling rejects exceeding request",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{
+					"cohortName":"shared",
+					"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"500m","borrowingLimit":"1"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+					]}]
+				}
+			}`,
+			requested: "1600m",
+			wantErr:   true,
+		},
+		{
+			name: "standalone TAS flavor capped at 1 CPU accepts 1 CPU pod",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"1"}]}
+				]}]}
+			}`,
+			requested: "1",
+			wantErr:   false,
+		},
+		{
+			name: "standalone TAS flavor capped at 1 CPU rejects 2 CPU pod",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"1"}]}
+				]}]}
+			}`,
+			requested: "2",
+			wantErr:   true,
+		},
+		{
+			name: "standalone fractional 500m TAS flavor accepts 500m pod",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"500m"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+				]}]}
+			}`,
+			requested: "500m",
+			wantErr:   false,
+		},
+		{
+			name: "standalone fractional 500m TAS flavor rejects 750m pod",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"500m"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"100"}]}
+				]}]}
+			}`,
+			requested: "750m",
+			wantErr:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &validationFakeRunner{
+				outputs: map[string]string{
+					validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): localQueueObject("cpu-queue", "cpu-cq", nil),
+					validationKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"):                     tc.clusterQueue,
+					validationKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-tas", "-o", "json"):                  resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+					validationKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"):                resourceFlavorObject("cpu-plain", "", "", ""),
+				},
+				errors: map[string]error{},
+			}
+			_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+				Namespace:          "workspace",
+				QueueName:          "cpu-queue",
+				TopologyRequest:    true,
+				CPURequest:         true,
+				CPURequestQuantity: resource.MustParse(tc.requested),
+			})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "CPU workload sets policy.topology") ||
+					!strings.Contains(err.Error(), "TopologyAwareScheduling") {
+					t.Fatalf("expected CPU topology rejection, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected CPU topology validation to pass, got %v", err)
+			}
+		})
 	}
 }
 

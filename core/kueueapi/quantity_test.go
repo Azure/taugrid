@@ -62,6 +62,46 @@ func TestQuantityUnmarshalJSON_Number(t *testing.T) {
 	}
 }
 
+func TestQuantityIsSetAndParse(t *testing.T) {
+	type wrapper struct {
+		BorrowingLimit Quantity `json:"borrowingLimit"`
+	}
+	for _, tc := range []struct {
+		name      string
+		rawJSON   string
+		wantSet   bool
+		wantOK    bool
+		wantMilli int64
+	}{
+		{name: "omitted", rawJSON: `{}`, wantSet: false, wantOK: false},
+		{name: "null", rawJSON: `{"borrowingLimit":null}`, wantSet: false, wantOK: false},
+		{name: "empty string", rawJSON: `{"borrowingLimit":""}`, wantSet: false, wantOK: false},
+		{name: "zero string", rawJSON: `{"borrowingLimit":"0"}`, wantSet: true, wantOK: true, wantMilli: 0},
+		{name: "zero number", rawJSON: `{"borrowingLimit":0}`, wantSet: true, wantOK: true, wantMilli: 0},
+		{name: "fractional milli string", rawJSON: `{"borrowingLimit":"500m"}`, wantSet: true, wantOK: true, wantMilli: 500},
+		{name: "fractional decimal number", rawJSON: `{"borrowingLimit":0.5}`, wantSet: true, wantOK: true, wantMilli: 500},
+		{name: "fractional 1.5 string", rawJSON: `{"borrowingLimit":"1.5"}`, wantSet: true, wantOK: true, wantMilli: 1500},
+		{name: "invalid string", rawJSON: `{"borrowingLimit":"abc"}`, wantSet: true, wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w wrapper
+			if err := json.Unmarshal([]byte(tc.rawJSON), &w); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.rawJSON, err)
+			}
+			if got := w.BorrowingLimit.IsSet(); got != tc.wantSet {
+				t.Fatalf("IsSet() = %v, want %v", got, tc.wantSet)
+			}
+			parsed, ok := w.BorrowingLimit.Parse()
+			if ok != tc.wantOK {
+				t.Fatalf("Parse() ok = %v, want %v", ok, tc.wantOK)
+			}
+			if ok && parsed.MilliValue() != tc.wantMilli {
+				t.Fatalf("Parse().MilliValue() = %d, want %d", parsed.MilliValue(), tc.wantMilli)
+			}
+		})
+	}
+}
+
 func TestQuantityBug17_KubernetesNormalizedGPUQuota(t *testing.T) {
 	raw := `{
 		"spec": {
