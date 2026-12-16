@@ -62,6 +62,7 @@ managed manifest; `workflow.extra_scripts`, `main_script`, and
 | `runtime.env_secret` | `NAME: "secret-name:key"` becomes `valueFrom.secretKeyRef`; client dry-run redacts the reference, not just a value |
 | `runtime.env_kv` | Managed workflow only; direct Job/RayJob configs reject it |
 | `runtime.pip` | Ray runtime-env packages; direct Jobs must bake dependencies into their image |
+| `runtime.shm_size` | Direct only: positive Kubernetes quantity (e.g. `16Gi`, `64Gi`) for memory-backed `/dev/shm` (`dshm`). Multi-GPU direct Jobs, multi-process/multi-node `torchrun` Jobs, and RayJobs default to `16Gi` (`32Gi` with `runtime.rdma.enabled: true`) when omitted |
 | `runtime.security.mode` | `restricted` applies Restricted Pod Security fields to generated containers/init containers; the image must support running non-root |
 
 Key Vault-backed managed workflows require tenant/client identity, a pod
@@ -84,7 +85,7 @@ match it; CPU/memory settings remain workload settings.
 | `compute.gpus` | GPUs per pod; explicitly `0` for a CPU Job | Use `gpus_per_worker` |
 | `compute.workers` | Rejected | Execution worker pods, excluding the CPU-only head |
 | `compute.gpus_per_worker` | Rejected | GPUs per dedicated worker |
-| `compute.cpu_request`, `cpu_limit`, `memory_request`, `memory_limit` | Main container | Per-pod defaults |
+| `compute.cpu_request`, `cpu_limit`, `memory_request`, `memory_limit` | Main container; a CPU Job must set CPU or memory | Per-pod defaults |
 | `compute.head_cpu_*`, `head_memory_*`, `worker_cpu_*`, `worker_memory_*` | Rejected | Role-specific sizing |
 | `execution.launcher` | `python` (default), `torchrun` | `ray-train` (default), `ray-tune` |
 | `execution.nodes` | Indexed Job pod count for multi-node torchrun | Do not use for Ray worker count |

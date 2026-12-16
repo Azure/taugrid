@@ -114,7 +114,10 @@ compute:
 ```
 
 Run `tau run --config tau.yaml` from a repository connected to the workspace.
-`compute.gpus` is required; set it to `0` for a CPU Job. The workspace and cluster
+`compute.gpus` is required; set it to `0` for a CPU Job. CPU Jobs must also set
+`compute.cpu_request` or `compute.memory_request` (or the matching limit);
+otherwise Tau rejects the run because Kueue cannot admit a pod without resource
+requests. The workspace and cluster
 must be Ready with current observed generations, the cluster must use Reconcile
 mode, and routing must use the workspace's managed LocalQueue and ClusterQueue.
 Jobs remain suspended until Kueue admits them against the shared team pool;
@@ -222,6 +225,15 @@ the image's inherited path or the explicit `runtime.env` override, set
 32 GiB shared memory. Heads and runs without RDMA keep their existing behavior.
 This stages userspace libraries only; the platform must supply compatible RDMA
 devices and drivers.
+
+Direct Jobs and RayJobs can set `runtime.shm_size` to any positive Kubernetes
+quantity (for example `16Gi` or `64Gi`) to mount a memory-backed `emptyDir`
+volume (`dshm`) at `/dev/shm` with that `sizeLimit`, overriding the built-in
+default. When `runtime.shm_size` is omitted, TauGrid mounts `/dev/shm` at
+`16Gi` (or `32Gi` with `runtime.rdma.enabled: true`) for multi-GPU direct Jobs,
+multi-process or multi-node `torchrun` Jobs, and RayJobs. Single-GPU and CPU
+direct Jobs omit `dshm` unless `runtime.shm_size` is set. Managed workflow
+configs reject `runtime.shm_size`.
 
 Literal environment values are limited to 64 KiB each and 128 KiB in aggregate
 before workload creation. TauGrid's generated embedded-payload environment entries

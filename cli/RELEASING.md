@@ -28,9 +28,11 @@ The GitHub Release contains:
 - `LICENSE`
 - `SHA256SUMS`
 
-Linux binaries are statically linked. Darwin binaries use CGO for macOS
-Keychain access and target macOS 13.0 or newer. Windows binaries are native PE
-executables. The Python SDK wheel is built twice and compared before
+All release binaries are cross-compiled on Linux with `CGO_ENABLED=0` for
+reproducibility without native macOS build hosts. Linux binaries are statically
+linked, Darwin binaries are pure-Go Mach-O executables (local macOS source
+builds with CGO retain Keychain token caching), and Windows binaries are native
+PE executables. The Python SDK wheel is built twice and compared before
 publication.
 
 The four coordinated image indexes must contain `linux/amd64` and
@@ -137,9 +139,15 @@ as short-lived workflow artifacts, but it cannot create, update, or publish a
 GitHub Release. Only the protected coordinator may finalize the verified
 payload after image and chart publication succeeds.
 
+The standalone build and release-preflight jobs share
+`scripts/ci/build-release-assets.sh` for wheel and binary reproducibility,
+exact asset inventory, checksum verification, and native Linux smoke checks.
+
 ## Local release checks
 
-Build the CLI/SDK asset set twice from a clean checkout:
+Build the CLI/SDK asset set twice from a clean Linux checkout using Microsoft Go
+`1.27.5-1` (`go1.27.5-1-microsoft`). macOS amd64/arm64, Linux amd64/arm64, and
+Windows amd64 release binaries use CGO disabled:
 
 ```bash
 python3 -m venv /tmp/tau-release-venv
@@ -225,3 +233,13 @@ Exit `0` means the exact public distribution is ready. Exit `3` means one or
 more expected public artifacts still return `404`. Verification, provenance,
 authentication, rate-limit, server, and network failures return `1`; invalid
 usage returns `2`.
+
+The trusted verifier reads the verified source commit's literal
+`RELEASE_TARGETS` declaration as data without executing tagged code. Historical
+tags retain their Darwin asset contract; new Linux/Windows-only tags use their
+own exact inventory. Unknown or dynamic target declarations fail verification.
+
+Distribution-contract changes apply only to newly reviewed source. Existing
+annotated tags and published assets remain immutable. A tag whose source still
+requires Darwin assets cannot publish a Linux/Windows-only release through this
+change; maintainers must approve a new source commit and release tag instead.

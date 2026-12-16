@@ -64,20 +64,33 @@ def load_release(directory, commit, version, charts, product_charts):
     }
 
 
-def normalized_chart(data, name, product_charts):
+def normalized_chart(data, name, product_charts, *, strip_source_tree=False):
     if name in product_charts:
         return data
-    revision = re.compile(
-        rb"^  " + re.escape(b"org.opencontainers.image.revision") + rb":.*\n?",
-        re.MULTILINE,
-    )
-    normalized, replacements = revision.subn(b"", data, count=1)
-    if replacements != 1:
-        raise ValueError(f"release revision annotation not found: {name}")
+    normalized = data
+    keys = [b"org.opencontainers.image.revision"]
+    if strip_source_tree:
+        keys.append(b"org.taugrid.chart.source-tree")
+    for key in keys:
+        pattern = re.compile(
+            rb"^  " + re.escape(key) + rb":.*\n?",
+            re.MULTILINE,
+        )
+        normalized, replacements = pattern.subn(b"", normalized, count=1)
+        if not strip_source_tree and replacements != 1:
+            raise ValueError(f"release revision annotation not found: {name}")
+    if strip_source_tree:
+        normalized = re.sub(
+            rb"\n?^annotations:[ \t]*\n(?=(?:[^\s]|\Z))",
+            b"\n",
+            normalized,
+            flags=re.MULTILINE,
+        )
+        normalized = normalized.rstrip(b"\n") + b"\n"
     return normalized
 
 
-def archive_contents(path, chart, product_charts):
+def archive_contents(path, chart, product_charts, *, strip_source_tree=False):
     contents = {}
     with tarfile.open(path, mode="r:gz") as archive:
         for member in archive:
@@ -92,7 +105,12 @@ def archive_contents(path, chart, product_charts):
             elif member.isfile():
                 data = archive.extractfile(member).read()
                 if member.name == f"{chart}/Chart.yaml":
-                    data = normalized_chart(data, chart, product_charts)
+                    data = normalized_chart(
+                        data,
+                        chart,
+                        product_charts,
+                        strip_source_tree=strip_source_tree,
+                    )
                 contents[member.name] = (
                     "file",
                     member.mode,
@@ -131,11 +149,34 @@ def main():
                 raise ValueError(
                     "archive verification requires a chart, archive, and expected package"
                 )
-            verifier.verify_chart(args.archive.read_bytes(), args.chart, release)
+            archive_bytes = args.archive.read_bytes()
+            strip_source_tree = False
+            if args.chart not in verifier.PRODUCT_CHARTS:
+                chart_meta = verifier.archive_chart(archive_bytes, args.chart)
+                annotations = chart_meta.get("annotations", {})
+                if (
+                    verifier.SOURCE_TREE not in annotations
+                    and verifier.REVISION not in annotations
+                ):
+                    expected = release["charts"][args.chart]
+                    if (
+                        chart_meta.get("name") != args.chart
+                        or str(chart_meta.get("version")) != expected["version"]
+                    ):
+                        raise ValueError(f"chart identity mismatch: {args.chart}")
+                    strip_source_tree = True
+            if not strip_source_tree:
+                verifier.verify_chart(archive_bytes, args.chart, release)
             if archive_contents(
-                args.archive, args.chart, verifier.PRODUCT_CHARTS
+                args.archive,
+                args.chart,
+                verifier.PRODUCT_CHARTS,
+                strip_source_tree=strip_source_tree,
             ) != archive_contents(
-                args.expected, args.chart, verifier.PRODUCT_CHARTS
+                args.expected,
+                args.chart,
+                verifier.PRODUCT_CHARTS,
+                strip_source_tree=strip_source_tree,
             ):
                 raise ValueError(
                     f"archive contents differ from sealed candidate: {args.chart}"

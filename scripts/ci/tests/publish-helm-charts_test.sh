@@ -524,6 +524,65 @@ from pathlib import Path
 import re
 import tarfile
 
+path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "gpu-monitoring-0.3.0.tgz"
+with tarfile.open(path) as archive:
+    members = []
+    for member in archive:
+        content = archive.extractfile(member).read() if member.isfile() else None
+        if member.name == "gpu-monitoring/Chart.yaml":
+            content = re.sub(
+                rb"\n?annotations:\n(?:  [^\n]+\n)*",
+                b"\n",
+                content,
+            ).rstrip(b"\n") + b"\n"
+            member.size = len(content)
+        members.append((member, content))
+with tarfile.open(path, "w:gz") as archive:
+    for member, content in members:
+        archive.addfile(member, io.BytesIO(content) if content is not None else None)
+PY
+: >"$COMMAND_LOG"
+unannotated_independent_output=$(run_publish)
+assert_output_contains "$unannotated_independent_output" \
+  "Chart gpu-monitoring:0.3.0 already exists with matching source provenance; reusing."
+assert_log_excludes "helm push"
+
+python3 - <<'PY'
+import io
+import os
+from pathlib import Path
+import tarfile
+
+path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "gpu-monitoring-0.3.0.tgz"
+with tarfile.open(path) as archive:
+    members = [
+        (member, archive.extractfile(member).read() if member.isfile() else None)
+        for member in archive
+    ]
+extra = tarfile.TarInfo("gpu-monitoring/tampered.yaml")
+extra_data = b"tampered: true\n"
+extra.size = len(extra_data)
+members.append((extra, extra_data))
+with tarfile.open(path, "w:gz") as archive:
+    for member, content in members:
+        archive.addfile(member, io.BytesIO(content) if content is not None else None)
+PY
+: >"$COMMAND_LOG"
+if tampered_unannotated_output=$(run_publish 2>&1); then
+  fail "tampered unannotated independent chart unexpectedly reused"
+fi
+assert_output_contains "$tampered_unannotated_output" \
+  "archive contents differ from sealed candidate"
+assert_log_excludes "helm push"
+cp "${PACKAGE_DIR}/gpu-monitoring-0.3.0.tgz" "${REMOTE_PACKAGE_DIR}/"
+
+python3 - <<'PY'
+import io
+import os
+from pathlib import Path
+import re
+import tarfile
+
 path = Path(os.environ["REMOTE_PACKAGE_DIR"]) / "tau-core-controller-0.3.0.tgz"
 with tarfile.open(path) as archive:
     data = archive.extractfile("tau-core-controller/Chart.yaml").read()

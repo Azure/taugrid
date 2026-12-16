@@ -75,6 +75,7 @@ type Options struct {
 	EnvSecrets              []envspec.Var
 	RedactSecrets           bool
 	SecurityMode            string
+	ShmSize                 string
 	RDMA                    runconfig.NormalizedRDMA
 	TTLSecondsAfterFinished int64
 	DataPVC                 string
@@ -227,6 +228,9 @@ func (o Options) validate() error {
 		WorkerCPULimit: o.Resources.Worker.CPULimit,
 		WorkerMemLimit: o.Resources.Worker.MemoryLimit,
 	}).ValidateResourceQuantities(); err != nil {
+		return err
+	}
+	if err := runconfig.ValidateShmSize(o.ShmSize); err != nil {
 		return err
 	}
 	for _, pkg := range o.RuntimePip {
@@ -990,10 +994,13 @@ func volumes(o Options, isHead bool) []any {
 		data["emptyDir"] = map[string]any{}
 	}
 	vols := []any{}
-	shmSize := "16Gi"
+	shmSize := runconfig.DefaultShmSize
 	if !isHead && o.RDMA.Enabled {
 		shmSize = runconfig.DefaultRDMAShmSize
 		vols = append(vols, map[string]any{"name": "ib-libs", "emptyDir": map[string]any{}})
+	}
+	if o.ShmSize != "" {
+		shmSize = o.ShmSize
 	}
 	if !isHead && workerNeedsSourcePayload(o) {
 		vols = append(vols, map[string]any{
