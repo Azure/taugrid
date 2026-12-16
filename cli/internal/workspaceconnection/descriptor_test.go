@@ -356,6 +356,43 @@ func TestDiscoverNoGitTauDirectorySymlinkContainment(t *testing.T) {
 			t.Fatalf("escaping tau symlink adopted parent as root: %v", err)
 		}
 	})
+
+	t.Run("DiscoverForPath checks containment against the selected file", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		outsideConfig := filepath.Join(outside, "train.yaml")
+		if err := os.WriteFile(outsideConfig, []byte("name: train\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tauDir := filepath.Join(root, "tau")
+		if err := os.MkdirAll(tauDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tauDir, "workspace.connection.yaml"), []byte(validDescriptorYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		insideConfig := filepath.Join(tauDir, "local.yaml")
+		if err := os.WriteFile(insideConfig, []byte("name: local\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		escapingLink := filepath.Join(tauDir, "train.yaml")
+		if err := os.Symlink(outsideConfig, escapingLink); err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := DiscoverForPath(root, insideConfig)
+		if err != nil {
+			t.Fatalf("DiscoverForPath(root, inside): %v", err)
+		}
+		if got.RepositoryRoot != root {
+			t.Fatalf("DiscoverForPath(root, inside) root = %q, want %q", got.RepositoryRoot, root)
+		}
+		for _, start := range []string{root, tauDir} {
+			if _, err := DiscoverForPath(start, escapingLink); !errors.Is(err, ErrDescriptorNotFound) {
+				t.Fatalf("DiscoverForPath(%s, escaping) error = %v, want ErrDescriptorNotFound", start, err)
+			}
+		}
+	})
 }
 
 func TestDiscoverFromSymlinkedDirectoryStaysWithinGitRoot(t *testing.T) {

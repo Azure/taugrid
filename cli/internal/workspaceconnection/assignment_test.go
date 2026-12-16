@@ -328,6 +328,35 @@ func TestAssignmentDiscoveryForBoundaryNoGitInternalConfigSymlink(t *testing.T) 
 	if gotScope != rootScope || gotDiscovery.Descriptor.Workspace != "parent-ws" {
 		t.Fatalf("assigned internal symlink = (%#v, %#v), want parent-ws at %#v", gotDiscovery, gotScope, rootScope)
 	}
+
+	// Search root + separate target file checks containment against the actual file.
+	outside := t.TempDir()
+	outsideConfig := filepath.Join(outside, "escape.yaml")
+	if err := os.WriteFile(outsideConfig, []byte("name: escape\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapingLink := filepath.Join(tauDir, "escape.yaml")
+	if err := os.Symlink(outsideConfig, escapingLink); err != nil {
+		t.Fatal(err)
+	}
+	rootBoundary, err := repository.Resolve(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauBoundary, err := repository.Resolve(tauDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _, scope, _, err := AssignmentDiscoveryForBoundaryPath(configDir, tauBoundary, linkConfig); err != nil ||
+		scope != rootScope || got.Descriptor.Workspace != "parent-ws" {
+		t.Fatalf("AssignmentDiscoveryForBoundaryPath(tau, internal) = (%#v, %#v, %v), want parent-ws", got, scope, err)
+	}
+	for _, b := range []repository.Boundary{rootBoundary, tauBoundary} {
+		if _, _, scope, _, err := AssignmentDiscoveryForBoundaryPath(configDir, b, escapingLink); !errors.Is(err, ErrAssignmentNotFound) ||
+			!errors.Is(err, ErrAssignmentScopeIneligible) || scope != (AssignmentScope{}) {
+			t.Fatalf("AssignmentDiscoveryForBoundaryPath(%s, escaping) = (%#v, %v), want ErrAssignmentNotFound+ErrAssignmentScopeIneligible", b.LexicalStartDir, scope, err)
+		}
+	}
 }
 
 func assignmentTestDescriptor(workspace, contextName string) Descriptor {

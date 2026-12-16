@@ -276,6 +276,18 @@ func AssignmentDiscoveryForBoundary(
 	configDir string,
 	boundary repository.Boundary,
 ) (Discovery, Assignment, AssignmentScope, string, error) {
+	return AssignmentDiscoveryForBoundaryPath(configDir, boundary, "")
+}
+
+func AssignmentDiscoveryForBoundaryPath(
+	configDir string,
+	boundary repository.Boundary,
+	targetPath string,
+) (Discovery, Assignment, AssignmentScope, string, error) {
+	containmentTarget, err := resolveContainmentTarget(boundary, targetPath)
+	if err != nil {
+		return Discovery{}, Assignment{}, AssignmentScope{}, "", err
+	}
 	scope := AssignmentScope{
 		RepositoryRoot:     boundary.LexicalRoot,
 		RealRepositoryRoot: boundary.Root,
@@ -295,19 +307,31 @@ func AssignmentDiscoveryForBoundary(
 		}
 		checkScope = sameRoot
 	}
+	if checkScope && (!boundary.Git || strings.TrimSpace(targetPath) != "") {
+		contained, containErr := repository.PathContains(boundary.Root, containmentTarget)
+		if containErr != nil {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"compare Tau assignment root %s to %s: %w",
+				boundary.Root,
+				containmentTarget,
+				containErr,
+			)
+		}
+		checkScope = contained
+	}
 	var (
-		path string
-		err  error = ErrAssignmentNotFound
+		path      string
+		assignErr error = ErrAssignmentNotFound
 	)
 	if checkScope {
 		var discovery Discovery
 		var assignment Assignment
-		discovery, assignment, path, err = AssignmentDiscovery(configDir, scope)
-		if err == nil || !errors.Is(err, ErrAssignmentNotFound) {
-			return discovery, assignment, scope, path, err
+		discovery, assignment, path, assignErr = AssignmentDiscovery(configDir, scope)
+		if assignErr == nil || !errors.Is(assignErr, ErrAssignmentNotFound) {
+			return discovery, assignment, scope, path, assignErr
 		}
 	}
-	lexicalParent, realParent, ok, parentErr := nonGitDescriptorDirParent(boundary)
+	lexicalParent, realParent, ok, parentErr := nonGitDescriptorDirParent(boundary, containmentTarget)
 	if parentErr != nil {
 		return Discovery{}, Assignment{}, AssignmentScope{}, "", parentErr
 	}
@@ -315,7 +339,7 @@ func AssignmentDiscoveryForBoundary(
 		if !checkScope {
 			return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
 		}
-		return Discovery{}, Assignment{}, scope, path, err
+		return Discovery{}, Assignment{}, scope, path, assignErr
 	}
 	parentScope := AssignmentScope{
 		RepositoryRoot:     lexicalParent,
@@ -329,7 +353,7 @@ func AssignmentDiscoveryForBoundary(
 			if !checkScope {
 				return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
 			}
-			return Discovery{}, Assignment{}, scope, path, err
+			return Discovery{}, Assignment{}, scope, path, assignErr
 		}
 		return Discovery{}, Assignment{}, parentScope, parentPath, parentAssignErr
 	}

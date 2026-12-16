@@ -236,7 +236,11 @@ func listConnectionStates(configDir string) ([]connectionState, error) {
 }
 
 func (m Manager) Ensure(ctx context.Context, startDir string) (ActiveConnection, error) {
-	discovery, err := Discover(startDir)
+	return m.EnsureForPath(ctx, startDir, "")
+}
+
+func (m Manager) EnsureForPath(ctx context.Context, startDir, targetPath string) (ActiveConnection, error) {
+	discovery, err := DiscoverForPath(startDir, targetPath)
 	if err != nil {
 		if !errors.Is(err, ErrDescriptorNotFound) {
 			return ActiveConnection{}, err
@@ -249,7 +253,7 @@ func (m Manager) Ensure(ctx context.Context, startDir string) (ActiveConnection,
 		if configErr != nil {
 			return ActiveConnection{}, configErr
 		}
-		assigned, _, _, _, assignmentErr := AssignmentDiscoveryForBoundary(configDir, boundary)
+		assigned, _, _, _, assignmentErr := AssignmentDiscoveryForBoundaryPath(configDir, boundary, targetPath)
 		if assignmentErr != nil {
 			if errors.Is(assignmentErr, ErrAssignmentNotFound) {
 				return ActiveConnection{}, err

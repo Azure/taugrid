@@ -14,12 +14,13 @@ import (
 )
 
 type runConnectionSource struct {
-	StartDir  string
-	Discovery *workspaceconnection.Discovery
-	Git       bool
-	Catalog   bool
-	Project   string
-	Workspace string
+	StartDir   string
+	ConfigPath string
+	Discovery  *workspaceconnection.Discovery
+	Git        bool
+	Catalog    bool
+	Project    string
+	Workspace  string
 }
 
 type runRequestResolution struct {
@@ -48,7 +49,6 @@ func resolveRunRequest(
 		return runRequestResolution{}, err
 	}
 	repository := resolvedRepository
-	useLexicalConfigStart := false
 	if explicit.Lexical != "" {
 		lexicalRepository, lexicalErr := projectcatalog.DiscoverLexicalConfig(explicit.Lexical)
 		if lexicalErr != nil {
@@ -81,13 +81,11 @@ func resolveRunRequest(
 			resolvedRepository.Boundary.Git != lexicalRepository.Boundary.Git:
 			if resolvedRepository.Boundary.Git {
 				repository = lexicalRepository
-				useLexicalConfigStart = filepath.Dir(explicit.Lexical) == lexicalRepository.Boundary.LexicalStartDir
 			} else {
 				repository = resolvedRepository
 			}
 		case resolvedRepository.Catalog == nil && lexicalRepository.Catalog == nil:
 			repository = lexicalRepository
-			useLexicalConfigStart = true
 		}
 	}
 	resolution := runRequestResolution{
@@ -110,28 +108,21 @@ func resolveRunRequest(
 			return runRequestResolution{}, err
 		}
 		resolution.Input = input
+		selectedConfig, err := resolveSelectedRunConfigPath(cwd, explicit, input.ConfigPath)
+		if err != nil {
+			return runRequestResolution{}, err
+		}
+		resolution.Connection.ConfigPath = selectedConfig
 		if repository.Boundary.Git {
 			if explicit.Resolved != "" {
 				resolution.Connection.StartDir = explicit.Lexical
 			} else if input.ConfigPath != "" {
 				resolution.Connection.StartDir = input.ConfigPath
 			}
-		} else if useLexicalConfigStart {
-			resolution.Connection.StartDir = explicit.Lexical
 		} else {
 			resolution.Connection.StartDir = repository.Boundary.LexicalStartDir
 			if resolution.Connection.StartDir == "" {
 				resolution.Connection.StartDir = cwd
-			}
-			if explicit.Original == "" && input.ConfigPath != "" {
-				absConfig, absErr := filepath.Abs(input.ConfigPath)
-				if absErr != nil {
-					return runRequestResolution{}, fmt.Errorf("resolve discovered run config %s: %w", input.ConfigPath, absErr)
-				}
-				absConfig = filepath.Clean(absConfig)
-				if filepath.Dir(absConfig) == resolution.Connection.StartDir {
-					resolution.Connection.StartDir = absConfig
-				}
 			}
 		}
 		return resolution, nil
@@ -171,6 +162,24 @@ func resolveRunRequest(
 		resolution.Connection.StartDir = project.LexicalRoot
 	}
 	return resolution, nil
+}
+
+func resolveSelectedRunConfigPath(cwd string, explicit projectcatalog.ExplicitConfig, discovered string) (string, error) {
+	if explicit.Lexical != "" {
+		return explicit.Lexical, nil
+	}
+	if strings.TrimSpace(discovered) == "" {
+		return "", nil
+	}
+	candidate := discovered
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(cwd, candidate)
+	}
+	absolute, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve discovered run config %s: %w", discovered, err)
+	}
+	return filepath.Clean(absolute), nil
 }
 
 func validateRunTargetName(target string) error {

@@ -520,6 +520,7 @@ engine: job
 entrypoint: ../pong.sh
 compute:
   gpus: 0
+  cpu_request: 100m
 runtime:
   image: busybox:1.36
 policy:
@@ -561,6 +562,7 @@ policy:
 
 	runFromProject(fixture.projectDir, "--config", "tau/pong.yaml", "--dry-run=client")
 	runFromProject(t.TempDir(), "--config", filepath.Join(fixture.projectDir, "tau", "pong.yaml"), "--dry-run=client")
+	runFromProject(fixture.projectDir, "pong", "--dry-run=client")
 	runFromProject(filepath.Join(fixture.projectDir, "tau"), "--dry-run=client")
 }
 
@@ -578,6 +580,7 @@ engine: job
 entrypoint: pong.sh
 compute:
   gpus: 0
+  cpu_request: 100m
 runtime:
   image: busybox:1.36
 policy:
@@ -593,6 +596,14 @@ policy:
 	if err := os.Symlink(outsideConfig, implicitLinkConfig); err != nil {
 		t.Fatal(err)
 	}
+	nestedTauDir := filepath.Join(tauDir, "tau")
+	if err := os.MkdirAll(nestedTauDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedNamedLink := filepath.Join(nestedTauDir, "nested.yaml")
+	if err := os.Symlink(outsideConfig, nestedNamedLink); err != nil {
+		t.Fatal(err)
+	}
 
 	originalWorkspaceFetcher := fetchRunWorkspace
 	fetchRunWorkspace = func(_ *cobra.Command, _, _, _ string) (tauworkspace.Workspace, error) {
@@ -605,16 +616,56 @@ policy:
 	if err != nil {
 		t.Fatalf("resolveRunRequest(explicit): %v", err)
 	}
-	if explicitResolution.Connection.StartDir != linkConfig {
-		t.Fatalf("explicit connection start = %q, want lexical config %q", explicitResolution.Connection.StartDir, linkConfig)
+	if explicitResolution.Connection.StartDir != tauDir || explicitResolution.Connection.ConfigPath != linkConfig {
+		t.Fatalf(
+			"explicit connection = (start=%q, config=%q), want (%q, %q)",
+			explicitResolution.Connection.StartDir,
+			explicitResolution.Connection.ConfigPath,
+			tauDir,
+			linkConfig,
+		)
 	}
 
 	implicitResolution, err := resolveRunRequest(tauDir, "", "", "")
 	if err != nil {
 		t.Fatalf("resolveRunRequest(implicit): %v", err)
 	}
-	if implicitResolution.Connection.StartDir != implicitLinkConfig {
-		t.Fatalf("implicit connection start = %q, want lexical config %q", implicitResolution.Connection.StartDir, implicitLinkConfig)
+	if implicitResolution.Connection.StartDir != tauDir || implicitResolution.Connection.ConfigPath != implicitLinkConfig {
+		t.Fatalf(
+			"implicit connection = (start=%q, config=%q), want (%q, %q)",
+			implicitResolution.Connection.StartDir,
+			implicitResolution.Connection.ConfigPath,
+			tauDir,
+			implicitLinkConfig,
+		)
+	}
+
+	namedFromRoot, err := resolveRunRequest(fixture.projectDir, "", "", "pong")
+	if err != nil {
+		t.Fatalf("resolveRunRequest(named from root): %v", err)
+	}
+	if namedFromRoot.Connection.StartDir != fixture.projectDir || namedFromRoot.Connection.ConfigPath != linkConfig {
+		t.Fatalf(
+			"named connection from root = (start=%q, config=%q), want (%q, %q)",
+			namedFromRoot.Connection.StartDir,
+			namedFromRoot.Connection.ConfigPath,
+			fixture.projectDir,
+			linkConfig,
+		)
+	}
+
+	namedFromTau, err := resolveRunRequest(tauDir, "", "", "nested")
+	if err != nil {
+		t.Fatalf("resolveRunRequest(named from tau): %v", err)
+	}
+	if namedFromTau.Connection.StartDir != tauDir || namedFromTau.Connection.ConfigPath != nestedNamedLink {
+		t.Fatalf(
+			"named connection from tau = (start=%q, config=%q), want (%q, %q)",
+			namedFromTau.Connection.StartDir,
+			namedFromTau.Connection.ConfigPath,
+			tauDir,
+			nestedNamedLink,
+		)
 	}
 
 	for _, tc := range []struct {
@@ -625,6 +676,8 @@ policy:
 		{name: "explicit relative from project", cwd: fixture.projectDir, args: []string{"--config", "tau/pong.yaml", "--dry-run=client"}},
 		{name: "explicit absolute from unrelated cwd", cwd: t.TempDir(), args: []string{"--config", linkConfig, "--dry-run=client"}},
 		{name: "implicit config from tau directory", cwd: tauDir, args: []string{"--dry-run=client"}},
+		{name: "named target from project root", cwd: fixture.projectDir, args: []string{"pong", "--dry-run=client"}},
+		{name: "named target from tau directory", cwd: tauDir, args: []string{"nested", "--dry-run=client"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withRunRoutingCWD(t, tc.cwd)
@@ -647,6 +700,215 @@ policy:
 			}
 		})
 	}
+}
+
+func TestInitRepoNoGitRunDirectoryAliasBetweenProjectsDoesNotCrossWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires elevated privileges on Windows")
+	}
+	projectB := setupApprovedNoGitRunConnectionFixture(t)
+	writeRunRoutingFile(t, filepath.Join(projectB.projectDir, "pong.sh"), "#!/bin/sh\necho pong\n")
+	writeRunRoutingFile(t, filepath.Join(projectB.projectDir, "pong.yaml"), `name: pong
+engine: job
+entrypoint: pong.sh
+compute:
+  gpus: 0
+  cpu_request: 100m
+runtime:
+  image: busybox:1.36
+policy:
+  profile: test-routing
+  queue: jobqueue
+`)
+	writeRunRoutingFile(t, filepath.Join(projectB.projectDir, "tau", "pong.yaml"), `name: pong
+engine: job
+entrypoint: ../pong.sh
+compute:
+  gpus: 0
+  cpu_request: 100m
+runtime:
+  image: busybox:1.36
+policy:
+  profile: test-routing
+  queue: jobqueue
+`)
+
+	projectA := filepath.Join(t.TempDir(), "project-a")
+	if err := os.MkdirAll(filepath.Join(projectA, "tau"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasToB := filepath.Join(projectA, "alias-b")
+	if err := os.Symlink(projectB.projectDir, aliasToB); err != nil {
+		t.Fatal(err)
+	}
+	tauAliasToB := filepath.Join(projectA, "tau", "alias-b")
+	if err := os.Symlink(projectB.projectDir, tauAliasToB); err != nil {
+		t.Fatal(err)
+	}
+
+	originalWorkspaceFetcher := fetchRunWorkspace
+	fetchRunWorkspace = func(_ *cobra.Command, _, _, _ string) (tauworkspace.Workspace, error) {
+		t.Fatal("directory alias between non-Git projects unexpectedly fetched another project's workspace")
+		return tauworkspace.Workspace{}, nil
+	}
+	t.Cleanup(func() { fetchRunWorkspace = originalWorkspaceFetcher })
+
+	for _, tc := range []struct {
+		name      string
+		configArg string
+		wantStart string
+	}{
+		{
+			name:      "alias to project root config",
+			configArg: filepath.Join(aliasToB, "pong.yaml"),
+			wantStart: projectA,
+		},
+		{
+			name:      "alias to project tau config",
+			configArg: filepath.Join(aliasToB, "tau", "pong.yaml"),
+			wantStart: projectA,
+		},
+		{
+			name:      "alias inside tau to other project config",
+			configArg: filepath.Join(tauAliasToB, "pong.yaml"),
+			wantStart: filepath.Join(projectA, "tau"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolution, err := resolveRunRequest(projectA, "", tc.configArg, "")
+			if err != nil {
+				t.Fatalf("resolveRunRequest(%s): %v", tc.configArg, err)
+			}
+			if resolution.Repository.Boundary.LexicalStartDir != tc.wantStart {
+				t.Fatalf("repository lexical start = %q, want %q", resolution.Repository.Boundary.LexicalStartDir, tc.wantStart)
+			}
+			if resolution.Connection.StartDir != tc.wantStart || resolution.Connection.ConfigPath != tc.configArg {
+				t.Fatalf(
+					"connection = (start=%q, config=%q), want (%q, %q)",
+					resolution.Connection.StartDir,
+					resolution.Connection.ConfigPath,
+					tc.wantStart,
+					tc.configArg,
+				)
+			}
+
+			withRunRoutingCWD(t, projectA)
+			runCmd := newRunCmdWithConnectionFactory(func(*cobra.Command) runConnectionEnsurer {
+				return projectB.newManager(false, "")
+			})
+			var stdout, stderr bytes.Buffer
+			runCmd.SetOut(&stdout)
+			runCmd.SetErr(&stderr)
+			runCmd.SetContext(context.Background())
+			runCmd.SetArgs([]string{"--config", tc.configArg, "--dry-run=client"})
+			err = runCmd.Execute()
+			if !errors.Is(err, workspaceconnection.ErrDescriptorNotFound) {
+				t.Fatalf(
+					"directory alias run error = %v, want ErrDescriptorNotFound\nstdout:\n%s\nstderr:\n%s",
+					err,
+					stdout.String(),
+					stderr.String(),
+				)
+			}
+		})
+	}
+
+	// Even if project A also has a checked-in descriptor, containment against
+	// the selected file prevents adopting project A's workspace for project B's config.
+	writeRunRoutingFile(t, filepath.Join(projectA, workspaceconnection.DescriptorRelativePath), runRoutingDescriptor)
+	for _, configArg := range []string{
+		filepath.Join(aliasToB, "pong.yaml"),
+		filepath.Join(aliasToB, "tau", "pong.yaml"),
+		filepath.Join(tauAliasToB, "pong.yaml"),
+	} {
+		withRunRoutingCWD(t, projectA)
+		runCmd := newRunCmdWithConnectionFactory(func(*cobra.Command) runConnectionEnsurer {
+			return projectB.newManager(false, "")
+		})
+		runCmd.SetOut(&bytes.Buffer{})
+		runCmd.SetErr(&bytes.Buffer{})
+		runCmd.SetContext(context.Background())
+		runCmd.SetArgs([]string{"--config", configArg, "--dry-run=client"})
+		if err := runCmd.Execute(); !errors.Is(err, workspaceconnection.ErrDescriptorNotFound) {
+			t.Fatalf("directory alias %s with projectA descriptor error = %v, want ErrDescriptorNotFound", configArg, err)
+		}
+	}
+}
+
+type noGitLocalAssignmentTestFixture struct {
+	t         *testing.T
+	configDir string
+}
+
+func setupNoGitLocalAssignmentTestFixture(t *testing.T) noGitLocalAssignmentTestFixture {
+	t.Helper()
+	configDir := t.TempDir()
+	t.Setenv("TAU_CONFIG_DIR", configDir)
+	originalList := listWorkspaceAssignmentCandidates
+	listWorkspaceAssignmentCandidates = func(string) ([]workspaceconnection.AssignableConnection, error) {
+		return []workspaceconnection.AssignableConnection{
+			{
+				ActiveConnection: workspaceconnection.ActiveConnection{
+					Workspace: "sample", WorkspaceUID: "uid-sample", ContextName: "aks-flex",
+				},
+				Descriptor: assignmentCommandDescriptor("sample", "aks-flex"),
+			},
+			{
+				ActiveConnection: workspaceconnection.ActiveConnection{
+					Workspace: "other", WorkspaceUID: "uid-other", ContextName: "aks-west",
+				},
+				Descriptor: assignmentCommandDescriptor("other", "aks-west"),
+			},
+		}, nil
+	}
+	t.Cleanup(func() { listWorkspaceAssignmentCandidates = originalList })
+	return noGitLocalAssignmentTestFixture{t: t, configDir: configDir}
+}
+
+func (f noGitLocalAssignmentTestFixture) run(args ...string) (string, error) {
+	f.t.Helper()
+	cmd := newWorkspaceConnectionCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return stdout.String(), err
+}
+
+func (f noGitLocalAssignmentTestFixture) inspect(path string) workspaceConnectionInspection {
+	f.t.Helper()
+	out, err := f.run("inspect", "--path", path, "--output", "json")
+	if err != nil {
+		f.t.Fatalf("inspect --path %s: %v", path, err)
+	}
+	var inspection workspaceConnectionInspection
+	if err := json.Unmarshal([]byte(out), &inspection); err != nil {
+		f.t.Fatalf("unmarshal inspect output %q: %v", out, err)
+	}
+	return inspection
+}
+
+func (f noGitLocalAssignmentTestFixture) connect(path string) []workspaceconnection.Discovery {
+	f.t.Helper()
+	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+		Workspace:         "sample",
+		WorkspaceUID:      "uid-sample",
+		AuthorizationMode: workspaceconnection.AuthorizationModeClusterWide,
+		ContextName:       "aks-flex",
+		SystemNamespace:   "tau-system",
+		Namespace:         "sample-ns",
+		Queue:             "jobqueue",
+	}}
+	connectCmd := newWorkspaceConnectionCmdWithEnsurer(ensurer)
+	connectCmd.SetOut(&bytes.Buffer{})
+	connectCmd.SetErr(&bytes.Buffer{})
+	connectCmd.SetContext(context.Background())
+	connectCmd.SetArgs([]string{path})
+	if err := connectCmd.Execute(); err != nil {
+		f.t.Fatalf("connect(%s): %v", path, err)
+	}
+	return ensurer.discoveries
 }
 
 func TestNoGitLocalAssignmentEffectiveConnectionFromTauDirectory(t *testing.T) {
@@ -674,51 +936,9 @@ func TestNoGitLocalAssignmentEffectiveConnectionFromTauDirectory(t *testing.T) {
 		RealProjectRoot:    realTauDir,
 	}
 
-	configDir := t.TempDir()
-	t.Setenv("TAU_CONFIG_DIR", configDir)
-	originalList := listWorkspaceAssignmentCandidates
-	listWorkspaceAssignmentCandidates = func(string) ([]workspaceconnection.AssignableConnection, error) {
-		return []workspaceconnection.AssignableConnection{
-			{
-				ActiveConnection: workspaceconnection.ActiveConnection{
-					Workspace: "sample", WorkspaceUID: "uid-sample", ContextName: "aks-flex",
-				},
-				Descriptor: assignmentCommandDescriptor("sample", "aks-flex"),
-			},
-			{
-				ActiveConnection: workspaceconnection.ActiveConnection{
-					Workspace: "other", WorkspaceUID: "uid-other", ContextName: "aks-west",
-				},
-				Descriptor: assignmentCommandDescriptor("other", "aks-west"),
-			},
-		}, nil
-	}
-	t.Cleanup(func() { listWorkspaceAssignmentCandidates = originalList })
+	fixture := setupNoGitLocalAssignmentTestFixture(t)
 
-	runConnectionCmd := func(args ...string) (string, error) {
-		cmd := newWorkspaceConnectionCmd()
-		var stdout, stderr bytes.Buffer
-		cmd.SetOut(&stdout)
-		cmd.SetErr(&stderr)
-		cmd.SetArgs(args)
-		err := cmd.Execute()
-		return stdout.String(), err
-	}
-
-	inspectWorkspace := func(path string) workspaceConnectionInspection {
-		t.Helper()
-		out, err := runConnectionCmd("inspect", "--path", path, "--output", "json")
-		if err != nil {
-			t.Fatalf("inspect --path %s: %v", path, err)
-		}
-		var inspection workspaceConnectionInspection
-		if err := json.Unmarshal([]byte(out), &inspection); err != nil {
-			t.Fatalf("unmarshal inspect output %q: %v", out, err)
-		}
-		return inspection
-	}
-
-	if _, err := runConnectionCmd("assign", "sample", "--path", root); err != nil {
+	if _, err := fixture.run("assign", "sample", "--path", root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -738,79 +958,162 @@ func TestNoGitLocalAssignmentEffectiveConnectionFromTauDirectory(t *testing.T) {
 		t.Fatalf("tau local assignment = (%#v, %#v, %q), want (%#v, %#v, %q)", tauTarget, tauDiscovery, tauSource, rootTarget, rootDiscovery, rootSource)
 	}
 
-	inspected := inspectWorkspace(tauDir)
+	inspected := fixture.inspect(tauDir)
 	if inspected.Source != "local assignment" || inspected.Workspace != "sample" || inspected.WorkspaceUID != "uid-sample" {
 		t.Fatalf("inspect(root/tau) = %#v, want sample local assignment", inspected)
 	}
 
-	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
-		Workspace:         "sample",
-		WorkspaceUID:      "uid-sample",
-		AuthorizationMode: workspaceconnection.AuthorizationModeClusterWide,
-		ContextName:       "aks-flex",
-		SystemNamespace:   "tau-system",
-		Namespace:         "sample-ns",
-		Queue:             "jobqueue",
-	}}
-	connectCmd := newWorkspaceConnectionCmdWithEnsurer(ensurer)
-	connectCmd.SetOut(&bytes.Buffer{})
-	connectCmd.SetErr(&bytes.Buffer{})
-	connectCmd.SetContext(context.Background())
-	connectCmd.SetArgs([]string{tauDir})
-	if err := connectCmd.Execute(); err != nil {
-		t.Fatalf("connect(root/tau): %v", err)
-	}
-	if len(ensurer.discoveries) != 1 ||
-		workspaceconnection.ConnectionKeyForDiscovery(ensurer.discoveries[0]) != workspaceconnection.ConnectionKeyForDiscovery(rootDiscovery) {
-		t.Fatalf("connect(root/tau) discoveries = %#v, want root discovery %#v", ensurer.discoveries, rootDiscovery)
+	discoveries := fixture.connect(tauDir)
+	if len(discoveries) != 1 ||
+		workspaceconnection.ConnectionKeyForDiscovery(discoveries[0]) != workspaceconnection.ConnectionKeyForDiscovery(rootDiscovery) {
+		t.Fatalf("connect(root/tau) discoveries = %#v, want root discovery %#v", discoveries, rootDiscovery)
 	}
 
-	if _, err := runConnectionCmd("assign", "other", "--path", tauDir); err == nil || !strings.Contains(err.Error(), "--replace") {
+	if _, err := fixture.run("assign", "other", "--path", tauDir); err == nil || !strings.Contains(err.Error(), "--replace") {
 		t.Fatalf("assign without --replace from tau error = %v, want --replace guard", err)
 	}
-	if _, err := runConnectionCmd("assign", "other", "--replace", "--path", tauDir); err != nil {
+	if _, err := fixture.run("assign", "other", "--replace", "--path", tauDir); err != nil {
 		t.Fatalf("assign --replace from tau: %v", err)
 	}
-	if _, _, err := workspaceconnection.LoadAssignment(configDir, tauScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
 		t.Fatalf("child assignment after parent replace = %v, want ErrAssignmentNotFound", err)
 	}
 	for _, inspectPath := range []string{root, tauDir} {
-		got := inspectWorkspace(inspectPath)
+		got := fixture.inspect(inspectPath)
 		if got.Source != "local assignment" || got.Workspace != "other" || got.WorkspaceUID != "uid-other" {
 			t.Fatalf("inspect(%s) after replace = %#v, want other", inspectPath, got)
 		}
 	}
 
-	if _, err := runConnectionCmd("clear", "--yes", "--path", tauDir); err != nil {
+	if _, err := fixture.run("clear", "--yes", "--path", tauDir); err != nil {
 		t.Fatalf("clear --yes --path root/tau: %v", err)
 	}
-	if _, _, err := workspaceconnection.LoadAssignment(configDir, rootScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
 		t.Fatalf("parent assignment after clear from tau = %v, want ErrAssignmentNotFound", err)
 	}
 	for _, inspectPath := range []string{root, tauDir} {
-		if _, err := runConnectionCmd("inspect", "--path", inspectPath); err == nil || !strings.Contains(err.Error(), "connection assign") {
+		if _, err := fixture.run("inspect", "--path", inspectPath); err == nil || !strings.Contains(err.Error(), "connection assign") {
 			t.Fatalf("inspect(%s) after clear error = %v, want missing assignment", inspectPath, err)
 		}
 	}
 
-	if _, err := runConnectionCmd("assign", "sample", "--path", tauDir); err != nil {
+	if _, err := fixture.run("assign", "sample", "--path", tauDir); err != nil {
 		t.Fatalf("assign child scope when parent absent: %v", err)
 	}
-	if _, _, err := workspaceconnection.LoadAssignment(configDir, rootScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
 		t.Fatalf("parent assignment after child assign = %v, want ErrAssignmentNotFound", err)
 	}
-	childAssignment, _, err := workspaceconnection.LoadAssignment(configDir, tauScope)
+	childAssignment, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope)
 	if err != nil {
 		t.Fatalf("LoadAssignment(child scope): %v", err)
 	}
 	if childAssignment.Descriptor.Workspace != "sample" {
 		t.Fatalf("child assignment workspace = %q, want sample", childAssignment.Descriptor.Workspace)
 	}
-	if got := inspectWorkspace(tauDir); got.Workspace != "sample" {
+	if got := fixture.inspect(tauDir); got.Workspace != "sample" {
 		t.Fatalf("inspect(root/tau) child assignment = %#v, want sample", got)
 	}
-	if _, err := runConnectionCmd("inspect", "--path", root); err == nil || !strings.Contains(err.Error(), "connection assign") {
+	if _, err := fixture.run("inspect", "--path", root); err == nil || !strings.Contains(err.Error(), "connection assign") {
 		t.Fatalf("inspect(root) with only child assignment error = %v, want missing assignment", err)
+	}
+}
+
+func TestNoGitShadowedChildTauAssignmentPreservesParentOnClear(t *testing.T) {
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauDir := filepath.Join(root, "tau")
+	writeRunRoutingFile(t, filepath.Join(tauDir, "pong.yaml"), "name: pong\n")
+	realTauDir, err := filepath.EvalSymlinks(tauDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootScope := workspaceconnection.AssignmentScope{
+		RepositoryRoot:     root,
+		RealRepositoryRoot: realRoot,
+		ProjectRoot:        root,
+		RealProjectRoot:    realRoot,
+	}
+	tauScope := workspaceconnection.AssignmentScope{
+		RepositoryRoot:     tauDir,
+		RealRepositoryRoot: realTauDir,
+		ProjectRoot:        tauDir,
+		RealProjectRoot:    realTauDir,
+	}
+
+	fixture := setupNoGitLocalAssignmentTestFixture(t)
+
+	// Assign the child tau/ directory first, then assign the parent project root.
+	if _, err := fixture.run("assign", "sample", "--path", tauDir); err != nil {
+		t.Fatalf("assign child tau: %v", err)
+	}
+	if _, err := fixture.run("assign", "other", "--path", root); err != nil {
+		t.Fatalf("assign parent root: %v", err)
+	}
+	_, childPath, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope)
+	if err != nil {
+		t.Fatalf("LoadAssignment(child): %v", err)
+	}
+	_, parentPath, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope)
+	if err != nil {
+		t.Fatalf("LoadAssignment(parent): %v", err)
+	}
+
+	// Parent later gains a checked-in descriptor.
+	descriptorPath := filepath.Join(root, workspaceconnection.DescriptorRelativePath)
+	writeRunRoutingFile(t, descriptorPath, runRoutingDescriptor)
+
+	// Connection trust from tau/ must still pin the parent descriptor root.
+	rootDiscoveries := fixture.connect(root)
+	tauDiscoveries := fixture.connect(tauDir)
+	if len(rootDiscoveries) != 1 || len(tauDiscoveries) != 1 ||
+		tauDiscoveries[0].RepositoryRoot != root ||
+		workspaceconnection.ConnectionKeyForDiscovery(tauDiscoveries[0]) != workspaceconnection.ConnectionKeyForDiscovery(rootDiscoveries[0]) {
+		t.Fatalf("checked-in connect trust root mismatch: tau=%#v root=%#v", tauDiscoveries, rootDiscoveries)
+	}
+
+	// Inspecting tau/ reports its own shadowed child assignment; inspecting root reports the parent assignment.
+	tauInspect := fixture.inspect(tauDir)
+	if tauInspect.Source != "checked-in" ||
+		!tauInspect.LocalShadowed ||
+		tauInspect.ShadowedLocation != childPath ||
+		tauInspect.WorkspaceUID != "uid-sample" {
+		t.Fatalf("inspect(root/tau) = %#v, want shadowed child %q (uid-sample)", tauInspect, childPath)
+	}
+	rootInspect := fixture.inspect(root)
+	if rootInspect.Source != "checked-in" ||
+		!rootInspect.LocalShadowed ||
+		rootInspect.ShadowedLocation != parentPath ||
+		rootInspect.WorkspaceUID != "uid-other" {
+		t.Fatalf("inspect(root) = %#v, want shadowed parent %q (uid-other)", rootInspect, parentPath)
+	}
+
+	// Clearing from tau/ must delete only the child assignment and keep the parent intact.
+	if _, err := fixture.run("clear", "--yes", "--path", tauDir); err != nil {
+		t.Fatalf("clear --yes --path root/tau: %v", err)
+	}
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+		t.Fatalf("child assignment after clear = %v, want ErrAssignmentNotFound", err)
+	}
+	parentAfterClear, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope)
+	if err != nil {
+		t.Fatalf("parent assignment unexpectedly removed on child clear: %v", err)
+	}
+	if parentAfterClear.Descriptor.Workspace != "other" {
+		t.Fatalf("parent assignment workspace = %q, want other", parentAfterClear.Descriptor.Workspace)
+	}
+
+	// Removing the checked-in descriptor leaves the parent assignment active, not the cleared child.
+	if err := os.Remove(descriptorPath); err != nil {
+		t.Fatal(err)
+	}
+	for _, inspectPath := range []string{root, tauDir} {
+		got := fixture.inspect(inspectPath)
+		if got.Source != "local assignment" || got.Workspace != "other" || got.WorkspaceUID != "uid-other" {
+			t.Fatalf("inspect(%s) after descriptor removal = %#v, want parent assignment other", inspectPath, got)
+		}
 	}
 }
 
@@ -841,36 +1144,7 @@ func TestNoGitLocalAssignmentRejectsIneligibleLinkedConfigScope(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	configDir := t.TempDir()
-	t.Setenv("TAU_CONFIG_DIR", configDir)
-	originalList := listWorkspaceAssignmentCandidates
-	listWorkspaceAssignmentCandidates = func(string) ([]workspaceconnection.AssignableConnection, error) {
-		return []workspaceconnection.AssignableConnection{
-			{
-				ActiveConnection: workspaceconnection.ActiveConnection{
-					Workspace: "sample", WorkspaceUID: "uid-sample", ContextName: "aks-flex",
-				},
-				Descriptor: assignmentCommandDescriptor("sample", "aks-flex"),
-			},
-			{
-				ActiveConnection: workspaceconnection.ActiveConnection{
-					Workspace: "other", WorkspaceUID: "uid-other", ContextName: "aks-west",
-				},
-				Descriptor: assignmentCommandDescriptor("other", "aks-west"),
-			},
-		}, nil
-	}
-	t.Cleanup(func() { listWorkspaceAssignmentCandidates = originalList })
-
-	runConnectionCmd := func(args ...string) (string, error) {
-		cmd := newWorkspaceConnectionCmd()
-		var stdout, stderr bytes.Buffer
-		cmd.SetOut(&stdout)
-		cmd.SetErr(&stderr)
-		cmd.SetArgs(args)
-		err := cmd.Execute()
-		return stdout.String(), err
-	}
+	fixture := setupNoGitLocalAssignmentTestFixture(t)
 
 	for _, tc := range []struct {
 		name string
@@ -881,18 +1155,18 @@ func TestNoGitLocalAssignmentRejectsIneligibleLinkedConfigScope(t *testing.T) {
 		{name: "unassigned internal symlink inside tau", path: internalLink},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := runConnectionCmd("assign", "sample", "--path", tc.path); !errors.Is(err, workspaceconnection.ErrAssignmentScopeIneligible) {
+			if _, err := fixture.run("assign", "sample", "--path", tc.path); !errors.Is(err, workspaceconnection.ErrAssignmentScopeIneligible) {
 				t.Fatalf("assign --path %s error = %v, want ErrAssignmentScopeIneligible", tc.path, err)
 			}
-			if entries, err := os.ReadDir(filepath.Join(configDir, "assignments")); err == nil && len(entries) > 0 {
+			if entries, err := os.ReadDir(filepath.Join(fixture.configDir, "assignments")); err == nil && len(entries) > 0 {
 				t.Fatalf("ineligible assign unexpectedly created assignment files: %v", entries)
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
-			if _, err := runConnectionCmd("inspect", "--path", tc.path); err == nil || !strings.Contains(err.Error(), "connection assign") {
+			if _, err := fixture.run("inspect", "--path", tc.path); err == nil || !strings.Contains(err.Error(), "connection assign") {
 				t.Fatalf("inspect --path %s error = %v, want missing assignment", tc.path, err)
 			}
-			if _, err := runConnectionCmd("clear", "--yes", "--path", tc.path); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+			if _, err := fixture.run("clear", "--yes", "--path", tc.path); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
 				t.Fatalf("clear --path %s error = %v, want ErrAssignmentNotFound", tc.path, err)
 			}
 		})
@@ -900,47 +1174,24 @@ func TestNoGitLocalAssignmentRejectsIneligibleLinkedConfigScope(t *testing.T) {
 
 	// Once the project root has an assignment, an internal symlink inside tau/
 	// resolves to that parent scope across inspect, connect, replace, and clear.
-	if _, err := runConnectionCmd("assign", "sample", "--path", root); err != nil {
+	if _, err := fixture.run("assign", "sample", "--path", root); err != nil {
 		t.Fatalf("assign root: %v", err)
 	}
-	out, err := runConnectionCmd("inspect", "--path", internalLink, "--output", "json")
-	if err != nil {
-		t.Fatalf("inspect internal symlink with parent assignment: %v", err)
-	}
-	var inspected workspaceConnectionInspection
-	if err := json.Unmarshal([]byte(out), &inspected); err != nil {
-		t.Fatalf("unmarshal inspect output %q: %v", out, err)
-	}
+	inspected := fixture.inspect(internalLink)
 	if inspected.Source != "local assignment" || inspected.Workspace != "sample" || inspected.WorkspaceUID != "uid-sample" {
 		t.Fatalf("inspect(internal symlink) = %#v, want sample local assignment", inspected)
 	}
-	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
-		Workspace:         "sample",
-		WorkspaceUID:      "uid-sample",
-		AuthorizationMode: workspaceconnection.AuthorizationModeClusterWide,
-		ContextName:       "aks-flex",
-		SystemNamespace:   "tau-system",
-		Namespace:         "sample-ns",
-		Queue:             "jobqueue",
-	}}
-	connectCmd := newWorkspaceConnectionCmdWithEnsurer(ensurer)
-	connectCmd.SetOut(&bytes.Buffer{})
-	connectCmd.SetErr(&bytes.Buffer{})
-	connectCmd.SetContext(context.Background())
-	connectCmd.SetArgs([]string{internalLink})
-	if err := connectCmd.Execute(); err != nil {
-		t.Fatalf("connect(internal symlink): %v", err)
+	discoveries := fixture.connect(internalLink)
+	if len(discoveries) != 1 || discoveries[0].RepositoryRoot != root {
+		t.Fatalf("connect(internal symlink) discoveries = %#v, want root %q", discoveries, root)
 	}
-	if len(ensurer.discoveries) != 1 || ensurer.discoveries[0].RepositoryRoot != root {
-		t.Fatalf("connect(internal symlink) discoveries = %#v, want root %q", ensurer.discoveries, root)
-	}
-	if _, err := runConnectionCmd("assign", "other", "--replace", "--path", internalLink); err != nil {
+	if _, err := fixture.run("assign", "other", "--replace", "--path", internalLink); err != nil {
 		t.Fatalf("replace via internal symlink: %v", err)
 	}
-	if _, err := runConnectionCmd("clear", "--yes", "--path", internalLink); err != nil {
+	if _, err := fixture.run("clear", "--yes", "--path", internalLink); err != nil {
 		t.Fatalf("clear via internal symlink: %v", err)
 	}
-	if _, err := runConnectionCmd("inspect", "--path", root); err == nil || !strings.Contains(err.Error(), "connection assign") {
+	if _, err := fixture.run("inspect", "--path", root); err == nil || !strings.Contains(err.Error(), "connection assign") {
 		t.Fatalf("inspect(root) after clear via internal symlink = %v, want missing assignment", err)
 	}
 }
@@ -989,8 +1240,15 @@ func TestExternalSymlinkToNoCatalogRepoUsesLexicalBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolution.Connection.Git || resolution.Connection.StartDir != link {
-		t.Fatalf("external no-catalog symlink route = %#v, want non-Git lexical config %q", resolution.Connection, link)
+	if resolution.Connection.Git ||
+		resolution.Connection.StartDir != externalDir ||
+		resolution.Connection.ConfigPath != link {
+		t.Fatalf(
+			"external no-catalog symlink route = %#v, want non-Git start %q and config %q",
+			resolution.Connection,
+			externalDir,
+			link,
+		)
 	}
 }
 
