@@ -22,7 +22,10 @@ import (
 
 const AssignmentSchema = "tau.workspace.assignment.v1"
 
-var ErrAssignmentNotFound = errors.New("Tau workspace assignment not found")
+var (
+	ErrAssignmentNotFound        = errors.New("Tau workspace assignment not found")
+	ErrAssignmentScopeIneligible = errors.New("Tau workspace assignment scope is ineligible")
+)
 
 type AssignmentScope struct {
 	RepositoryRoot     string
@@ -309,6 +312,9 @@ func AssignmentDiscoveryForBoundary(
 		return Discovery{}, Assignment{}, AssignmentScope{}, "", parentErr
 	}
 	if !ok {
+		if !checkScope {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
+		}
 		return Discovery{}, Assignment{}, scope, path, err
 	}
 	parentScope := AssignmentScope{
@@ -320,9 +326,22 @@ func AssignmentDiscoveryForBoundary(
 	parentDiscovery, parentAssignment, parentPath, parentAssignErr := AssignmentDiscovery(configDir, parentScope)
 	if parentAssignErr != nil {
 		if errors.Is(parentAssignErr, ErrAssignmentNotFound) {
+			if !checkScope {
+				return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
+			}
 			return Discovery{}, Assignment{}, scope, path, err
 		}
 		return Discovery{}, Assignment{}, parentScope, parentPath, parentAssignErr
 	}
 	return parentDiscovery, parentAssignment, parentScope, parentPath, nil
+}
+
+func ineligibleAssignmentScopeError(boundary repository.Boundary) error {
+	return fmt.Errorf(
+		"%w: %w: %s resolves to %s",
+		ErrAssignmentNotFound,
+		ErrAssignmentScopeIneligible,
+		boundary.LexicalRoot,
+		boundary.Root,
+	)
 }

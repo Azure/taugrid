@@ -123,6 +123,16 @@ func resolveRunRequest(
 			if resolution.Connection.StartDir == "" {
 				resolution.Connection.StartDir = cwd
 			}
+			if explicit.Original == "" && input.ConfigPath != "" {
+				absConfig, absErr := filepath.Abs(input.ConfigPath)
+				if absErr != nil {
+					return runRequestResolution{}, fmt.Errorf("resolve discovered run config %s: %w", input.ConfigPath, absErr)
+				}
+				absConfig = filepath.Clean(absConfig)
+				if filepath.Dir(absConfig) == resolution.Connection.StartDir {
+					resolution.Connection.StartDir = absConfig
+				}
+			}
 		}
 		return resolution, nil
 	}

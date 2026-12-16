@@ -255,8 +255,78 @@ func TestAssignmentDiscoveryForBoundaryNoGitEscapingConfigSymlink(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, _, err := AssignmentDiscoveryForBoundary(configDir, linkBoundary); !errors.Is(err, ErrAssignmentNotFound) {
-		t.Fatalf("AssignmentDiscoveryForBoundary(%s) error = %v, want ErrAssignmentNotFound", linkConfig, err)
+	_, _, linkScope, _, err := AssignmentDiscoveryForBoundary(configDir, linkBoundary)
+	if !errors.Is(err, ErrAssignmentNotFound) || !errors.Is(err, ErrAssignmentScopeIneligible) {
+		t.Fatalf("AssignmentDiscoveryForBoundary(%s) error = %v, want ErrAssignmentNotFound + ErrAssignmentScopeIneligible", linkConfig, err)
+	}
+	if linkScope != (AssignmentScope{}) {
+		t.Fatalf("AssignmentDiscoveryForBoundary(%s) scope = %#v, want zero ineligible scope", linkConfig, linkScope)
+	}
+}
+
+func TestAssignmentDiscoveryForBoundaryNoGitInternalConfigSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(root, "other")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	actualConfig := filepath.Join(otherDir, "pong.yaml")
+	if err := os.WriteFile(actualConfig, []byte("name: pong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tauDir := filepath.Join(root, "tau")
+	if err := os.MkdirAll(tauDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkConfig := filepath.Join(tauDir, "pong.yaml")
+	if err := os.Symlink(actualConfig, linkConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	linkBoundary, err := repository.Resolve(linkConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configDir := t.TempDir()
+	_, _, emptyScope, _, err := AssignmentDiscoveryForBoundary(configDir, linkBoundary)
+	if !errors.Is(err, ErrAssignmentNotFound) || !errors.Is(err, ErrAssignmentScopeIneligible) {
+		t.Fatalf("unassigned internal symlink error = %v, want ErrAssignmentNotFound + ErrAssignmentScopeIneligible", err)
+	}
+	if emptyScope != (AssignmentScope{}) {
+		t.Fatalf("unassigned internal symlink scope = %#v, want zero ineligible scope", emptyScope)
+	}
+
+	rootScope := AssignmentScope{
+		RepositoryRoot:     root,
+		RealRepositoryRoot: realRoot,
+		ProjectRoot:        root,
+		RealProjectRoot:    realRoot,
+	}
+	if _, _, err := SaveAssignment(
+		configDir,
+		rootScope,
+		assignmentTestDescriptor("parent-ws", "aks-flex"),
+		"parent-uid",
+		"cached",
+		false,
+		time.Now(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	gotDiscovery, _, gotScope, _, err := AssignmentDiscoveryForBoundary(configDir, linkBoundary)
+	if err != nil {
+		t.Fatalf("assigned internal symlink discovery: %v", err)
+	}
+	if gotScope != rootScope || gotDiscovery.Descriptor.Workspace != "parent-ws" {
+		t.Fatalf("assigned internal symlink = (%#v, %#v), want parent-ws at %#v", gotDiscovery, gotScope, rootScope)
 	}
 }
 
