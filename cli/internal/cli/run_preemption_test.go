@@ -35,7 +35,7 @@ func TestRenderedMultiNodeJobPreemptionPolicy(t *testing.T) {
 				Runtime: profile.Runtime{Image: "registry.example.com/runtime:test"},
 			}, jobrender.Options{
 				Name: "multi-job", Namespace: "tau", ScriptPath: script,
-				Launcher: "torchrun", Nodes: 2, ProcessesPerNode: 1,
+				Launcher: "torchrun", Nodes: 2, ProcessesPerNode: 1, CPURequest: "100m",
 				QueueName: "demo-queue", PriorityTier: "default", PodPreemptionPolicy: policy,
 			})
 			if err != nil {
@@ -90,7 +90,7 @@ func TestRenderedPriorityTierPreemptionPolicy(t *testing.T) {
 				var err error
 				if engine == "job" {
 					manifest, err = jobrender.Render(p, jobrender.Options{
-						Name: "tier-job", Namespace: "nightly", Command: []string{"true"}, QueueName: "jobqueue",
+						Name: "tier-job", Namespace: "nightly", Command: []string{"true"}, CPURequest: "100m", QueueName: "jobqueue",
 						PriorityTier: tier, PodPreemptionPolicy: "PreemptLowerPriority",
 					})
 				} else {
