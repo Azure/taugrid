@@ -174,17 +174,46 @@ func readyClusterProfileClientForProfiles(
 	profiles ...profile.ResolvedWorkloadProfile,
 ) dynamic.Interface {
 	t.Helper()
-	profiles = append([]profile.ResolvedWorkloadProfile(nil), profiles...)
-	for i := range profiles {
-		profiles[i].Conditions = []metav1.Condition{{
+	ready := make([]profile.ResolvedWorkloadProfile, len(profiles))
+	for i, item := range profiles {
+		item.Conditions = []metav1.Condition{{
 			Type:               profile.ConditionReady,
 			Status:             metav1.ConditionTrue,
 			ObservedGeneration: generation,
 			Reason:             "Ready",
 			Message:            "ready",
 		}}
+		ready[i] = item
 	}
-	hash, err := profile.ProfileSetHash(profiles)
+	return clusterProfileClientForProfiles(t, generation, stale, ready...)
+}
+
+func clusterProfileProviderWithConditions(
+	t *testing.T,
+	generation int64,
+	profiles ...profile.ResolvedWorkloadProfile,
+) *profile.Provider {
+	t.Helper()
+	return profile.NewClusterProvider(clusterProfileClientForProfiles(t, generation, false, profiles...))
+}
+
+func clusterProfileClientForProfiles(
+	t *testing.T,
+	generation int64,
+	stale bool,
+	profiles ...profile.ResolvedWorkloadProfile,
+) dynamic.Interface {
+	t.Helper()
+	copied := make([]profile.ResolvedWorkloadProfile, len(profiles))
+	var readyCount int32
+	for i, item := range profiles {
+		item.Conditions = append([]metav1.Condition(nil), item.Conditions...)
+		copied[i] = item
+		if profile.ValidateReady(item, generation) == nil {
+			readyCount++
+		}
+	}
+	hash, err := profile.ProfileSetHash(copied)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,25 +221,33 @@ func readyClusterProfileClientForProfiles(
 	if stale {
 		observedGeneration--
 	}
+	driftedCount := int32(len(copied)) - readyCount
 	status, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&profile.ProfileSetStatus{
 		ObservedGeneration: observedGeneration,
-		Observed:           int32(len(profiles)),
-		Ready:              int32(len(profiles)),
+		Observed:           int32(len(copied)),
+		Ready:              readyCount,
+		Drifted:            driftedCount,
 		ProfileSetHash:     hash,
-		Profiles:           profiles,
+		Profiles:           copied,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
-		Conditions []metav1.Condition `json:"conditions"`
-	}{Conditions: []metav1.Condition{{
+	aggregateCondition := metav1.Condition{
 		Type:               profile.ConditionWorkloadProfilesReady,
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: generation,
 		Reason:             "WorkloadProfilesReady",
 		Message:            "ready",
-	}}})
+	}
+	if driftedCount > 0 {
+		aggregateCondition.Status = metav1.ConditionFalse
+		aggregateCondition.Reason = "WorkloadProfilesNotReady"
+		aggregateCondition.Message = "one or more workload profiles are not ready"
+	}
+	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
+		Conditions []metav1.Condition `json:"conditions"`
+	}{Conditions: []metav1.Condition{aggregateCondition}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,66 +272,6 @@ func readyClusterProfileClientForProfiles(
 		t.Fatal(err)
 	}
 	return client
-}
-
-func clusterProfileProviderWithConditions(
-	t *testing.T,
-	generation int64,
-	profiles ...profile.ResolvedWorkloadProfile,
-) *profile.Provider {
-	t.Helper()
-	copied := make([]profile.ResolvedWorkloadProfile, len(profiles))
-	for i, item := range profiles {
-		item.Conditions = append([]metav1.Condition(nil), item.Conditions...)
-		copied[i] = item
-	}
-	hash, err := profile.ProfileSetHash(copied)
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&profile.ProfileSetStatus{
-		ObservedGeneration: generation,
-		Observed:           int32(len(copied)),
-		Ready:              int32(len(copied)),
-		ProfileSetHash:     hash,
-		Profiles:           copied,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
-		Conditions []metav1.Condition `json:"conditions"`
-	}{Conditions: []metav1.Condition{{
-		Type:               profile.ConditionWorkloadProfilesReady,
-		Status:             metav1.ConditionTrue,
-		ObservedGeneration: generation,
-		Reason:             "WorkloadProfilesReady",
-		Message:            "ready",
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cluster := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "tau.azure.com/v1alpha1",
-		"kind":       "TauCluster",
-		"metadata": map[string]any{
-			"name":       profile.TauClusterName,
-			"generation": generation,
-		},
-		"status": map[string]any{
-			"workloadProfiles": status,
-			"conditions":       conditions["conditions"],
-		},
-	}}
-	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	if _, err := client.Resource(profile.TauClusterGVR).Create(
-		context.Background(),
-		cluster,
-		metav1.CreateOptions{},
-	); err != nil {
-		t.Fatal(err)
-	}
-	return profile.NewClusterProvider(client)
 }
 
 func hotVolumeCapacityDeferredProfile(

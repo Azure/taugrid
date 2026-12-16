@@ -644,4 +644,71 @@ func TestProviderDefersOnlyHotVolumeCapacity(t *testing.T) {
 			t.Fatalf("implicit strict Select() error = %v", err)
 		}
 	})
+
+	t.Run("worker count filter keeps deferred match eligible when another worker count is ready", func(t *testing.T) {
+		singleDeferred := capacityOnly("single-node")
+		singleDeferred.GPUsPerWorker = 8
+		singleDeferred.WorkerCount = 1
+		twoNodeReady := readyProviderProfile("two-node", 7)
+		twoNodeReady.GPUsPerWorker = 8
+		twoNodeReady.WorkerCount = 2
+		twoNodeReady.Placement = PlacementSameNetworkDomain
+
+		provider := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{twoNodeReady, singleDeferred}, nil))
+		gpus := int32(8)
+		workers := int32(1)
+		got, err := provider.Select(context.Background(), SelectionRequest{
+			Namespace:              "alpha",
+			Team:                   "research",
+			Lane:                   "training",
+			GPUsPerWorker:          &gpus,
+			WorkerCount:            &workers,
+			DeferHotVolumeCapacity: true,
+		})
+		if err != nil || got.Profile.Name != "single-node" || !got.HotVolumeCapacityDeferred {
+			t.Fatalf("Select(workerCount=1) = %#v, %v", got, err)
+		}
+	})
+
+	t.Run("preferred worker count breaks ties among deferred profiles and selects ready alternative", func(t *testing.T) {
+		singleDeferred := capacityOnly("single-node")
+		singleDeferred.GPUsPerWorker = 8
+		singleDeferred.WorkerCount = 1
+		twoNodeDeferred := capacityOnly("two-node")
+		twoNodeDeferred.GPUsPerWorker = 8
+		twoNodeDeferred.WorkerCount = 2
+		twoNodeDeferred.Placement = PlacementSameNetworkDomain
+		twoNodeReady := readyProviderProfile("two-node", 7)
+		twoNodeReady.GPUsPerWorker = 8
+		twoNodeReady.WorkerCount = 2
+		twoNodeReady.Placement = PlacementSameNetworkDomain
+
+		gpus := int32(8)
+		preferOne := int32(1)
+		bothDeferred := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{twoNodeDeferred, singleDeferred}, nil))
+		got, err := bothDeferred.Select(context.Background(), SelectionRequest{
+			Namespace:              "alpha",
+			Team:                   "research",
+			Lane:                   "training",
+			GPUsPerWorker:          &gpus,
+			PreferWorkerCount:      &preferOne,
+			DeferHotVolumeCapacity: true,
+		})
+		if err != nil || got.Profile.Name != "single-node" || !got.HotVolumeCapacityDeferred {
+			t.Fatalf("Select(both deferred, prefer=1) = %#v, %v", got, err)
+		}
+
+		readyAlt := NewClusterProvider(clusterClient(t, 7, []ResolvedWorkloadProfile{twoNodeReady, singleDeferred}, nil))
+		got, err = readyAlt.Select(context.Background(), SelectionRequest{
+			Namespace:              "alpha",
+			Team:                   "research",
+			Lane:                   "training",
+			GPUsPerWorker:          &gpus,
+			PreferWorkerCount:      &preferOne,
+			DeferHotVolumeCapacity: true,
+		})
+		if err != nil || got.Profile.Name != "two-node" || got.HotVolumeCapacityDeferred {
+			t.Fatalf("Select(ready alt, prefer=1) = %#v, %v", got, err)
+		}
+	})
 }

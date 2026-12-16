@@ -1775,3 +1775,108 @@ policy:
 		t.Fatalf("submitted = %q (nodes=%d), want %q (nodes=1)", submittedProfile, submittedNodes, xlReady.Name)
 	}
 }
+
+func TestResumeDefersSingleWorkerProfileWhenTwoNodeIsReadyWithoutTorchrun(t *testing.T) {
+	const generation int64 = 11
+	root := multiProjectRunRoutingRepo(t)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	writeRunRoutingFile(t, filepath.Join(root, "alpha", "resume.sh"), "#!/bin/sh\necho resume\n")
+	config := filepath.Join(root, "alpha", "experiments", "resume-hot-ready-2node.yaml")
+	writeRunRoutingFile(t, config, `name: resume-job
+engine: job
+entrypoint: ../resume.sh
+compute:
+  gpus: 8
+runtime:
+  image: busybox:1.36
+policy:
+  workspace: sample
+  team: research
+  lane: large-memory
+`)
+	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+		Workspace:   "sample",
+		ContextName: "catalog-context",
+		Namespace:   "catalog-namespace",
+	}}
+	currentWorkspace := readyWorkspace()
+	currentWorkspace.Spec.Queue = "jobqueue"
+	currentWorkspace.Spec.Target.Namespace = "catalog-namespace"
+	currentWorkspace.Spec.Defaults.OutputRoot = "/data/workspaces/sample"
+	currentWorkspace.Status.Target.ResolvedNamespace = "catalog-namespace"
+	currentWorkspace.Status.Queue.LocalQueue = "tau-ws-sample"
+	currentWorkspace.Status.Queue.ClusterQueue = "legacy-cq"
+
+	xlReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xlReady.Name = "azure.research.large-memory.xl"
+	xlReady.Applicability.Namespaces = []string{"catalog-namespace"}
+	xlReady.Applicability.Teams = []string{"research"}
+	xlReady.Applicability.Lanes = []string{"large-memory"}
+	xlReady.Placement = profile.PlacementSameHost
+	xlReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "catalog-namespace", Name: "jobqueue", ClusterQueue: "legacy-cq",
+	}}
+	twoNodeReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	twoNodeReady.Name = "azure.research.large-memory.2node"
+	twoNodeReady.Applicability.Namespaces = []string{"catalog-namespace"}
+	twoNodeReady.Applicability.Teams = []string{"research"}
+	twoNodeReady.Applicability.Lanes = []string{"large-memory"}
+	twoNodeReady.Placement = profile.PlacementSameNetworkDomain
+	twoNodeReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "catalog-namespace", Name: "jobqueue", ClusterQueue: "legacy-cq",
+	}}
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+
+	profileCalls := 0
+	deleteCalls := 0
+	var submittedProfile string
+	var submittedNodes int
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return ensurer },
+		resumeCommandHooks{
+			capacityPollInterval: time.Millisecond,
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+				return currentWorkspace, nil
+			},
+			resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+				profileCalls++
+				if profileCalls < 3 {
+					return selectRunWorkloadProfile(ctx, options, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlDeferred))
+				}
+				return selectRunWorkloadProfile(ctx, options, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil || job.Options.selectedWorkloadProfile == nil {
+					t.Fatalf("missing resolved job profile: %#v", target)
+				}
+				submittedProfile = job.Options.profileName
+				submittedNodes = job.Options.nodes
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "resume-job", "--project", "alpha", "--config", config})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if profileCalls != 3 || deleteCalls != 1 {
+		t.Fatalf("profileCalls=%d deleteCalls=%d, want 3/1", profileCalls, deleteCalls)
+	}
+	if submittedProfile != xlReady.Name || submittedNodes != 1 {
+		t.Fatalf("submitted = %q (nodes=%d), want %q (nodes=1)", submittedProfile, submittedNodes, xlReady.Name)
+	}
+}
