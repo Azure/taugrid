@@ -50,6 +50,7 @@ func discoveredPoolInventory(ctx context.Context, reader client.Reader, cluster 
 	}
 	byFlavor := map[string]corev1.ResourceList{}
 	classes := map[string]string{}
+	nodesByFlavor := map[string][]*corev1.Node{}
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		class := node.Labels[labelkeys.LabelGPUClass]
@@ -67,6 +68,7 @@ func discoveredPoolInventory(ctx context.Context, reader client.Reader, cluster 
 			return nil, fmt.Errorf("GPU classes %q and %q resolve to the same flavor %q", previous, class, name)
 		}
 		classes[name] = class
+		nodesByFlavor[name] = append(nodesByFlavor[name], node)
 		if byFlavor[name] == nil {
 			byFlavor[name] = corev1.ResourceList{}
 		}
@@ -128,7 +130,14 @@ func discoveredPoolInventory(ctx context.Context, reader client.Reader, cluster 
 	var quotas []tauv1alpha1.TauResourceQuota
 	for _, name := range names {
 		if class, found := classes[name]; found {
-			flavors = append(flavors, discoveredGPUFlavor{name: name, gpuClass: class, nodeLabels: cluster.Spec.Nodes.Selector})
+			nodeTaints, customNodeTaints := discoveredFlavorNodeTaints(nodesByFlavor[name])
+			flavors = append(flavors, discoveredGPUFlavor{
+				name:             name,
+				gpuClass:         class,
+				nodeLabels:       cluster.Spec.Nodes.Selector,
+				nodeTaints:       nodeTaints,
+				customNodeTaints: customNodeTaints,
+			})
 		}
 		for _, resourceName := range resources {
 			quotas = append(quotas, tauv1alpha1.TauResourceQuota{

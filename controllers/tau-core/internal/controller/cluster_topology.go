@@ -260,10 +260,13 @@ func desiredNodeTopologyLabels(node *corev1.Node) (map[string]string, error) {
 	}
 	infiniband := false
 
-	sourceSite := node.Labels[labelFlexSite]
+	sourceSite, siteLabelKey, err := resolveExternalTopologyLabel(node, labelUnboundedSite, labelFlexSite)
+	if err != nil {
+		return baseline, err
+	}
 	if sourceSite != "" {
 		if problems := validation.IsDNS1123Label(sourceSite); len(problems) > 0 {
-			return baseline, fmt.Errorf("node %q has invalid %s label", node.Name, labelFlexSite)
+			return baseline, fmt.Errorf("node %q has invalid %s label", node.Name, siteLabelKey)
 		}
 		provider := strings.ToLower(node.Labels[labelAKSCloud])
 		if provider == "" {
@@ -273,10 +276,13 @@ func desiredNodeTopologyLabels(node *corev1.Node) (map[string]string, error) {
 			return baseline, fmt.Errorf("node %q has invalid %s label", node.Name, labelAKSCloud)
 		}
 		site := networkDomainLabel(provider+"-site", sourceSite)
-		sourceDomain := node.Labels[labelFlexNetworkDomain]
+		sourceDomain, domainLabelKey, err := resolveExternalTopologyLabel(node, labelUnboundedNetworkDomain, labelFlexNetworkDomain)
+		if err != nil {
+			return baseline, err
+		}
 		if sourceDomain != "" {
 			if problems := validation.IsValidLabelValue(sourceDomain); len(problems) > 0 {
-				return baseline, fmt.Errorf("node %q has invalid %s label", node.Name, labelFlexNetworkDomain)
+				return baseline, fmt.Errorf("node %q has invalid %s label", node.Name, domainLabelKey)
 			}
 			infiniband = true
 			domain = networkDomainLabel(provider+"-fabric", sourceDomain)
@@ -291,7 +297,7 @@ func desiredNodeTopologyLabels(node *corev1.Node) (map[string]string, error) {
 	}
 
 	if isAzureNode(node) && isExternalAzureNode(node) {
-		return baseline, fmt.Errorf("Azure Flex node %q must set %s", node.Name, labelFlexSite)
+		return baseline, fmt.Errorf("Azure Flex node %q must set %s (or %s)", node.Name, labelUnboundedSite, labelFlexSite)
 	}
 	if !isAzureNode(node) {
 		return baseline, nil
@@ -313,13 +319,31 @@ func desiredNodeTopologyLabels(node *corev1.Node) (map[string]string, error) {
 	}, nil
 }
 
+func resolveExternalTopologyLabel(node *corev1.Node, canonicalKey, legacyKey string) (string, string, error) {
+	canonical := strings.TrimSpace(node.Labels[canonicalKey])
+	legacy := strings.TrimSpace(node.Labels[legacyKey])
+	if canonical != "" && legacy != "" && canonical != legacy {
+		return "", canonicalKey, fmt.Errorf("node %q has conflicting %s (%q) and %s (%q) labels", node.Name, canonicalKey, canonical, legacyKey, legacy)
+	}
+	if canonical != "" {
+		return canonical, canonicalKey, nil
+	}
+	if legacy != "" {
+		return legacy, legacyKey, nil
+	}
+	return "", "", nil
+}
+
 func providerAcceleratorDomain(node *corev1.Node, fallback string) (string, error) {
-	source := node.Labels[labelFlexAcceleratorDomain]
+	source, labelKey, err := resolveExternalTopologyLabel(node, labelUnboundedAcceleratorDomain, labelFlexAcceleratorDomain)
+	if err != nil {
+		return fallback, err
+	}
 	if source == "" {
 		return fallback, nil
 	}
 	if problems := validation.IsValidLabelValue(source); len(problems) > 0 {
-		return fallback, fmt.Errorf("node %q has invalid %s label", node.Name, labelFlexAcceleratorDomain)
+		return fallback, fmt.Errorf("node %q has invalid %s label", node.Name, labelKey)
 	}
 	provider := strings.ToLower(node.Labels[labelAKSCloud])
 	if provider == "" {

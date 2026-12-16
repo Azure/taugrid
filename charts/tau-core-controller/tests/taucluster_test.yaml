@@ -17,10 +17,10 @@ tests:
           path: spec.queues.shareTeamQuotas
           value: true
       - equal:
-          path: spec.nodes.labelRules[14].match.labels["nvidia.com/gpu.product"]
+          path: spec.nodes.labelRules[0].match.labels["nvidia.com/gpu.product"]
           value: distinct-product
       - equal:
-          path: spec.nodes.labelRules[14].labels["tau.azure.com/gpu-class"]
+          path: spec.nodes.labelRules[0].labels["tau.azure.com/gpu-class"]
           value: distinct
       - notExists:
           path: spec.queues.capacityTeamRef
@@ -34,7 +34,7 @@ tests:
       - equal:
           path: spec.queues.ownership
           value: External
-  - it: reconciles the reviewed AKS GPU label catalog by default
+  - it: leaves nodeLabelRules empty by default so the controller built-in GPU catalog classifies nodes
     asserts:
       - equal:
           path: spec.managementMode
@@ -44,40 +44,7 @@ tests:
           value: Retain
       - lengthEqual:
           path: spec.nodes.labelRules
-          count: 14
-      - equal:
-          path: spec.nodes.labelRules[0].match.vmSizes[0]
-          value: Standard_NV6ads_A10_v5
-      - equal:
-          path: spec.nodes.labelRules[0].labels["kueue.azure.com/gpu-series"]
-          value: nvads-a10-v5
-      - equal:
-          path: spec.nodes.labelRules[0].labels["tau.azure.com/gpu-class"]
-          value: a10-4gb
-      - equal:
-          path: spec.nodes.labelRules[4].labels["tau.azure.com/gpu-class"]
-          value: a100-80gb
-      - equal:
-          path: spec.nodes.labelRules[4].labels["kueue.azure.com/gpu-series"]
-          value: nc24ads-a100-v4
-      - equal:
-          path: spec.nodes.labelRules[10].labels["tau.azure.com/gpu-class"]
-          value: h100-80gb
-      - equal:
-          path: spec.nodes.labelRules[11].labels["tau.azure.com/gpu-class"]
-          value: h200-141gb
-      - equal:
-          path: spec.nodes.labelRules[12].labels["tau.azure.com/gpu-class"]
-          value: gb200-192gb
-      - equal:
-          path: spec.nodes.labelRules[13].match.vmSizes[1]
-          value: Standard_ND128isrG5_GB300_v6
-      - equal:
-          path: spec.nodes.labelRules[13].labels["tau.azure.com/gpu-class"]
-          value: gb300-288gb
-      - equal:
-          path: spec.nodes.labelRules[9].labels["tau.azure.com/gpu-class"]
-          value: h100-95gb
+          count: 0
       - equal:
           path: spec.queues.ownership
           value: External

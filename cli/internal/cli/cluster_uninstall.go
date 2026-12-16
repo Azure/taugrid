@@ -122,17 +122,26 @@ func validateClusterUninstallSpec(spec clusterUninstallSpec) error {
 	return nil
 }
 
+const (
+	defaultBaselineCPUTopology = "taugrid-cpu-topology"
+	controllerManagedSelector  = "app.kubernetes.io/managed-by=tau-core-controller"
+)
+
 type baselineQueuePolicy struct {
 	Known        bool
 	Enabled      bool
 	ClusterQueue string
 	Flavor       string
 	Topology     string
+	CPUTopology  string
 }
 
 func (q baselineQueuePolicy) objects() []string {
 	objects := []string{"clusterqueue/" + q.ClusterQueue, "resourceflavor/" + q.Flavor}
-	if q.Topology != "" {
+	if q.CPUTopology != "" {
+		objects = append(objects, "topology/"+q.CPUTopology)
+	}
+	if q.Topology != "" && q.Topology != q.CPUTopology {
 		objects = append(objects, "topology/"+q.Topology)
 	}
 	return objects
@@ -143,6 +152,7 @@ func tauGridBaselineQueue(cmd *cobra.Command, spec clusterUninstallSpec) baselin
 		ClusterQueue: "jobqueue",
 		Flavor:       "taugrid-default-cpu",
 		Topology:     "taugrid-gpu-topology",
+		CPUTopology:  defaultBaselineCPUTopology,
 	}
 	raw, err := tauGridReleaseValues(cmd, spec.KubeContext, spec.Release, spec.Namespace)
 	if err != nil {
@@ -170,6 +180,7 @@ func tauGridBaselineQueue(cmd *cobra.Command, spec clusterUninstallSpec) baselin
 	policy.Flavor = cmp.Or(queue.Flavor.Name, defaults.Flavor)
 	if queue.Topology.Enabled == nil || *queue.Topology.Enabled {
 		policy.Topology = cmp.Or(queue.Topology.Name, defaults.Topology)
+		policy.CPUTopology = defaults.CPUTopology
 	}
 	return policy
 }
@@ -202,11 +213,15 @@ func chartReferenceName(reference string) string {
 }
 
 func drainTauGridQueuePolicy(cmd *cobra.Command, spec clusterUninstallSpec, queue baselineQueuePolicy) bool {
-	if queue.Known && !queue.Enabled {
-		return false
-	}
 	exists, err := tauGridReleaseExists(cmd, spec.KubeContext, spec.Release, spec.Namespace)
 	if err != nil || !exists {
+		return false
+	}
+	if queue.Known && !queue.Enabled {
+		if err := cleanupControllerManagedQueuePolicy(cmd.Context(), spec); err != nil {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Cannot remove controller-managed topology/flavors (%v); %s may remain in the cluster.\n",
+				err, cmp.Or(queue.Topology, "taugrid-gpu-topology"))
+		}
 		return false
 	}
 	if !queue.Known {
@@ -235,6 +250,10 @@ func drainTauGridQueuePolicy(cmd *cobra.Command, spec clusterUninstallSpec, queu
 			err, strings.Join(queue.objects(), ", "))
 		return false
 	}
+	if err := cleanupControllerManagedQueuePolicy(cmd.Context(), spec); err != nil {
+		fmt.Fprintf(cmd.ErrOrStderr(), "Cannot remove controller-managed topology/flavors (%v); %s may remain in the cluster.\n",
+			err, strings.Join(queue.objects(), ", "))
+	}
 	present, err := queuePolicyPresent(cmd.Context(), spec, queue)
 	if err != nil || present {
 		reason := "could not be confirmed removed"
@@ -247,6 +266,43 @@ func drainTauGridQueuePolicy(cmd *cobra.Command, spec clusterUninstallSpec, queu
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "Removed the queue policy (%s) while Kueue was still running.\n", strings.Join(queue.objects(), ", "))
 	return true
+}
+
+var cleanupControllerManagedQueuePolicy = func(ctx context.Context, spec clusterUninstallSpec) error {
+	return cleanupControllerManagedQueuePolicyWithRunner(ctx, kube.New(spec.KubeContext), spec.Timeout)
+}
+
+func cleanupControllerManagedQueuePolicyWithRunner(ctx context.Context, runner validateNodesRunner, timeout string) error {
+	if _, err := runner.Raw(ctx, []string{
+		"patch", "clusters.tau.azure.com", "cluster",
+		"--type=merge",
+		"-p", `{"spec":{"managementMode":"Observe"}}`,
+	}, nil); err != nil && !isKubectlNotFoundError(err) {
+		return fmt.Errorf("pause TauCluster reconciliation: %w", err)
+	}
+	waitTimeout := cmp.Or(strings.TrimSpace(timeout), "5m")
+	for _, resource := range []string{"resourceflavors.kueue.x-k8s.io", "topologies.kueue.x-k8s.io"} {
+		if _, err := runner.Raw(ctx, []string{
+			"delete", resource,
+			"--selector", controllerManagedSelector,
+			"--ignore-not-found",
+			"--wait=true",
+			"--timeout=" + waitTimeout,
+		}, nil); err != nil && !isKubectlNotFoundError(err) {
+			return fmt.Errorf("delete controller-managed %s: %w", resource, err)
+		}
+	}
+	return nil
+}
+
+func isKubectlNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "notfound") ||
+		strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "the server doesn't have a resource type")
 }
 
 var queuePolicyPresent = func(ctx context.Context, spec clusterUninstallSpec, queue baselineQueuePolicy) (bool, error) {

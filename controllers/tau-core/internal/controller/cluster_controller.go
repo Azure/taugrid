@@ -18,6 +18,7 @@ import (
 
 	tauv1alpha1 "github.com/Azure/taugrid/controllers/tau-core/api/v1alpha1"
 	"github.com/Azure/taugrid/controllers/tau-core/internal/labelkeys"
+	"github.com/Azure/taugrid/core/topology"
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
@@ -190,7 +191,8 @@ func nodeLabelChangePredicate() predicate.Predicate {
 			if !oldOK || !newOK {
 				return false
 			}
-			if oldNode.Spec.ProviderID != newNode.Spec.ProviderID {
+			if oldNode.Spec.ProviderID != newNode.Spec.ProviderID ||
+				!apiequality.Semantic.DeepEqual(oldNode.Spec.Taints, newNode.Spec.Taints) {
 				return true
 			}
 			if capacityNodeEligible(oldNode) != capacityNodeEligible(newNode) ||
@@ -215,31 +217,25 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 ) (nodeReconcileState, error) {
 	generation := cluster.Generation
 	rules := cluster.Spec.Nodes.LabelRules
-	if len(rules) == 0 {
-		return nodeReconcileState{
-			nodesCondition:     condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoNodeLabelRules", "no node topology labels are declared", generation),
-			driftCondition:     condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionFalse, "NoNodeLabelDrift", "no node topology labels are declared", generation),
-			ownershipCondition: condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were found", generation),
-		}, nil
-	}
-
-	if err := validateNodeLabelRules(rules); err != nil {
-		message := err.Error()
-		return nodeReconcileState{
-			nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "InvalidNodeLabelRules", message, generation),
-			driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionUnknown, "InvalidNodeLabelRules", message, generation),
-			ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were evaluated", generation),
-			reconciliationFailed: true,
-		}, nil
-	}
-	if err := validateNodeLabelRuleConflicts(rules); err != nil {
-		message := "conflicting node label rules: " + err.Error()
-		return nodeReconcileState{
-			nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "ConflictingNodeLabelRules", message, generation),
-			driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelRuleConflict", message, generation),
-			ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionTrue, "ConflictingNodeLabelRules", message, generation),
-			reconciliationFailed: true,
-		}, nil
+	if len(rules) > 0 {
+		if err := validateNodeLabelRules(rules); err != nil {
+			message := err.Error()
+			return nodeReconcileState{
+				nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "InvalidNodeLabelRules", message, generation),
+				driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionUnknown, "InvalidNodeLabelRules", message, generation),
+				ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionFalse, "NoConflictObserved", "no node topology label conflicts were evaluated", generation),
+				reconciliationFailed: true,
+			}, nil
+		}
+		if err := validateNodeLabelRuleConflicts(rules); err != nil {
+			message := "conflicting node label rules: " + err.Error()
+			return nodeReconcileState{
+				nodesCondition:       condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionFalse, "ConflictingNodeLabelRules", message, generation),
+				driftCondition:       condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelRuleConflict", message, generation),
+				ownershipCondition:   condition(tauv1alpha1.ConditionOwnershipConflict, metav1.ConditionTrue, "ConflictingNodeLabelRules", message, generation),
+				reconciliationFailed: true,
+			}, nil
+		}
 	}
 
 	var nodes corev1.NodeList
@@ -263,6 +259,9 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		desiredLabels, matched, err := desiredNodeLabels(node, rules)
+		if !matched && err == nil {
+			desiredLabels, matched = topology.ClassifyNodeLabels(node.Labels)
+		}
 		if !matched {
 			continue
 		}
@@ -314,7 +313,12 @@ func (r *TauClusterReconciler) reconcileNodeLabels(
 		state.driftCondition = condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionTrue, "NodeLabelDrift", message, generation)
 		state.reconciliationFailed = true
 	case state.status.Observed == 0:
-		state.nodesCondition = condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoMatchingNodes", "no nodes currently match the configured VM-size rules; no node labels need reconciliation", generation)
+		unclassifiedGPUs := countUnclassifiedGPUNodes(nodes.Items)
+		message := "no nodes currently match the configured node label rules; no node labels need reconciliation"
+		if unclassifiedGPUs > 0 {
+			message = fmt.Sprintf("no nodes match the configured node label rules, but %d GPU node(s) lack %s; configure tauCluster.extraNodeLabelRules to classify external GPU nodes", unclassifiedGPUs, labelkeys.LabelGPUClass)
+		}
+		state.nodesCondition = condition(tauv1alpha1.ConditionNodesReady, metav1.ConditionTrue, "NoMatchingNodes", message, generation)
 		state.driftCondition = condition(tauv1alpha1.ConditionDriftDetected, metav1.ConditionFalse, "NoNodeLabelDrift", "no matching nodes were discovered", generation)
 	case state.status.Drifted > 0:
 		message := fmt.Sprintf("%d of %d matching nodes need topology label reconciliation", state.status.Drifted, state.status.Observed)
@@ -455,6 +459,20 @@ func nodeHasLabels(node *corev1.Node, desired map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func countUnclassifiedGPUNodes(nodes []corev1.Node) int {
+	count := 0
+	for i := range nodes {
+		node := &nodes[i]
+		if strings.TrimSpace(node.Labels[labelkeys.LabelGPUClass]) != "" {
+			continue
+		}
+		if nodeHasGPUCapacity(node) {
+			count++
+		}
+	}
+	return count
 }
 
 func tauClusterStatus(

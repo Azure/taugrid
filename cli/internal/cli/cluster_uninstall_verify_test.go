@@ -142,9 +142,62 @@ func stubQueuePolicyPresent(t *testing.T, present bool) {
 	t.Cleanup(func() { queuePolicyPresent = original })
 }
 
+func TestClusterUninstallCleansControllerManagedTopologyAndFlavors(t *testing.T) {
+	runner := &fakeRawRunner{
+		outputs: map[string]string{
+			fakeRawKey("patch", "clusters.tau.azure.com", "cluster", "--type=merge", "-p", `{"spec":{"managementMode":"Observe"}}`):                              "taucluster.tau.azure.com/cluster patched",
+			fakeRawKey("delete", "resourceflavors.kueue.x-k8s.io", "--selector", controllerManagedSelector, "--ignore-not-found", "--wait=true", "--timeout=2m"): "",
+			fakeRawKey("delete", "topologies.kueue.x-k8s.io", "--selector", controllerManagedSelector, "--ignore-not-found", "--wait=true", "--timeout=2m"):      "",
+		},
+	}
+	if err := cleanupControllerManagedQueuePolicyWithRunner(context.Background(), runner, "2m"); err != nil {
+		t.Fatalf("cleanupControllerManagedQueuePolicyWithRunner() error = %v", err)
+	}
+	if len(runner.calls) != 3 {
+		t.Fatalf("expected 3 kubectl calls (patch TauCluster, delete ResourceFlavors, delete Topologies), got %d: %v", len(runner.calls), runner.calls)
+	}
+	if !strings.Contains(strings.Join(runner.calls[0], " "), "patch clusters.tau.azure.com cluster") ||
+		!strings.Contains(strings.Join(runner.calls[0], " "), `"managementMode":"Observe"`) {
+		t.Fatalf("first call must pause TauCluster reconciliation, got: %v", runner.calls[0])
+	}
+	if !strings.Contains(strings.Join(runner.calls[1], " "), "delete resourceflavors.kueue.x-k8s.io --selector app.kubernetes.io/managed-by=tau-core-controller") {
+		t.Fatalf("second call must delete controller-managed ResourceFlavors, got: %v", runner.calls[1])
+	}
+	if !strings.Contains(strings.Join(runner.calls[2], " "), "delete topologies.kueue.x-k8s.io --selector app.kubernetes.io/managed-by=tau-core-controller") {
+		t.Fatalf("third call must delete controller-managed Topologies, got: %v", runner.calls[2])
+	}
+}
+
+func TestClusterUninstallRunsControllerCleanupWhenBaselineQueueDisabled(t *testing.T) {
+	var calls [][]string
+	installFakeHelmWithRelease(t,
+		installedRelease(`{"baselineQueue":{"enabled":false}}`, deployedMetadataFor("taugrid", "0.4.10")),
+		recordHelm(&calls))
+	cleaned := false
+	original := cleanupControllerManagedQueuePolicy
+	cleanupControllerManagedQueuePolicy = func(context.Context, clusterUninstallSpec) error {
+		cleaned = true
+		return nil
+	}
+	t.Cleanup(func() { cleanupControllerManagedQueuePolicy = original })
+
+	if _, err := runCluster(t, "uninstall", "--yes"); err != nil {
+		t.Fatalf("uninstall errored: %v", err)
+	}
+	if !cleaned {
+		t.Fatal("uninstall must still clean up controller-managed Topology/ResourceFlavors when baselineQueue.enabled=false")
+	}
+	if len(calls) != 1 || calls[0][0] != "uninstall" {
+		t.Fatalf("Helm calls = %#v, want uninstall only", calls)
+	}
+}
+
 func TestMain(m *testing.M) {
 	queuePolicyPresent = func(context.Context, clusterUninstallSpec, baselineQueuePolicy) (bool, error) {
 		return false, errors.New("queuePolicyPresent must be stubbed with stubQueuePolicyPresent in tests that reach a successful drain")
+	}
+	cleanupControllerManagedQueuePolicy = func(context.Context, clusterUninstallSpec) error {
+		return nil
 	}
 	os.Exit(m.Run())
 }

@@ -132,3 +132,98 @@ metadata:
 		}
 	}
 }
+
+type freshInstallCRDRunner struct {
+	tauCRDs string
+	rayCRDs string
+	steps   *[]string
+}
+
+func (r freshInstallCRDRunner) Raw(_ context.Context, args []string, stdin []byte) (string, error) {
+	if args[0] == "get" {
+		if len(args) > 2 && args[1] == "crd" {
+			if strings.HasSuffix(args[2], ".tau.azure.com") {
+				return r.tauCRDs, nil
+			}
+			if strings.HasSuffix(args[2], ".ray.io") {
+				return r.rayCRDs, nil
+			}
+		}
+		return `{"items":[]}`, nil
+	}
+	step := args[0]
+	if containsArg(args, "--dry-run=server") {
+		step = "validate"
+	}
+	*r.steps = append(*r.steps, step)
+	return "", nil
+}
+
+func TestClusterInstallUpgradesLeftoverTauCRDsOnFreshInstall(t *testing.T) {
+	crd, err := os.ReadFile("../../../charts/tau-core-controller/crds/tau.azure.com_workspaces.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installFakeInstallationValidation(t)
+	originalHelm := runHelmCommand
+	var steps []string
+	runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+		switch args[0] {
+		case "list":
+			_, _ = io.WriteString(out, `[]`)
+		case "get":
+			_, _ = io.WriteString(out, "{}")
+		case "template":
+			steps = append(steps, "render")
+			_, _ = out.Write(crd)
+		case "upgrade":
+			steps = append(steps, "helm")
+		default:
+			t.Fatalf("unexpected Helm command: %v", args)
+		}
+		return nil
+	}
+	t.Cleanup(func() { runHelmCommand = originalHelm })
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return freshInstallCRDRunner{
+			tauCRDs: `{"kind":"CustomResourceDefinition","metadata":{"name":"clusters.tau.azure.com"}}`,
+			rayCRDs: `{"items":[{"metadata":{"name":"rayjobs.ray.io"},"spec":{"versions":[{"name":"v1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}]}`,
+			steps:   &steps,
+		}
+	}
+
+	if _, err := runCluster(t, "install"); err != nil {
+		t.Fatalf("fresh install with leftover CRDs errored: %v", err)
+	}
+	want := []string{"render", "validate", "apply", "wait", "helm", "helm"}
+	if !reflect.DeepEqual(steps, want) {
+		t.Fatalf("steps = %v, want %v", steps, want)
+	}
+}
+
+func TestClusterInstallRejectsIncompatibleExistingRayCRDs(t *testing.T) {
+	installFakeInstallationValidation(t)
+	originalHelm := runHelmCommand
+	runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+		if args[0] == "list" {
+			_, _ = io.WriteString(out, `[]`)
+			return nil
+		}
+		t.Fatalf("Helm should not run when ray.io CRDs are incompatible: %v", args)
+		return nil
+	}
+	t.Cleanup(func() { runHelmCommand = originalHelm })
+	var steps []string
+	newInstallationCheckRunner = func(string) installationcheck.Runner {
+		return freshInstallCRDRunner{
+			tauCRDs: "",
+			rayCRDs: `{"items":[{"metadata":{"name":"rayjobs.ray.io"},"spec":{"versions":[{"name":"v1alpha1","served":true}]},"status":{"conditions":[{"type":"Established","status":"True"}]}}]}`,
+			steps:   &steps,
+		}
+	}
+
+	_, err := runCluster(t, "install")
+	if err == nil || !strings.Contains(err.Error(), "rayjobs.ray.io (missing served v1)") {
+		t.Fatalf("expected incompatible ray.io CRD error, got: %v", err)
+	}
+}

@@ -398,6 +398,78 @@ func TestTauClusterNoMatchingNodesIsReady(t *testing.T) {
 	}
 }
 
+func TestTauClusterBuiltInCatalogClassifiesAKSAndExternalNodes(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	cluster := &tauv1alpha1.TauCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: tauv1alpha1.TauClusterSingletonName},
+		Spec: tauv1alpha1.TauClusterSpec{
+			ManagementMode: tauv1alpha1.ClusterManagementModeReconcile,
+			Nodes: tauv1alpha1.TauClusterNodesSpec{
+				LabelRules: []tauv1alpha1.TauNodeLabelRule{{
+					Match:  tauv1alpha1.TauNodeMatch{Labels: map[string]string{labelUnboundedSite: "custom-site"}},
+					Labels: map[string]string{labelkeys.LabelGPUClass: "custom-override"},
+				}},
+			},
+		},
+	}
+	aksH200 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "aks-h200",
+			Labels: map[string]string{
+				azureVMSizeLabel: "Standard_ND96isr_H200_v5",
+			},
+		},
+		Spec: corev1.NodeSpec{ProviderID: "azure:///aks-h200"},
+	}
+	externalB200 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gpu-07-03",
+			Labels: map[string]string{
+				labelAzureManaged:        "false",
+				labelUnboundedSite:       "dapple",
+				"nvidia.com/gpu.product": "NVIDIA-B200",
+			},
+		},
+	}
+	overridden := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "custom-gpu",
+			Labels: map[string]string{
+				labelAzureManaged:        "false",
+				labelUnboundedSite:       "custom-site",
+				"nvidia.com/gpu.product": "NVIDIA-B200",
+			},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(cluster, aksH200, externalB200, overridden).
+		WithStatusSubresource(&tauv1alpha1.TauCluster{}).
+		Build()
+	reconciler := &TauClusterReconciler{Client: c}
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name}}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	for name, want := range map[string]map[string]string{
+		"aks-h200":   {labelkeys.LabelGPUClass: "h200-141gb", "kueue.azure.com/gpu-series": "nd-h200-v5"},
+		"gpu-07-03":  {labelkeys.LabelGPUClass: "b200-180gb"},
+		"custom-gpu": {labelkeys.LabelGPUClass: "custom-override"},
+	} {
+		var got corev1.Node
+		if err := c.Get(ctx, client.ObjectKey{Name: name}, &got); err != nil {
+			t.Fatalf("Get Node %q: %v", name, err)
+		}
+		for key, wantValue := range want {
+			if got.Labels[key] != wantValue {
+				t.Fatalf("Node %q label %s = %q, want %q", name, key, got.Labels[key], wantValue)
+			}
+		}
+	}
+}
+
 func TestTauClusterReconcileRejectsConflictingRulesWithoutMatchingNodes(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

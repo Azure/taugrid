@@ -52,6 +52,8 @@ const (
 	GPUClassH10080GB            = "h100-80gb"
 	GPUClassH10095GB            = "h100-95gb"
 	GPUClassH200141GB           = "h200-141gb"
+	GPUClassB200180GB           = "b200-180gb"
+	GPUClassGB10                = "gb10"
 	GPUClassGB200192GB          = "gb200-192gb"
 	GPUClassGB300288GB          = "gb300-288gb"
 	LabelTeam                   = workloadmeta.LabelTeam
@@ -104,20 +106,7 @@ func WithoutKueueTopologyAnnotations(annotations map[string]string) map[string]s
 
 var labelValueRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9_.]*[a-z0-9])?$`)
 
-var supportedGPUClasses = []string{
-	GPUClassAny,
-	GPUClassA104GB,
-	GPUClassA108GB,
-	GPUClassA1012GB,
-	GPUClassA1024GB,
-	GPUClassA10040GB,
-	GPUClassA10080GB,
-	GPUClassH10080GB,
-	GPUClassH10095GB,
-	GPUClassH200141GB,
-	GPUClassGB200192GB,
-	GPUClassGB300288GB,
-}
+var supportedGPUClasses = catalogSupportedGPUClasses()
 
 func SupportedGPUClasses() []string {
 	return append([]string(nil), supportedGPUClasses...)

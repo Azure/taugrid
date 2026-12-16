@@ -20,9 +20,10 @@ const (
 
 	defaultReadinessQueryTimeout = 30 * time.Second
 
-	tauControllerName = "tau-core-controller"
-	tauClusterName    = "cluster"
-	quotaGuardName    = "tau-quota-approval-guard"
+	tauControllerName     = "tau-core-controller"
+	tauClusterName        = "cluster"
+	quotaGuardName        = "tau-quota-approval-guard"
+	defaultKueueNamespace = "kueue-system"
 )
 
 type Runner interface {
@@ -32,6 +33,8 @@ type Runner interface {
 type Options struct {
 	Release            string
 	SystemNamespace    string
+	KueueNamespace     string
+	KubeRayNamespace   string
 	Timeout            time.Duration
 	PollInterval       time.Duration
 	QueryTimeout       time.Duration
@@ -41,10 +44,11 @@ type Options struct {
 type Component string
 
 const (
-	ComponentKueue   Component = "Kueue"
-	ComponentKubeRay Component = "KubeRay"
-	ComponentTauCore Component = "Tau controller"
-	ComponentPortal  Component = "Portal"
+	ComponentKueue         Component = "Kueue"
+	ComponentKubeRay       Component = "KubeRay"
+	ComponentTauCore       Component = "Tau controller"
+	ComponentPortal        Component = "Portal"
+	ComponentBaselineQueue Component = "Baseline queue"
 )
 
 type chartComponent struct {
@@ -66,7 +70,10 @@ var componentSwitches = []chartComponent{
 
 func DisabledComponents(helmValues []byte) ([]Component, error) {
 	var values struct {
-		Components  map[string]any `json:"components"`
+		Components    map[string]any `json:"components"`
+		BaselineQueue struct {
+			Enabled *bool `json:"enabled"`
+		} `json:"baselineQueue"`
 		TauGridCore struct {
 			Portal struct {
 				Enabled *bool `json:"enabled"`
@@ -91,6 +98,9 @@ func DisabledComponents(helmValues []byte) ([]Component, error) {
 	}
 	if !tauGridCoreEnabled || (values.TauGridCore.Portal.Enabled != nil && !*values.TauGridCore.Portal.Enabled) {
 		disabled = append(disabled, ComponentPortal)
+	}
+	if values.BaselineQueue.Enabled != nil && !*values.BaselineQueue.Enabled {
+		disabled = append(disabled, ComponentBaselineQueue)
 	}
 	return disabled, nil
 }
@@ -218,6 +228,10 @@ func Check(ctx context.Context, runner Runner, opts Options) Report {
 	for _, component := range chartComponents {
 		name := string(component.name)
 		switch {
+		case component.name == ComponentKueue && slices.Contains(opts.DisabledComponents, ComponentKueue):
+			results = append(results, checkBYOKueue(ctx, runner, opts))
+		case component.name == ComponentKubeRay && slices.Contains(opts.DisabledComponents, ComponentKubeRay):
+			results = append(results, checkBYOKubeRay(ctx, runner, opts))
 		case slices.Contains(opts.DisabledComponents, component.name):
 			results = append(results, skip(name, fmt.Sprintf("components.%s.enabled is false in the Helm release", component.valuesKey)))
 		case listErr != nil:
@@ -246,7 +260,11 @@ func Check(ctx context.Context, runner Runner, opts Options) Report {
 			checkTauCluster(ctx, runner),
 		)
 	}
-	results = append(results, checkBaselineQueue(ctx, runner, opts.Release))
+	if slices.Contains(opts.DisabledComponents, ComponentBaselineQueue) {
+		results = append(results, checkExternalClusterQueues(ctx, runner))
+	} else {
+		results = append(results, checkBaselineQueue(ctx, runner, opts.Release))
+	}
 	if slices.Contains(opts.DisabledComponents, ComponentTauCore) {
 		results = append(results, skip("Quota guard", "components.tauCoreController.enabled is false in the Helm release"))
 	} else {
@@ -328,6 +346,7 @@ func numericVersionPart(value string) (int, error) {
 type deploymentDoc struct {
 	Metadata struct {
 		Name       string            `json:"name"`
+		Namespace  string            `json:"namespace"`
 		Generation int64             `json:"generation"`
 		Labels     map[string]string `json:"labels"`
 	} `json:"metadata"`

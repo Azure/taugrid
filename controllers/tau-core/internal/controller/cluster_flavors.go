@@ -28,11 +28,13 @@ const (
 )
 
 type discoveredGPUFlavor struct {
-	name       string
-	gpuClass   string
-	capacity   resource.Quantity
-	hostSlots  resource.Quantity
-	nodeLabels map[string]string
+	name             string
+	gpuClass         string
+	capacity         resource.Quantity
+	hostSlots        resource.Quantity
+	nodeLabels       map[string]string
+	nodeTaints       []corev1.Taint
+	customNodeTaints bool
 }
 
 func (r *TauClusterReconciler) reconcileDiscoveredGPUFlavors(
@@ -140,6 +142,7 @@ func (r *TauClusterReconciler) discoverGPUFlavors(ctx context.Context) ([]discov
 
 	capacityByClass := make(map[string]resource.Quantity)
 	hostSlotsByClass := make(map[string]resource.Quantity)
+	nodesByClass := make(map[string][]*corev1.Node)
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
 		gpuClass := strings.TrimSpace(node.Labels[labelkeys.LabelGPUClass])
@@ -147,6 +150,7 @@ func (r *TauClusterReconciler) discoverGPUFlavors(ctx context.Context) ([]discov
 		if gpuClass == "" || capacity.Sign() <= 0 {
 			continue
 		}
+		nodesByClass[gpuClass] = append(nodesByClass[gpuClass], node)
 		total := capacityByClass[gpuClass]
 		total.Add(capacity)
 		capacityByClass[gpuClass] = total
@@ -166,14 +170,99 @@ func (r *TauClusterReconciler) discoverGPUFlavors(ctx context.Context) ([]discov
 
 	flavors := make([]discoveredGPUFlavor, 0, len(classes))
 	for _, gpuClass := range classes {
+		nodeTaints, customNodeTaints := discoveredFlavorNodeTaints(nodesByClass[gpuClass])
 		flavors = append(flavors, discoveredGPUFlavor{
-			name:      discoveredGPUFlavorName(gpuClass),
-			gpuClass:  gpuClass,
-			capacity:  capacityByClass[gpuClass],
-			hostSlots: hostSlotsByClass[gpuClass],
+			name:             discoveredGPUFlavorName(gpuClass),
+			gpuClass:         gpuClass,
+			capacity:         capacityByClass[gpuClass],
+			hostSlots:        hostSlotsByClass[gpuClass],
+			nodeTaints:       nodeTaints,
+			customNodeTaints: customNodeTaints,
 		})
 	}
 	return flavors, nil
+}
+
+func isExternalGPUFlavorNode(node *corev1.Node) bool {
+	return isExternalAzureNode(node) ||
+		strings.TrimSpace(node.Labels[labelUnboundedSite]) != "" ||
+		strings.TrimSpace(node.Labels[labelFlexSite]) != ""
+}
+
+func discoveredFlavorNodeTaints(nodes []*corev1.Node) ([]corev1.Taint, bool) {
+	if len(nodes) == 0 {
+		return nil, false
+	}
+	hasExternal := false
+	for _, node := range nodes {
+		if isExternalGPUFlavorNode(node) {
+			hasExternal = true
+			break
+		}
+	}
+	if !hasExternal {
+		return nil, false
+	}
+	var common []corev1.Taint
+	for _, candidate := range gpuAdmissionTaints(nodes[0]) {
+		shared := true
+		for _, node := range nodes[1:] {
+			if !nodeHasGPUAdmissionTaint(node, candidate) {
+				shared = false
+				break
+			}
+		}
+		if shared {
+			common = append(common, candidate)
+		}
+	}
+	sort.Slice(common, func(i, j int) bool {
+		if common[i].Key != common[j].Key {
+			return common[i].Key < common[j].Key
+		}
+		if common[i].Value != common[j].Value {
+			return common[i].Value < common[j].Value
+		}
+		return common[i].Effect < common[j].Effect
+	})
+	return common, true
+}
+
+func gpuAdmissionTaints(node *corev1.Node) []corev1.Taint {
+	seen := make(map[string]struct{})
+	var taints []corev1.Taint
+	for _, taint := range node.Spec.Taints {
+		if !isGPUAdmissionTaint(taint) {
+			continue
+		}
+		key := taint.Key + "\x00" + taint.Value + "\x00" + string(taint.Effect)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		taints = append(taints, corev1.Taint{
+			Key:    taint.Key,
+			Value:  taint.Value,
+			Effect: taint.Effect,
+		})
+	}
+	return taints
+}
+
+func nodeHasGPUAdmissionTaint(node *corev1.Node, target corev1.Taint) bool {
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == target.Key && taint.Value == target.Value && taint.Effect == target.Effect {
+			return true
+		}
+	}
+	return false
+}
+
+func isGPUAdmissionTaint(taint corev1.Taint) bool {
+	if taint.Effect != corev1.TaintEffectNoSchedule {
+		return false
+	}
+	return (taint.Key == "sku" && taint.Value == "gpu") || taint.Key == nvidiaGPUResourceName
 }
 
 func discoveredGPUFlavorName(gpuClass string) string {
@@ -187,22 +276,38 @@ func desiredDiscoveredGPUFlavor(flavor discoveredGPUFlavor) *unstructured.Unstru
 		labelManagedBy:          labelManagedByValue,
 		labelkeys.LabelGPUClass: flavor.gpuClass,
 	})
-	object.Object["spec"] = map[string]any{
+	spec := map[string]any{
 		"nodeLabels": map[string]any{
 			"kubernetes.io/os":      "linux",
 			labelkeys.LabelGPUClass: flavor.gpuClass,
 		},
-		"nodeTaints": []any{
+		"topologyName": tauGPUNodeTopologyName,
+	}
+	if !flavor.customNodeTaints {
+		spec["nodeTaints"] = []any{
 			map[string]any{
 				"key":    "sku",
 				"value":  "gpu",
 				"effect": string(corev1.TaintEffectNoSchedule),
 			},
-		},
-		"topologyName": tauGPUNodeTopologyName,
+		}
+	} else if len(flavor.nodeTaints) > 0 {
+		taints := make([]any, 0, len(flavor.nodeTaints))
+		for _, taint := range flavor.nodeTaints {
+			entry := map[string]any{
+				"key":    taint.Key,
+				"effect": string(taint.Effect),
+			}
+			if taint.Value != "" {
+				entry["value"] = taint.Value
+			}
+			taints = append(taints, entry)
+		}
+		spec["nodeTaints"] = taints
 	}
+	object.Object["spec"] = spec
 	for key, value := range flavor.nodeLabels {
-		object.Object["spec"].(map[string]any)["nodeLabels"].(map[string]any)[key] = value
+		spec["nodeLabels"].(map[string]any)[key] = value
 	}
 	return object
 }

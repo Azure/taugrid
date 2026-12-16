@@ -1119,6 +1119,95 @@ func TestAzureNodeDetectionUsesAuthoritativeIdentityLabels(t *testing.T) {
 	}
 }
 
+func TestDesiredNodeTopologyLabelsSupportsCanonicalUnboundedLabels(t *testing.T) {
+	node := topologyTestNode("gb200-hillsboro", map[string]string{
+		labelAzureManaged:               "false",
+		labelUnboundedSite:              "hillsboro",
+		labelUnboundedNetworkDomain:     "ib-fabric-0",
+		labelUnboundedAcceleratorDomain: "nvl72-rack-1",
+	}, "")
+
+	labels, err := desiredNodeTopologyLabels(node)
+	if err != nil {
+		t.Fatalf("desiredNodeTopologyLabels() error = %v", err)
+	}
+	if labels[labelkeys.LabelSite] != "external-site-hillsboro" {
+		t.Fatalf("site = %q, want external-site-hillsboro", labels[labelkeys.LabelSite])
+	}
+	if labels[labelkeys.LabelNetworkDomain] != "external-fabric-ib-fabric-0" {
+		t.Fatalf("network-domain = %q, want external-fabric-ib-fabric-0", labels[labelkeys.LabelNetworkDomain])
+	}
+	if labels[labelkeys.LabelAcceleratorDomain] != "external-accelerator-nvl72-rack-1" {
+		t.Fatalf("accelerator-domain = %q, want external-accelerator-nvl72-rack-1", labels[labelkeys.LabelAcceleratorDomain])
+	}
+	if labels[labelkeys.LabelInfiniband] != "true" {
+		t.Fatalf("infiniband = %q, want true", labels[labelkeys.LabelInfiniband])
+	}
+
+	conflicting := topologyTestNode("conflict-node", map[string]string{
+		labelUnboundedSite: "hillsboro",
+		labelFlexSite:      "dapple",
+	}, "")
+	if _, err := desiredNodeTopologyLabels(conflicting); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("conflicting site labels error = %v, want conflict error", err)
+	}
+}
+
+func TestTauClusterDiscoversExternalGPUFlavorsWithObservedNodeTaints(t *testing.T) {
+	ctx := context.Background()
+	cluster := topologyTestCluster()
+	untaintedB200 := topologyTestNode("gpu-07-03", map[string]string{
+		labelAzureManaged:       "false",
+		labelUnboundedSite:      "dapple",
+		labelkeys.LabelGPUClass: "b200-180gb",
+	}, "")
+	setNodeGPUCapacity(untaintedB200, "8")
+
+	taintedGB200 := topologyTestNode("gb200-01", map[string]string{
+		labelAzureManaged:       "false",
+		labelUnboundedSite:      "hillsboro",
+		labelkeys.LabelGPUClass: "gb200-192gb",
+	}, "")
+	taintedGB200.Spec.Taints = []corev1.Taint{{
+		Key:    nvidiaGPUResourceName,
+		Effect: corev1.TaintEffectNoSchedule,
+	}}
+	setNodeGPUCapacity(taintedGB200, "4")
+
+	queue := topologyTestClusterQueue("jobqueue")
+	c := fake.NewClientBuilder().
+		WithScheme(testScheme(t)).
+		WithObjects(cluster, untaintedB200, taintedGB200, queue).
+		WithStatusSubresource(&tauv1alpha1.TauCluster{}).
+		Build()
+	reconciler := &TauClusterReconciler{Client: c}
+
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: cluster.Name}}); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	b200Flavor := newQueueObject(resourceFlavorGVK)
+	if err := c.Get(ctx, client.ObjectKey{Name: discoveredGPUFlavorName("b200-180gb")}, b200Flavor); err != nil {
+		t.Fatalf("Get b200 ResourceFlavor: %v", err)
+	}
+	if taints, found, err := unstructured.NestedSlice(b200Flavor.Object, "spec", "nodeTaints"); err != nil || found {
+		t.Fatalf("untainted external flavor nodeTaints = %#v (found=%v err=%v), want omitted", taints, found, err)
+	}
+
+	gb200Flavor := newQueueObject(resourceFlavorGVK)
+	if err := c.Get(ctx, client.ObjectKey{Name: discoveredGPUFlavorName("gb200-192gb")}, gb200Flavor); err != nil {
+		t.Fatalf("Get gb200 ResourceFlavor: %v", err)
+	}
+	taints, found, err := unstructured.NestedSlice(gb200Flavor.Object, "spec", "nodeTaints")
+	if err != nil || !found {
+		t.Fatalf("tainted external flavor nodeTaints: found=%v err=%v", found, err)
+	}
+	want := []any{map[string]any{"key": nvidiaGPUResourceName, "effect": string(corev1.TaintEffectNoSchedule)}}
+	if !reflect.DeepEqual(taints, want) {
+		t.Fatalf("tainted external flavor nodeTaints = %#v, want %#v", taints, want)
+	}
+}
+
 func topologyTestCluster() *tauv1alpha1.TauCluster {
 	return &tauv1alpha1.TauCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: tauv1alpha1.TauClusterSingletonName},

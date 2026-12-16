@@ -26,11 +26,13 @@ var (
 
 func newClusterValidateInstallationCmd() *cobra.Command {
 	var (
-		kubeContext string
-		release     = defaultTauGridRelease
-		namespace   = defaultTauGridNamespace
-		timeoutText = "5m"
-		pollText    = defaultInstallationValidationPollInterval.String()
+		kubeContext      string
+		release          = defaultTauGridRelease
+		namespace        = defaultTauGridNamespace
+		kueueNamespace   string
+		kubeRayNamespace string
+		timeoutText      = "5m"
+		pollText         = defaultInstallationValidationPollInterval.String()
 	)
 
 	cmd := &cobra.Command{
@@ -71,6 +73,8 @@ KubeRay can still use this command as a gate.`,
 				installationcheck.Options{
 					Release:            release,
 					SystemNamespace:    namespace,
+					KueueNamespace:     kueueNamespace,
+					KubeRayNamespace:   kubeRayNamespace,
 					Timeout:            timeout,
 					PollInterval:       pollInterval,
 					DisabledComponents: disabled,
@@ -84,6 +88,8 @@ KubeRay can still use this command as a gate.`,
 	flags.StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	flags.StringVar(&release, "release", release, "Helm release name")
 	flags.StringVar(&namespace, "namespace", namespace, "namespace containing all TauGrid system components")
+	flags.StringVar(&kueueNamespace, "kueue-namespace", "", "namespace of an existing BYO Kueue installation (default: kueue-system)")
+	flags.StringVar(&kubeRayNamespace, "kuberay-namespace", "", "namespace of an existing BYO KubeRay operator (auto-detected if omitted)")
 	flags.StringVar(&timeoutText, "timeout", timeoutText, "maximum readiness wait")
 	flags.StringVar(&pollText, "poll-interval", pollText, "readiness poll interval")
 	return cmd
