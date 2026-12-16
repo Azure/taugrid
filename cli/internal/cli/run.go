@@ -37,6 +37,7 @@ func newRunCmdWithConnectionFactory(connectionFactory runConnectionEnsurerFactor
 		workspace          string
 		kubeContext        string
 		dryRun             string
+		envOverrides       []string
 		keyVault           string
 		kvTenantID         string
 		kvClientID         string
@@ -72,6 +73,7 @@ See: tau run explain-config`,
 		Example: `  tau run train
   tau run
   tau run mc-rl --config experiments/mc-rl/tau.yaml
+  tau run puffer --env PUFFER_ENV=snake --env 'PUFFER_ARGS=--train.learning_rate=0.003'
   tau run --dry-run=client
   tau run --config examples/market-policy/tau.yaml --dry-run=client
   tau run --config examples/ray-tune-smoke/tau.yaml --dry-run=client
@@ -81,6 +83,9 @@ See: tau run explain-config`,
 			defer func() {
 				runErr = onboarding.Explain(runErr)
 			}()
+			if _, err := parseRunEnvOverrides(envOverrides); err != nil {
+				return err
+			}
 			requestedTarget := ""
 			if len(args) == 1 {
 				requestedTarget = args[0]
@@ -103,7 +108,7 @@ See: tau run explain-config`,
 			if resolvedConfigPath == "" {
 				return fmt.Errorf("no Tau run config found; create tau.yaml or pass --config")
 			}
-			targetOptions, configName, err := loadRunConfig(resolvedConfigPath)
+			targetOptions, configName, err := loadRunConfigWithEnv(resolvedConfigPath, envOverrides)
 			if err != nil {
 				return err
 			}
@@ -293,6 +298,7 @@ See: tau run explain-config`,
 	cmd.Flags().StringVar(&workspace, "workspace", "", "TauWorkspace name to use for namespace, queue, priority, output, and workload identity defaults")
 	cmd.Flags().StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&dryRun, "dry-run", "", "client|server (default: actually apply)")
+	cmd.Flags().StringArrayVar(&envOverrides, "env", nil, "override or add a runtime.env KEY=VAL entry (repeatable; CLI wins over config)")
 	cmd.Flags().StringVar(&keyVault, "key-vault", "", "Azure Key Vault name for runtime.env_kv secret references")
 	cmd.Flags().StringVar(&kvTenantID, "tenant-id", "", "Azure AD tenant ID for Key Vault workload identity")
 	cmd.Flags().StringVar(&kvClientID, "workload-identity-client-id", "", "Managed identity client ID for Key Vault workload identity")

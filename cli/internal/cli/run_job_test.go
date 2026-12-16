@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -933,6 +934,7 @@ func TestExecuteRunJobClientDryRunUsesAuthoritativeProfileRouting(t *testing.T) 
 	o.profileName = "tau-cpu-smoke"
 	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 	o.script = script
+	o.cpuRequest = "100m"
 	o.dryRun = "client"
 	attachAuthoritativeProfileForTest(&o)
 	setAuthoritativeProfileCardinalityForTest(&o, 0, 1)
@@ -976,6 +978,7 @@ func TestExecuteRunJobServerDryRunValidatesAuthoritativeQueue(t *testing.T) {
 	o.profileName = "tau-cpu-smoke"
 	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 	o.script = script
+	o.cpuRequest = "100m"
 	o.dryRun = "server"
 	o.namespace = "team-ns"
 	attachAuthoritativeProfileForTest(&o)
@@ -1007,6 +1010,7 @@ func TestExecuteRunJobClientDryRunWithExplicitValuesDoesNotWarn(t *testing.T) {
 	o.profileName = "tau-cpu-smoke"
 	o.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
 	o.script = script
+	o.cpuRequest = "100m"
 	o.dryRun = "client"
 	o.namespace = "team-ns"
 	o.queue = "team-queue"
@@ -1099,7 +1103,7 @@ func TestRunExpandsGenerateNameForJobAndRayJobWithWorkspaceOutput(t *testing.T) 
 			name:     "job generateName",
 			cfgName:  "puffer5-breakout-",
 			engine:   "job",
-			compute:  "  gpus: 0\n",
+			compute:  "  gpus: 0\n  cpu_request: 100m\n",
 			expanded: true,
 		},
 		{
@@ -1113,7 +1117,7 @@ func TestRunExpandsGenerateNameForJobAndRayJobWithWorkspaceOutput(t *testing.T) 
 			name:     "job deterministic",
 			cfgName:  "puffer5-breakout",
 			engine:   "job",
-			compute:  "  gpus: 0\n",
+			compute:  "  gpus: 0\n  cpu_request: 100m\n",
 			expanded: false,
 		},
 	}
@@ -1698,6 +1702,7 @@ runtime:
   image: python:3.12
 compute:
   gpus: 0
+  cpu_request: 100m
 storage:
   data_pvc: workspace-data
   checkpoint: last.safetensors
@@ -1712,6 +1717,7 @@ runtime:
   image: python:3.12
 compute:
   gpus: 0
+  cpu_request: 100m
 storage:
   data_pvc: workspace-data
   output: /data/fixed-output
@@ -1778,6 +1784,7 @@ func TestRunRetryReusesGeneratedCheckpointDir(t *testing.T) {
 			if engine == "job" {
 				zeroGPUs := 0
 				options.jobGPUs = &zeroGPUs
+				options.cpuRequest = "100m"
 			} else {
 				options.workers = 1
 				options.gpusPerWorker = 0
@@ -1818,5 +1825,538 @@ func TestRunRetryReusesGeneratedCheckpointDir(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func decodeRenderedYAMLDocuments(t *testing.T, rendered string) []map[string]any {
+	t.Helper()
+	dec := yaml.NewDecoder(strings.NewReader(rendered))
+	var docs []map[string]any
+	for {
+		var doc map[string]any
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("decode rendered YAML: %v\n%s", err, rendered)
+		}
+		if len(doc) > 0 {
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+func findRenderedWorkloadDoc(t *testing.T, rendered, kind string) map[string]any {
+	t.Helper()
+	for _, doc := range decodeRenderedYAMLDocuments(t, rendered) {
+		if fmt.Sprint(doc["kind"]) == kind {
+			return doc
+		}
+	}
+	t.Fatalf("rendered YAML missing kind %q:\n%s", kind, rendered)
+	return nil
+}
+
+func extractUniqueContainerEnv(t *testing.T, container map[string]any) map[string]string {
+	t.Helper()
+	rawEnv, ok := container["env"].([]any)
+	if !ok {
+		t.Fatalf("container missing env list: %#v", container)
+	}
+	out := make(map[string]string, len(rawEnv))
+	for _, item := range rawEnv {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected env item: %#v", item)
+		}
+		name, _ := entry["name"].(string)
+		if _, exists := out[name]; exists {
+			t.Fatalf("duplicate env var %q in rendered container env: %#v", name, rawEnv)
+		}
+		if value, hasValue := entry["value"].(string); hasValue {
+			out[name] = value
+		} else {
+			out[name] = ""
+		}
+	}
+	return out
+}
+
+func jobFirstContainer(t *testing.T, doc map[string]any) map[string]any {
+	t.Helper()
+	spec := doc["spec"].(map[string]any)
+	template := spec["template"].(map[string]any)
+	podSpec := template["spec"].(map[string]any)
+	containers := podSpec["containers"].([]any)
+	return containers[0].(map[string]any)
+}
+
+func rayJobContainers(t *testing.T, doc map[string]any) (map[string]any, map[string]any) {
+	t.Helper()
+	spec := doc["spec"].(map[string]any)
+	cluster := spec["rayClusterSpec"].(map[string]any)
+	headGroup := cluster["headGroupSpec"].(map[string]any)
+	headTemplate := headGroup["template"].(map[string]any)
+	headPodSpec := headTemplate["spec"].(map[string]any)
+	headContainer := headPodSpec["containers"].([]any)[0].(map[string]any)
+
+	workerGroups := cluster["workerGroupSpecs"].([]any)
+	workerGroup := workerGroups[0].(map[string]any)
+	workerTemplate := workerGroup["template"].(map[string]any)
+	workerPodSpec := workerTemplate["spec"].(map[string]any)
+	workerContainer := workerPodSpec["containers"].([]any)[0].(map[string]any)
+	return headContainer, workerContainer
+}
+
+func workloadAnnotations(t *testing.T, doc map[string]any) map[string]string {
+	t.Helper()
+	meta := doc["metadata"].(map[string]any)
+	rawAnnotations, _ := meta["annotations"].(map[string]any)
+	out := make(map[string]string, len(rawAnnotations))
+	for key, value := range rawAnnotations {
+		out[key] = fmt.Sprint(value)
+	}
+	return out
+}
+
+func writeEnvOverrideConfig(t *testing.T, engine string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString("name: puffer\nengine: ")
+	b.WriteString(engine)
+	b.WriteString("\nentrypoint: train.py\nruntime:\n  image: example.com/research/puffer:v1\n  env:\n    PUFFER_ENV: pong\n    KEEP_ME: from-config\n")
+	if engine == "job" {
+		b.WriteString("compute:\n  gpus: 1\n")
+	}
+	b.WriteString("policy:\n  namespace: tests\n  queue: team-a\n  disable_default_priorities: true\n")
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return config
+}
+
+func TestRunEnvOverrideDirectJob(t *testing.T) {
+	config := writeEnvOverrideConfig(t, "job")
+	baseRendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+	baseDoc := findRenderedWorkloadDoc(t, baseRendered, "Job")
+	baseHash := workloadAnnotations(t, baseDoc)[workloadmeta.AnnotationConfigHash]
+
+	overrideArgs := []string{
+		"run", "--config", config, "--dry-run=client",
+		"--env", "PUFFER_ENV=breakout",
+		"--env", "PUFFER_ENV=snake",
+		"--env", "PUFFER_ARGS=--env.continuous=1 --train.learning_rate=0.003",
+		"--env", "CUDA_VISIBLE_DEVICES=0,1",
+		"--env", "EMPTY_FLAG=",
+	}
+	rendered := executeTauConfigDryRun(t, overrideArgs)
+	doc := findRenderedWorkloadDoc(t, rendered, "Job")
+	env := extractUniqueContainerEnv(t, jobFirstContainer(t, doc))
+
+	for key, want := range map[string]string{
+		"PUFFER_ENV":           "snake",
+		"KEEP_ME":              "from-config",
+		"PUFFER_ARGS":          "--env.continuous=1 --train.learning_rate=0.003",
+		"CUDA_VISIBLE_DEVICES": "0,1",
+		"EMPTY_FLAG":           "",
+	} {
+		if got, ok := env[key]; !ok || got != want {
+			t.Fatalf("Job env[%q] = %q (present=%v), want %q; env=%v", key, got, ok, want, env)
+		}
+	}
+
+	annotations := workloadAnnotations(t, doc)
+	if annotations[workloadmeta.AnnotationConfigHash] == "" || annotations[workloadmeta.AnnotationConfigHash] == baseHash {
+		t.Fatalf("config hash did not reflect --env override: base=%q override=%q", baseHash, annotations[workloadmeta.AnnotationConfigHash])
+	}
+	if strings.Contains(annotations[workloadmeta.AnnotationTauCommand], "--train.learning_rate=0.003") {
+		t.Fatalf("--env value leaked into command annotation: %q", annotations[workloadmeta.AnnotationTauCommand])
+	}
+}
+
+func TestRunEnvOverrideDirectRayJob(t *testing.T) {
+	config := writeEnvOverrideConfig(t, "rayjob")
+	rendered := executeTauConfigDryRun(t, []string{
+		"run", "--config", config, "--dry-run=client",
+		"--env", "PUFFER_ENV=g2048",
+		"--env", "PUFFER_ARGS=--env.continuous=1 --train.learning_rate=0.003",
+		"--env", "CUDA_VISIBLE_DEVICES=0,1",
+	})
+	doc := findRenderedWorkloadDoc(t, rendered, "RayJob")
+	headContainer, workerContainer := rayJobContainers(t, doc)
+
+	for role, container := range map[string]map[string]any{
+		"head":   headContainer,
+		"worker": workerContainer,
+	} {
+		env := extractUniqueContainerEnv(t, container)
+		for key, want := range map[string]string{
+			"PUFFER_ENV":           "g2048",
+			"KEEP_ME":              "from-config",
+			"PUFFER_ARGS":          "--env.continuous=1 --train.learning_rate=0.003",
+			"CUDA_VISIBLE_DEVICES": "0,1",
+		} {
+			if got, ok := env[key]; !ok || got != want {
+				t.Fatalf("RayJob %s env[%q] = %q (present=%v), want %q", role, key, got, ok, want)
+			}
+		}
+	}
+}
+
+func TestRunEnvOverrideManagedWorkflowInlineAndWrapper(t *testing.T) {
+	t.Run("inline", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		config := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(config, []byte(`schema_version: 1
+name: puffer-managed
+run:
+  entrypoint: train.py
+policy:
+  namespace: tests
+  queue: team-a
+compute:
+  gpus: 1
+runtime:
+  pip:
+    - torch==2.4.0
+  env:
+    - name: PUFFER_ENV
+      value: pong
+    - name: KEEP_ME
+      value: from-manifest
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		baseRendered := executeTauConfigDryRun(t, []string{"run", "--config", config, "--dry-run=client"})
+		baseHash := workloadAnnotations(t, findRenderedWorkloadDoc(t, baseRendered, "Job"))[workloadmeta.AnnotationConfigHash]
+
+		rendered := executeTauConfigDryRun(t, []string{
+			"run", "--config", config, "--dry-run=client",
+			"--env", "PUFFER_ENV=snake",
+			"--env", "PUFFER_ARGS=--env.continuous=1 --train.learning_rate=0.003",
+			"--env", "CUDA_VISIBLE_DEVICES=0,1",
+		})
+		doc := findRenderedWorkloadDoc(t, rendered, "Job")
+		env := extractUniqueContainerEnv(t, jobFirstContainer(t, doc))
+		for key, want := range map[string]string{
+			"PUFFER_ENV":           "snake",
+			"KEEP_ME":              "from-manifest",
+			"PUFFER_ARGS":          "--env.continuous=1 --train.learning_rate=0.003",
+			"CUDA_VISIBLE_DEVICES": "0,1",
+		} {
+			if got, ok := env[key]; !ok || got != want {
+				t.Fatalf("inline managed workflow env[%q] = %q (present=%v), want %q", key, got, ok, want)
+			}
+		}
+		overrideHash := workloadAnnotations(t, doc)[workloadmeta.AnnotationConfigHash]
+		if overrideHash == "" || overrideHash == baseHash {
+			t.Fatalf("inline managed workflow config hash did not change: base=%q override=%q", baseHash, overrideHash)
+		}
+	})
+
+	t.Run("workflow_file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(dir, "workflow.yaml")
+		if err := os.WriteFile(manifestPath, []byte(`schema_version: 1
+name: puffer-wrapper
+compute:
+  gpus: 1
+runtime:
+  pip:
+    - torch==2.4.0
+  env:
+    - name: PUFFER_ENV
+      value: pong
+    - name: MANIFEST_ONLY
+      value: kept
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		config := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(config, []byte(`workflow:
+  file: workflow.yaml
+run:
+  entrypoint: train.py
+policy:
+  namespace: tests
+  queue: team-a
+runtime:
+  env:
+    WRAPPER_ONLY: kept
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rendered := executeTauConfigDryRun(t, []string{
+			"run", "--config", config, "--dry-run=client",
+			"--env", "PUFFER_ENV=breakout",
+			"--env", "CUDA_VISIBLE_DEVICES=0,1",
+		})
+		doc := findRenderedWorkloadDoc(t, rendered, "Job")
+		env := extractUniqueContainerEnv(t, jobFirstContainer(t, doc))
+		for key, want := range map[string]string{
+			"PUFFER_ENV":           "breakout",
+			"MANIFEST_ONLY":        "kept",
+			"WRAPPER_ONLY":         "kept",
+			"CUDA_VISIBLE_DEVICES": "0,1",
+		} {
+			if got, ok := env[key]; !ok || got != want {
+				t.Fatalf("workflow.file managed workflow env[%q] = %q (present=%v), want %q", key, got, ok, want)
+			}
+		}
+	})
+}
+
+func TestRunEnvOverrideValidationAndConflicts(t *testing.T) {
+	config := writeEnvOverrideConfig(t, "job")
+	for _, tc := range []struct {
+		name    string
+		envArg  string
+		wantErr string
+	}{
+		{name: "missing_equals", envArg: "PUFFER_ENV", wantErr: "expected KEY=VAL"},
+		{name: "empty_key", envArg: "=snake", wantErr: "expected KEY=VAL"},
+		{name: "leading_digit_key", envArg: "123BAD=snake", wantErr: "C_IDENTIFIER"},
+		{name: "hyphen_key", envArg: "BAD-KEY=snake", wantErr: "C_IDENTIFIER"},
+		{name: "reserved_tau_key", envArg: "TAU_PROFILE=custom", wantErr: "Tau-managed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", config, "--dry-run=client", "--env", tc.envArg})
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("env %q: got error %v, want substring %q", tc.envArg, err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("direct_env_secret_conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		secretConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(secretConfig, []byte(`name: secret-conflict
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 1
+runtime:
+  image: example.com/research/train:v1
+  env_secret:
+    HF_TOKEN: hf-secret:token
+policy:
+  namespace: tests
+  queue: team-a
+  disable_default_priorities: true
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", secretConfig, "--dry-run=client", "--env", "HF_TOKEN=plain"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "runtime.env_secret.HF_TOKEN conflicts") {
+			t.Fatalf("expected env_secret conflict error, got %v", err)
+		}
+	})
+
+	t.Run("managed_env_kv_conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		kvConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(kvConfig, []byte(`schema_version: 1
+name: kv-conflict
+run:
+  entrypoint: train.py
+compute:
+  gpus: 1
+policy:
+  namespace: tests
+  queue: team-a
+runtime:
+  pip:
+    - torch==2.4.0
+  env_kv:
+    HF_TOKEN: my-vault/hf-token
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", kvConfig, "--dry-run=client", "--env", "HF_TOKEN=plain"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "runtime.env_kv.HF_TOKEN conflicts") {
+			t.Fatalf("expected env_kv conflict error, got %v", err)
+		}
+	})
+
+	t.Run("managed_secret_ref_conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		secretRefConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(secretRefConfig, []byte(`schema_version: 1
+name: secret-ref-conflict
+run:
+  entrypoint: train.py
+compute:
+  gpus: 1
+policy:
+  namespace: tests
+  queue: team-a
+runtime:
+  pip:
+    - torch==2.4.0
+  env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-secret
+          key: token
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", secretRefConfig, "--dry-run=client", "--env", "HF_TOKEN=plain"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "secretKeyRef HF_TOKEN conflicts") {
+			t.Fatalf("expected secretKeyRef conflict error, got %v", err)
+		}
+	})
+
+	t.Run("workflow_file_env_kv_conflict", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(dir, "workflow.yaml")
+		if err := os.WriteFile(manifestPath, []byte(`schema_version: 1
+name: wrapper-kv-conflict
+compute:
+  gpus: 1
+runtime:
+  pip:
+    - torch==2.4.0
+  env_kv:
+    HF_TOKEN: my-vault/hf-token
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wrapperConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(wrapperConfig, []byte(`workflow:
+  file: workflow.yaml
+run:
+  entrypoint: train.py
+policy:
+  namespace: tests
+  queue: team-a
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", wrapperConfig, "--dry-run=client", "--env", "HF_TOKEN=plain"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "runtime.env_kv.HF_TOKEN conflicts") {
+			t.Fatalf("expected workflow.file env_kv conflict error, got %v", err)
+		}
+	})
+
+	t.Run("managed_reserved_tau_key", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('train')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		managedConfig := filepath.Join(dir, "tau.yaml")
+		if err := os.WriteFile(managedConfig, []byte(`schema_version: 1
+name: managed-reserved
+run:
+  entrypoint: train.py
+compute:
+  gpus: 1
+policy:
+  namespace: tests
+  queue: team-a
+runtime:
+  pip:
+    - torch==2.4.0
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", managedConfig, "--dry-run=client", "--env", "TAU_METRICS_HISTORY=/tmp/evil.jsonl"})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "Tau-managed") {
+			t.Fatalf("expected Tau-managed reserved key error on managed workflow, got %v", err)
+		}
+	})
+}
+
+func TestRunResumeEnvOverrideMatchesConfigHash(t *testing.T) {
+	config := writeEnvOverrideConfig(t, "job")
+	runOpts, _, err := loadRunConfigWithEnv(config, []string{"PUFFER_ENV=snake"})
+	if err != nil {
+		t.Fatalf("loadRunConfigWithEnv: %v", err)
+	}
+	routing, restore, err := resolveResumeRoutingWithEnv(
+		&cobra.Command{},
+		filepath.Dir(config),
+		"",
+		config,
+		[]string{"PUFFER_ENV=snake"},
+		"test-ctx",
+		"tests",
+		true,
+		true,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("resolveResumeRoutingWithEnv: %v", err)
+	}
+	defer restore()
+	if routing.TargetOptions.configHash != runOpts.configHash {
+		t.Fatalf("resume configHash = %q, want %q", routing.TargetOptions.configHash, runOpts.configHash)
+	}
+	if !slices.Contains(routing.TargetOptions.env, "PUFFER_ENV=snake") {
+		t.Fatalf("resume env missing overridden PUFFER_ENV=snake: %v", routing.TargetOptions.env)
+	}
+}
+
+func TestRunValidateEnvOverride(t *testing.T) {
+	config := writeEnvOverrideConfig(t, "job")
+	out := executeTauCommand(t, []string{
+		"run", "validate", "--config", config,
+		"--env", "PUFFER_ENV=snake",
+		"--env", "CUDA_VISIBLE_DEVICES=0,1",
+	})
+	if !strings.Contains(out, config+" is valid") {
+		t.Fatalf("validate with --env output = %q", out)
+	}
+
+	cmd := NewRoot()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"run", "validate", "--config", config, "--env", "INVALID"})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "expected KEY=VAL") {
+		t.Fatalf("expected invalid --env rejection in validate, got %v", err)
 	}
 }
