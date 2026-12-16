@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -535,6 +536,58 @@ func TestClusterInstallSurfacesValidationFailure(t *testing.T) {
 	}
 	if strings.Contains(out, "installed and ready") {
 		t.Fatalf("install reported success after validation failure:\n%s", out)
+	}
+}
+
+func TestClusterInstallRetriesTransientReleaseValuesReadDuringReadiness(t *testing.T) {
+	originalHelm := runHelmCommand
+	originalPoll := installationValidationPollInterval
+	installationValidationPollInterval = time.Millisecond
+	t.Cleanup(func() {
+		runHelmCommand = originalHelm
+		installationValidationPollInterval = originalPoll
+	})
+
+	var getValuesCalls int
+	runHelmCommand = func(_ context.Context, _ io.Reader, out, _ io.Writer, args []string) error {
+		switch {
+		case len(args) > 0 && args[0] == "list":
+			_, _ = io.WriteString(out, "[]")
+			return nil
+		case len(args) > 1 && args[0] == "get" && args[1] == "values":
+			getValuesCalls++
+			if getValuesCalls == 1 {
+				return errors.New("transient apiserver error")
+			}
+			_, _ = io.WriteString(out, `{"components":{"kueue":{"enabled":false},"kuberayOperator":{"enabled":false}}}`)
+			return nil
+		}
+		return nil
+	}
+	installFakeInstallationRunner(t, readyInstallationRunner(managedControlPlaneDeploymentsJSON))
+
+	out, err := runCluster(t, "install",
+		"--context", "aks-dev",
+		"--timeout", "1s",
+		"--set", "components.kueue.enabled=false",
+		"--set", "components.kuberayOperator.enabled=false",
+	)
+	if err != nil {
+		t.Fatalf("install errored after transient values read failure: %v\n%s", err, out)
+	}
+	if getValuesCalls != 2 {
+		t.Fatalf("helm get values attempts = %d, want 2", getValuesCalls)
+	}
+	for _, want := range []string{
+		"transient apiserver error",
+		"SKIP  Kueue",
+		"SKIP  KubeRay",
+		"READY: 6/6 checks passed",
+		"TauGrid is installed and ready as Helm release",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("install output missing %q:\n%s", want, out)
+		}
 	}
 }
 

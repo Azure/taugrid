@@ -121,16 +121,15 @@ cloud storage, access policy, and lifecycle outside TauGrid.`,
 			if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallArgs(spec)); err != nil {
 				return err
 			}
-			disabled := disabledTauGridComponents(cmd, spec.KubeContext, spec.Release, spec.Namespace)
 			if err := runTauGridInstallationValidation(
 				cmd.Context(),
 				installationRunner,
 				installationcheck.Options{
-					Release:            spec.Release,
-					SystemNamespace:    spec.Namespace,
-					Timeout:            validationTimeout,
-					PollInterval:       defaultInstallationValidationPollInterval,
-					DisabledComponents: disabled,
+					Release:                   spec.Release,
+					SystemNamespace:           spec.Namespace,
+					Timeout:                   validationTimeout,
+					PollInterval:              installationValidationPollInterval,
+					ResolveDisabledComponents: disabledTauGridComponentsResolver(cmd, spec.KubeContext, spec.Release, spec.Namespace),
 				},
 				cmd.OutOrStdout(),
 			); err != nil {

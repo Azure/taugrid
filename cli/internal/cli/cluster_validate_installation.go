@@ -18,7 +18,8 @@ import (
 const defaultInstallationValidationPollInterval = 5 * time.Second
 
 var (
-	newInstallationCheckRunner = func(kubeContext string) installationcheck.Runner {
+	installationValidationPollInterval = defaultInstallationValidationPollInterval
+	newInstallationCheckRunner         = func(kubeContext string) installationcheck.Runner {
 		return kube.New(kubeContext)
 	}
 	waitForTauGridInstallation = installationcheck.Wait
@@ -64,16 +65,15 @@ KubeRay can still use this command as a gate.`,
 			if pollInterval <= 0 {
 				return fmt.Errorf("invalid --poll-interval: must be greater than zero")
 			}
-			disabled := disabledTauGridComponents(cmd, kubeContext, release, namespace)
 			return runTauGridInstallationValidation(
 				cmd.Context(),
 				newInstallationCheckRunner(kubeContext),
 				installationcheck.Options{
-					Release:            release,
-					SystemNamespace:    namespace,
-					Timeout:            timeout,
-					PollInterval:       pollInterval,
-					DisabledComponents: disabled,
+					Release:                   release,
+					SystemNamespace:           namespace,
+					Timeout:                   timeout,
+					PollInterval:              pollInterval,
+					ResolveDisabledComponents: disabledTauGridComponentsResolver(cmd, kubeContext, release, namespace),
 				},
 				cmd.OutOrStdout(),
 			)
@@ -103,15 +103,29 @@ func runTauGridInstallationValidation(
 	return err
 }
 
-func disabledTauGridComponents(cmd *cobra.Command, kubeContext, release, namespace string) []installationcheck.Component {
-	var disabled []installationcheck.Component
-	values, err := tauGridReleaseValues(cmd, kubeContext, release, namespace)
-	if err == nil {
-		disabled, err = installationcheck.DisabledComponents(values)
+func disabledTauGridComponentsResolver(
+	cmd *cobra.Command,
+	kubeContext, release, namespace string,
+) func(context.Context) ([]installationcheck.Component, error) {
+	var lastWarned string
+	return func(ctx context.Context) ([]installationcheck.Component, error) {
+		var disabled []installationcheck.Component
+		values, err := tauGridReleaseValues(ctx, cmd.InOrStdin(), kubeContext, release, namespace)
+		if err == nil {
+			disabled, err = installationcheck.DisabledComponents(values)
+		}
+		if err != nil {
+			if errText := err.Error(); errText != lastWarned {
+				fmt.Fprintf(
+					cmd.OutOrStdout(),
+					"Cannot read Helm release %s values (%v); validating every component until release values can be read.\n",
+					release,
+					err,
+				)
+				lastWarned = errText
+			}
+			return nil, err
+		}
+		return disabled, nil
 	}
-	if err != nil {
-		fmt.Fprintf(cmd.OutOrStdout(), "Cannot read Helm release %s values (%v); validating every component.\n", release, err)
-		return nil
-	}
-	return disabled
 }
