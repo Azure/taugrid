@@ -229,6 +229,7 @@ engine: job
 entrypoint: ../train.sh
 compute:
   gpus: 0
+  cpu_request: 100m
 runtime:
   image: busybox:1.36
 policy:
@@ -272,6 +273,7 @@ engine: job
 entrypoint: ../train.sh
 compute:
   gpus: 0
+  cpu_request: 100m
 runtime:
   image: busybox:1.36
 policy:
@@ -305,6 +307,7 @@ engine: job
 entrypoint: ../train.sh
 compute:
   gpus: 0
+  cpu_request: 100m
 runtime:
   image: busybox:1.36
 policy:
