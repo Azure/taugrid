@@ -2222,3 +2222,375 @@ policy:
 		t.Fatalf("resumed rayjob output = %q, want %q", gotOutput, recordedOutput)
 	}
 }
+
+func TestValidateMetricsResumeStateLocationChecksClaimRelativePath(t *testing.T) {
+	newOptions := func(output string, volumes, mounts []string) runDispatchOptions {
+		options := defaultRunDispatchOptions()
+		options.engine = "job"
+		options.output = output
+		options.volumeSpecs = volumes
+		options.mountSpecs = mounts
+		options.metricsOffloadEnabled = true
+		return options
+	}
+
+	t.Run("moving same PVC from /data to /data/runs rejected", func(t *testing.T) {
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+			experiment.AnnotationResultPath:       "/data/runs/exp",
+			experiment.AnnotationResultPVC:        "original-pvc",
+			experiment.AnnotationStorageMounts:    `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`,
+		}}
+		options := newOptions("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"})
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`) {
+			t.Fatalf("error = %v, want claim-relative path drift error", err)
+		}
+	})
+
+	t.Run("moving same PVC from /data/runs to /data rejected", func(t *testing.T) {
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+			experiment.AnnotationResultPath:       "/data/runs/exp",
+			experiment.AnnotationResultPVC:        "original-pvc",
+			experiment.AnnotationStorageMounts:    `[{"source":"pvc","path":"/data/runs","source_ref":"original-pvc"}]`,
+		}}
+		options := newOptions("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data"})
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), `from "exp" (mount "/data/runs") to "runs/exp" (mount "/data")`) {
+			t.Fatalf("error = %v, want claim-relative path drift error", err)
+		}
+	})
+
+	t.Run("unchanged same PVC at /data/runs accepted", func(t *testing.T) {
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+			experiment.AnnotationResultPath:       "/data/runs/exp",
+			experiment.AnnotationResultPVC:        "original-pvc",
+			experiment.AnnotationStorageMounts:    `[{"source":"pvc","path":"/data/runs","source_ref":"original-pvc"}]`,
+		}}
+		options := newOptions("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"})
+		if err := validateMetricsResumeStateLocation(snapshot, options, "exp"); err != nil {
+			t.Fatalf("unchanged mount rejected: %v", err)
+		}
+	})
+
+	t.Run("moving same PVC without recorded storage mounts falls back to /data", func(t *testing.T) {
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+			experiment.AnnotationResultPath:       "/data/runs/exp",
+			experiment.AnnotationResultPVC:        "original-pvc",
+		}}
+		options := newOptions("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"})
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`) {
+			t.Fatalf("error = %v, want claim-relative path drift error", err)
+		}
+	})
+}
+
+func TestResumeMetricsJobMovingSamePVCMountFailsBeforeDelete(t *testing.T) {
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: exp
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  volumes:
+    - results=pvc:original-pvc
+  mounts:
+    - results:/data/runs
+experiment:
+  project: sample
+  name: exp-1
+metrics:
+  history:
+    - metrics.jsonl
+  offload:
+    enabled: true
+policy:
+  profile: test-routing
+`)
+	validateCalls := 0
+	deleteCalls := 0
+	executeCalls := 0
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+					workloadmeta.AnnotationResultPath:     "/data/runs/exp",
+					workloadmeta.AnnotationResultPVC:      "original-pvc",
+					workloadmeta.AnnotationStorageMounts:  `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`,
+				}
+				return snapshot, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				validateCalls++
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "exp", "--config", config, "-n", "research"})
+	err := command.Execute()
+	if err == nil || !strings.Contains(err.Error(), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`) {
+		t.Fatalf("resume error = %v, want claim-relative path drift error", err)
+	}
+	if validateCalls != 0 || deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("calls validate=%d delete=%d execute=%d, want all 0", validateCalls, deleteCalls, executeCalls)
+	}
+}
+
+func TestResumeMetricsJobNamedRunsWithNestedMountsAcceptsUnchangedConfig(t *testing.T) {
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: runs
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  volumes:
+    - outer=pvc:outer-pvc
+    - inner=pvc:inner-pvc
+  mounts:
+    - outer:/data
+    - inner:/data/runs
+experiment:
+  project: sample
+  name: exp-1
+metrics:
+  history:
+    - metrics.jsonl
+  offload:
+    enabled: true
+policy:
+  profile: test-routing
+`)
+
+	// Verify initial default output resolution records inner-pvc for /data/runs.
+	initialOpts, _, err := loadRunConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pvcMount, volumes, mounts, err := resolveRunJobStorage(resolveRunJobOptions(initialOpts))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialAnn, initialOut, initialWritable, err := buildRunJobOutputAnnotations("runs", initialOpts.output, pvcMount, volumes, mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !initialWritable || initialOut != "/data/runs" || initialAnn[workloadmeta.AnnotationResultPVC] != "inner-pvc" {
+		t.Fatalf("initial output = %q pvc=%q writable=%v, want /data/runs inner-pvc true", initialOut, initialAnn[workloadmeta.AnnotationResultPVC], initialWritable)
+	}
+
+	executeCalls := 0
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+					workloadmeta.AnnotationResultPath:     initialOut,
+					workloadmeta.AnnotationResultPVC:      initialAnn[workloadmeta.AnnotationResultPVC],
+					workloadmeta.AnnotationStorageMounts:  `[{"source":"pvc","path":"/data","source_ref":"outer-pvc"},{"source":"pvc","path":"/data/runs","source_ref":"inner-pvc"}]`,
+				}
+				return snapshot, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				executeCalls++
+				job := resolvedJobRequestForTest(target)
+				if job == nil || job.Options.output != "/data/runs" {
+					t.Fatalf("unexpected resumed job target: %#v", target)
+				}
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "runs", "--config", config, "-n", "research"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume unchanged nested-mount Job failed: %v", err)
+	}
+	if executeCalls != 1 {
+		t.Fatalf("executeCalls = %d, want 1", executeCalls)
+	}
+}
+
+func TestResumeReusesRecordedCheckpointDirForJobAndRayJob(t *testing.T) {
+	recordedRel := "puffer5-breakout-a1b2c3/20261216t080000z-0123456789abcdef01234567"
+	recordedDir := "/data/checkpoints/finetunes/" + recordedRel
+
+	for _, tc := range []struct {
+		name       string
+		engine     string
+		configYAML string
+		snapshot   func(name string) status.Snapshot
+	}{
+		{
+			name:   "job",
+			engine: "job",
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  data_pvc: workspace-data
+  checkpoint: last.safetensors
+policy:
+  profile: test-routing
+`,
+			snapshot: func(name string) status.Snapshot {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationResultPath:         "/data/checkpoints/workflows/" + recordedRel,
+					workloadmeta.AnnotationResultPVC:          "workspace-data",
+					workloadmeta.AnnotationCheckpointArtifact: "last.safetensors",
+					workloadmeta.AnnotationCheckpointDir:      recordedDir,
+				}
+				return snapshot
+			},
+		},
+		{
+			name:   "rayjob",
+			engine: "rayjob",
+			configYAML: `name: puffer5-breakout-
+engine: rayjob
+entrypoint: train.py
+compute:
+  workers: 1
+  gpus_per_worker: 0
+runtime:
+  image: python:3.12
+storage:
+  data_pvc: workspace-data
+  checkpoint: last.safetensors
+policy:
+  profile: test-routing
+`,
+			snapshot: func(name string) status.Snapshot {
+				return status.Snapshot{
+					Name:      name,
+					Namespace: "research",
+					RayJob: status.RayJob{
+						Found:               true,
+						Name:                name,
+						UID:                 "rayjob-uid-1",
+						JobDeploymentStatus: "Failed",
+					},
+					RayJobFound: true,
+					Events:      []status.Event{{Reason: "Evicted"}},
+					Annotations: map[string]string{
+						workloadmeta.AnnotationResultPath:         "/data/" + recordedRel,
+						workloadmeta.AnnotationResultPVC:          "workspace-data",
+						workloadmeta.AnnotationCheckpointArtifact: "last.safetensors",
+						workloadmeta.AnnotationCheckpointDir:      recordedDir,
+					},
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			initRunRoutingRepo(t, root)
+			withRunRoutingCWD(t, root)
+			configureRunRoutingProfile(t)
+			script := filepath.Join(root, "train.py")
+			writeRunRoutingFile(t, script, "print('resume')\n")
+			config := filepath.Join(root, "tau.yaml")
+			writeRunRoutingFile(t, config, tc.configYAML)
+
+			var gotRunDir string
+			var gotEnv []string
+			command := newResumeTestCommand(
+				func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+				resumeCommandHooks{
+					fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+						return tc.snapshot(name), nil
+					},
+					validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+						return nil
+					},
+					deleteOld: func(context.Context, string, string, string, io.Writer) error {
+						return nil
+					},
+					executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+						if tc.engine == "job" {
+							job := resolvedJobRequestForTest(target)
+							if job == nil {
+								t.Fatalf("expected job target, got %#v", target)
+							}
+							gotRunDir = job.Options.checkpointRunDir
+							gotEnv = job.Options.env
+						} else {
+							rj := resolvedRayJobRequestForTest(target)
+							if rj == nil {
+								t.Fatalf("expected rayjob target, got %#v", target)
+							}
+							gotRunDir = rj.Options.checkpointRunDir
+							gotEnv = rj.Options.env
+						}
+						return nil
+					},
+				},
+			)
+			command.SetArgs([]string{"resume", "puffer5-breakout-a1b2c3", "--config", config, "-n", "research"})
+			if err := command.Execute(); err != nil {
+				t.Fatalf("resume %s: %v", tc.engine, err)
+			}
+			if gotRunDir != recordedRel {
+				t.Fatalf("resumed %s checkpointRunDir = %q, want %q", tc.engine, gotRunDir, recordedRel)
+			}
+			wantResumeEnv := "TAU_RESUME_FROM=" + recordedDir
+			found := false
+			for _, kv := range gotEnv {
+				if kv == wantResumeEnv {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("resumed %s env = %v, want %q", tc.engine, gotEnv, wantResumeEnv)
+			}
+		})
+	}
+}

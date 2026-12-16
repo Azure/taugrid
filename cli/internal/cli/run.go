@@ -121,10 +121,18 @@ See: tau run explain-config`,
 				if err != nil {
 					return err
 				}
-				if strings.TrimSpace(targetOptions.output) == "" {
-					targetOptions.defaultOutputName, err = newGeneratedOutputName(name)
+				needsOutputDir := strings.TrimSpace(targetOptions.output) == ""
+				needsCheckpointDir := strings.TrimSpace(targetOptions.checkpointArtifact) != ""
+				if needsOutputDir || needsCheckpointDir {
+					generatedRunDir, err := newGeneratedOutputName(name)
 					if err != nil {
 						return err
+					}
+					if needsOutputDir {
+						targetOptions.defaultOutputName = generatedRunDir
+					}
+					if needsCheckpointDir {
+						targetOptions.checkpointRunDir = generatedRunDir
 					}
 				}
 			}

@@ -141,6 +141,7 @@ type runDirectStorage struct {
 	defaultOutputName     string
 	outputPublish         string
 	checkpointArtifact    string
+	checkpointRunDir      string
 	hotSize               string
 	artifactPublicationID string
 }

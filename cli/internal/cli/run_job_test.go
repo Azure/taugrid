@@ -872,6 +872,45 @@ func TestBuildRunJobOutputAnnotationsPrefersDeepestNestedMount(t *testing.T) {
 	}
 }
 
+func TestBuildRunJobOutputAnnotationsDefaultPathUsesLongestMatchingMount(t *testing.T) {
+	volumes := []jobrender.Volume{
+		{Name: "outer", PVC: "outer-pvc"},
+		{Name: "inner", PVC: "inner-pvc"},
+	}
+	mounts := []jobrender.VolumeMount{
+		{Name: "outer", MountPath: "/data"},
+		{Name: "inner", MountPath: "/data/runs"},
+	}
+
+	annotations, outputDir, writable, err := buildRunJobOutputAnnotations("runs", "", "", volumes, mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !writable || outputDir != "/data/runs" || annotations[workloadmeta.AnnotationResultPVC] != "inner-pvc" {
+		t.Fatalf("default nested mount = %#v, outputDir=%q, writable=%v; want /data/runs on inner-pvc writable=true", annotations, outputDir, writable)
+	}
+
+	readOnlyMounts := []jobrender.VolumeMount{
+		{Name: "outer", MountPath: "/data"},
+		{Name: "inner", MountPath: "/data/runs", ReadOnly: true},
+	}
+	roAnn, roOut, roWritable, err := buildRunJobOutputAnnotations("runs", "", "", volumes, readOnlyMounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roWritable || roOut != "/data/runs" || roAnn[workloadmeta.AnnotationResultPVC] != "inner-pvc" {
+		t.Fatalf("read-only nested default mount = %#v, outputDir=%q, writable=%v; want /data/runs on inner-pvc writable=false", roAnn, roOut, roWritable)
+	}
+
+	genAnn, genOut, genWritable, err := buildRunJobOutputAnnotations("runs/20261216t080000z-0123456789abcdef01234567", "", "", volumes, mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !genWritable || genOut != "/data/runs/20261216t080000z-0123456789abcdef01234567" || genAnn[workloadmeta.AnnotationResultPVC] != "inner-pvc" {
+		t.Fatalf("generated nested default mount = %#v, outputDir=%q, writable=%v; want inner-pvc", genAnn, genOut, genWritable)
+	}
+}
+
 func TestBuildRunJobProfileAnnotationsUsesOutputDir(t *testing.T) {
 	annotations := buildRunJobProfileAnnotations("/data-nfs/runs/vision-001", "training-nfs", jobrender.ProfileOptions{
 		Mode: "nsys",
@@ -1611,5 +1650,173 @@ runtime:
 	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
 		t.Fatalf("expected managed workflow shm_size rejection, got %v", err)
+	}
+}
+
+func TestRunGenerateNameCollisionGetsDistinctCheckpointDirs(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevExpand := expandRunGenerateName
+	expandRunGenerateName = func(prefix string) (string, error) {
+		return prefix + "a1b2c3", nil
+	}
+	t.Cleanup(func() { expandRunGenerateName = prevExpand })
+
+	renderCheckpoint := func(t *testing.T, configPath string) (string, string) {
+		t.Helper()
+		cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", configPath, "--dry-run=client"})
+		var out, stderr bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&stderr)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("tau run dry-run failed: %v\nstderr:\n%s", err, stderr.String())
+		}
+		var obj map[string]any
+		if err := yaml.Unmarshal(out.Bytes(), &obj); err != nil {
+			t.Fatalf("decode rendered manifest: %v\n%s", err, out.String())
+		}
+		meta := obj["metadata"].(map[string]any)
+		annotations := meta["annotations"].(map[string]any)
+		checkpointDir, _ := annotations[workloadmeta.AnnotationCheckpointDir].(string)
+		return checkpointDir, out.String()
+	}
+
+	for _, tc := range []struct {
+		name       string
+		configYAML string
+	}{
+		{
+			name: "job with default output and checkpoint",
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 0
+storage:
+  data_pvc: workspace-data
+  checkpoint: last.safetensors
+`,
+		},
+		{
+			name: "job with explicit output and checkpoint",
+			configYAML: `name: puffer5-breakout-
+engine: job
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  gpus: 0
+storage:
+  data_pvc: workspace-data
+  output: /data/fixed-output
+  checkpoint: last.safetensors
+`,
+		},
+		{
+			name: "rayjob with checkpoint",
+			configYAML: `name: puffer5-breakout-
+engine: rayjob
+entrypoint: train.py
+runtime:
+  image: python:3.12
+compute:
+  workers: 1
+  gpus_per_worker: 0
+storage:
+  data_pvc: workspace-data
+  checkpoint: last.safetensors
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configPath := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".yaml")
+			if err := os.WriteFile(configPath, []byte(tc.configYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			firstDir, firstRaw := renderCheckpoint(t, configPath)
+			secondDir, secondRaw := renderCheckpoint(t, configPath)
+			wantPrefix := "/data/checkpoints/finetunes/puffer5-breakout-a1b2c3/"
+			if !strings.HasPrefix(firstDir, wantPrefix) || !strings.HasPrefix(secondDir, wantPrefix) {
+				t.Fatalf("checkpoint dirs = %q, %q; want prefix %q", firstDir, secondDir, wantPrefix)
+			}
+			if firstDir == secondDir {
+				t.Fatalf("fresh runs with colliding 6-hex name reused checkpoint dir %q", firstDir)
+			}
+			firstRel := strings.TrimPrefix(firstDir, "/data/checkpoints/finetunes/")
+			secondRel := strings.TrimPrefix(secondDir, "/data/checkpoints/finetunes/")
+			if !strings.Contains(firstRaw, "TAU_ARTIFACT_RUN_DIR='"+firstRel+"'") {
+				t.Fatalf("first render missing TAU_ARTIFACT_RUN_DIR=%q", firstRel)
+			}
+			if !strings.Contains(secondRaw, "TAU_ARTIFACT_RUN_DIR='"+secondRel+"'") {
+				t.Fatalf("second render missing TAU_ARTIFACT_RUN_DIR=%q", secondRel)
+			}
+		})
+	}
+}
+
+func TestRunRetryReusesGeneratedCheckpointDir(t *testing.T) {
+	expanded := "puffer5-breakout-a1b2c3"
+	checkpointRunDir := expanded + "/20261216t080000z-0123456789abcdef01234567"
+	dir := t.TempDir()
+	script := filepath.Join(dir, "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, engine := range []string{"job", "rayjob"} {
+		t.Run(engine, func(t *testing.T) {
+			options := defaultRunDispatchOptions()
+			options.engine = engine
+			options.script = script
+			options.image = "python:3.12"
+			if engine == "job" {
+				zeroGPUs := 0
+				options.jobGPUs = &zeroGPUs
+			} else {
+				options.workers = 1
+				options.gpusPerWorker = 0
+			}
+			options.dataPVC = "workspace-data"
+			options.checkpointArtifact = "last.safetensors"
+			options.checkpointRunDir = checkpointRunDir
+			options.dryRun = "client"
+			options.namespace = "research"
+			options.selectedWorkloadProfile = nil
+			attachAuthoritativeProfileForTest(&options)
+
+			render := func() string {
+				target, err := resolveRunTarget(options, expanded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out, stderr bytes.Buffer
+				if engine == "job" {
+					if err := executeRunJob(t.Context(), &out, &stderr, resolvedJobRequestForTest(target), "tau run"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := executeRunRayJob(t.Context(), &out, &stderr, resolvedRayJobRequestForTest(target), "tau run"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return out.String()
+			}
+
+			initial := render()
+			retry := render()
+			wantEnv := "TAU_ARTIFACT_RUN_DIR='" + checkpointRunDir + "'"
+			wantAnn := workloadmeta.AnnotationCheckpointDir + ": /data/checkpoints/finetunes/" + checkpointRunDir
+			for label, manifest := range map[string]string{"initial": initial, "retry": retry} {
+				if !strings.Contains(manifest, wantEnv) || !strings.Contains(manifest, wantAnn) {
+					t.Fatalf("%s %s render missing %q or %q", label, engine, wantEnv, wantAnn)
+				}
+			}
+		})
 	}
 }

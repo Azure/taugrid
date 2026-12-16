@@ -5,6 +5,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactindex"
 	"github.com/Azure/taugrid/cli/internal/resume"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
@@ -297,7 +299,11 @@ func resumePreflight(snap status.Snapshot, name, configHash, from string, force 
 
 	checkpointDir := from
 	if checkpointDir == "" {
-		checkpointDir = storage.DurableFinetuneDir(name)
+		if recorded := recordedCheckpointRunDir(snap.Annotations); recorded != "" {
+			checkpointDir = storage.DurableFinetuneDir(recorded)
+		} else {
+			checkpointDir = storage.DurableFinetuneDir(name)
+		}
 	}
 
 	return resumePlan{
@@ -502,6 +508,11 @@ func runResumeCommand(
 			targetOptions.output = previousOutput
 		}
 	}
+	if strings.TrimSpace(targetOptions.checkpointRunDir) == "" && strings.TrimSpace(targetOptions.checkpointArtifact) != "" {
+		if recorded := recordedCheckpointRunDir(snap.Annotations); recorded != "" {
+			targetOptions.checkpointRunDir = recorded
+		}
+	}
 
 	if targetOptions.workspace != "" {
 		currentWorkspace, err := hooks.workspace(cmd, routing.KubeContext, targetOptions.workspace)
@@ -588,6 +599,23 @@ func runResumeCommand(
 	return hooks.execute(cmd, target, captureCommand, targetOptions.experiment)
 }
 
+func recordedCheckpointRunDir(annotations map[string]string) string {
+	recorded := strings.TrimSpace(annotations[workloadmeta.AnnotationCheckpointDir])
+	if recorded == "" {
+		return ""
+	}
+	clean := path.Clean(recorded)
+	prefix := storage.DurableCheckpointsDir + "/finetunes/"
+	if !strings.HasPrefix(clean, prefix) {
+		return ""
+	}
+	rel := strings.TrimPrefix(clean, prefix)
+	if err := artifactindex.ValidateRunDir(rel); err != nil {
+		return ""
+	}
+	return rel
+}
+
 func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unresolvedRunOptions, name string) error {
 	if !options.metricsOffloadEnabled ||
 		strings.TrimSpace(snapshot.Annotations[workloadmeta.AnnotationMetricsSession]) == "" {
@@ -602,71 +630,161 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 			explicitOutput,
 		)
 	}
-	currentOutput, currentPVC, err := resolveMetricsResumeOutputLocation(options, name)
+	currentLoc, err := resolveMetricsResumeOutputLocation(options, name)
 	if err != nil {
 		return err
 	}
-	if previousOutput != "" && currentOutput != "" && path.Clean(previousOutput) != path.Clean(currentOutput) {
+	if previousOutput != "" && currentLoc.path != "" && path.Clean(previousOutput) != path.Clean(currentLoc.path) {
 		return fmt.Errorf(
 			"metrics-enabled resume cannot change storage.output from %q to %q because telemetry checkpoints are session-scoped beneath the original output; start a fresh run instead",
 			previousOutput,
-			currentOutput,
+			currentLoc.path,
 		)
 	}
-	if previousPVC != "" && currentPVC == "" {
+	previousMountPath := ""
+	hasPreviousMount := false
+	if previousOutput != "" {
+		recordedPVC, mountPath, found, err := resolveRecordedMetricsOutputLocation(snapshot, previousOutput, previousPVC)
+		if err != nil {
+			return err
+		}
+		if previousPVC == "" && recordedPVC != "" {
+			previousPVC = recordedPVC
+		}
+		previousMountPath = mountPath
+		hasPreviousMount = found
+	}
+	if previousPVC != "" && currentLoc.pvc == "" {
 		return fmt.Errorf(
 			"metrics-enabled resume requires the output path to remain backed by PVC %q because telemetry checkpoints must remain on the original volume; start a fresh run instead",
 			previousPVC,
 		)
 	}
-	if previousPVC != "" && currentPVC != "" && previousPVC != currentPVC {
+	if previousPVC != "" && currentLoc.pvc != "" && previousPVC != currentLoc.pvc {
 		return fmt.Errorf(
 			"metrics-enabled resume cannot change the output PVC from %q to %q because telemetry checkpoints must remain on the original volume; start a fresh run instead",
 			previousPVC,
-			currentPVC,
+			currentLoc.pvc,
 		)
+	}
+	if hasPreviousMount && currentLoc.path != "" && currentLoc.pvc != "" && currentLoc.mountPath != "" {
+		previousRel, prevOK := relativePathUnderMount(previousOutput, previousMountPath)
+		currentRel, currOK := relativePathUnderMount(currentLoc.path, currentLoc.mountPath)
+		if prevOK && currOK && previousRel != currentRel {
+			return fmt.Errorf(
+				"metrics-enabled resume cannot change the output path on PVC %q from %q (mount %q) to %q (mount %q) because telemetry checkpoints must remain at the same location on the original volume; start a fresh run instead",
+				currentLoc.pvc,
+				previousRel,
+				previousMountPath,
+				currentRel,
+				currentLoc.mountPath,
+			)
+		}
 	}
 	return nil
 }
 
-func resolveMetricsResumeOutputLocation(options unresolvedRunOptions, name string) (string, string, error) {
+func resolveRecordedMetricsOutputLocation(snapshot status.Snapshot, previousOutput, previousPVC string) (string, string, bool, error) {
+	cleanOutput := path.Clean(strings.TrimSpace(previousOutput))
+	if !path.IsAbs(cleanOutput) {
+		return previousPVC, "", false, nil
+	}
+	rawMounts := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationStorageMounts])
+	if rawMounts != "" {
+		var recorded []experiment.StorageMount
+		if err := json.Unmarshal([]byte(rawMounts), &recorded); err != nil {
+			return "", "", false, fmt.Errorf(
+				"metrics-enabled resume cannot verify the original PVC mount path: invalid %s annotation: %w",
+				experiment.AnnotationStorageMounts,
+				err,
+			)
+		}
+		mounted := make([]mountedPVC, 0, len(recorded))
+		for _, m := range recorded {
+			if !strings.EqualFold(strings.TrimSpace(m.Source), "pvc") {
+				continue
+			}
+			pvc := strings.TrimSpace(m.SourceRef)
+			mountPath := strings.TrimSpace(m.Path)
+			if pvc == "" || mountPath == "" {
+				continue
+			}
+			mounted = append(mounted, mountedPVC{
+				path:     mountPath,
+				pvc:      pvc,
+				readOnly: m.ReadOnly,
+			})
+		}
+		match, ok := matchLongestPVCMount(cleanOutput, mounted)
+		if !ok {
+			if previousPVC != "" {
+				return "", "", false, fmt.Errorf(
+					"metrics-enabled resume cannot verify the original mount path for output %q on PVC %q from %s; start a fresh run instead",
+					previousOutput,
+					previousPVC,
+					experiment.AnnotationStorageMounts,
+				)
+			}
+			return "", "", false, nil
+		}
+		if previousPVC != "" && match.pvc != previousPVC {
+			return "", "", false, fmt.Errorf(
+				"metrics-enabled resume recorded output PVC %q conflicts with effective mount PVC %q at %q; start a fresh run instead",
+				previousPVC,
+				match.pvc,
+				path.Clean(match.path),
+			)
+		}
+		return match.pvc, path.Clean(match.path), true, nil
+	}
+	if previousPVC != "" {
+		if _, ok := relativePathUnderMount(cleanOutput, storage.DurableRoot); ok {
+			return previousPVC, storage.DurableRoot, true, nil
+		}
+	}
+	return previousPVC, "", false, nil
+}
+
+func resolveMetricsResumeOutputLocation(options unresolvedRunOptions, name string) (resolvedOutputLocation, error) {
 	if options.file != "" {
-		return strings.TrimSpace(options.output), strings.TrimSpace(firstNonEmpty(options.dataPVC, options.resultPVC)), nil
+		dataPVC := strings.TrimSpace(firstNonEmpty(options.dataPVC, options.resultPVC))
+		mountPath := ""
+		if dataPVC != "" {
+			mountPath = storage.DurableRoot
+		}
+		return resolvedOutputLocation{
+			path:      strings.TrimSpace(options.output),
+			pvc:       dataPVC,
+			mountPath: mountPath,
+			writable:  dataPVC != "",
+		}, nil
 	}
 	outputName := firstNonEmpty(options.defaultOutputName, name)
 	requestedOutput := strings.TrimSpace(options.output)
 	if isMetricsResumeRayJob(options) {
 		if options.resultPVC != "" && options.dataPVC != "" && options.resultPVC != options.dataPVC {
-			return "", "", fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
+			return resolvedOutputLocation{}, fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
 		}
 		if len(options.volumeSpecs) > 0 || len(options.mountSpecs) > 0 {
-			return "", "", fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
+			return resolvedOutputLocation{}, fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
 		}
 		dataPVC, err := cleanStorageFlag("storage.data_pvc", firstNonEmpty(options.dataPVC, options.resultPVC))
 		if err != nil {
-			return "", "", err
+			return resolvedOutputLocation{}, err
 		}
-		annotations, outputDir, _, err := buildPrimaryPVCOutputAnnotations(outputName, requestedOutput, dataPVC)
-		if err != nil {
-			return "", "", err
-		}
-		return outputDir, strings.TrimSpace(annotations[workloadmeta.AnnotationResultPVC]), nil
+		return resolvePrimaryPVCOutputLocation(outputName, requestedOutput, dataPVC)
 	}
 	if err := validateRunJobStorageConfig(options); err != nil {
-		return "", "", err
+		return resolvedOutputLocation{}, err
 	}
 	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(resolveRunJobOptions(options))
 	if err != nil {
-		return "", "", err
+		return resolvedOutputLocation{}, err
 	}
 	if requestedOutput == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
 		requestedOutput = defaultRunOutputPath(outputName)
 	}
-	annotations, outputDir, _, err := buildRunJobOutputAnnotations(outputName, requestedOutput, pvcMount, volumes, volumeMounts)
-	if err != nil {
-		return "", "", err
-	}
-	return outputDir, strings.TrimSpace(annotations[workloadmeta.AnnotationResultPVC]), nil
+	return resolveRunJobOutputLocation(outputName, requestedOutput, pvcMount, volumes, volumeMounts)
 }
 
 func isMetricsResumeRayJob(o unresolvedRunOptions) bool {

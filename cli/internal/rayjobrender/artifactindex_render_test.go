@@ -69,6 +69,34 @@ func TestRenderAnnotatesDeclaredCheckpoint(t *testing.T) {
 	if !strings.Contains(string(out), want) {
 		t.Errorf("rendered RayJob lacks %q:\n%s", want, out)
 	}
+	if strings.Contains(string(out), workloadmeta.AnnotationCheckpointDir) {
+		t.Errorf("rendered RayJob unexpectedly carries %s when CheckpointRunDir is unset", workloadmeta.AnnotationCheckpointDir)
+	}
+}
+
+func TestRenderUsesCheckpointRunDirWhenSet(t *testing.T) {
+	runDir := "idx-ray-a1b2c3/20261216t080000z-0123456789abcdef01234567"
+	out, err := Render(Options{
+		Name:               "idx-ray-a1b2c3",
+		Namespace:          "ray",
+		ScriptName:         "train.py",
+		Script:             []byte("print('train')\n"),
+		Workers:            1,
+		DataPVC:            "training-data",
+		CheckpointArtifact: "last.safetensors",
+		CheckpointRunDir:   runDir,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	s := string(out)
+	if !strings.Contains(s, "TAU_ARTIFACT_RUN_DIR='"+runDir+"'") {
+		t.Fatalf("rendered RayJob missing TAU_ARTIFACT_RUN_DIR:\n%s", s)
+	}
+	wantAnn := workloadmeta.AnnotationCheckpointDir + ": /data/checkpoints/finetunes/" + runDir
+	if !strings.Contains(s, wantAnn) {
+		t.Fatalf("rendered RayJob missing %q:\n%s", wantAnn, s)
+	}
 }
 
 func TestRenderOmitsCheckpointAnnotationWhenNoneDeclared(t *testing.T) {

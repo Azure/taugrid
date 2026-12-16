@@ -236,6 +236,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 		OutputDir:               outputDir,
 		ArtifactPublish:         artifactPublication,
 		CheckpointArtifact:      o.checkpointArtifact,
+		CheckpointRunDir:        o.checkpointRunDir,
 		HotSize:                 o.hotSize,
 		TTLSecondsAfterFinished: o.ttlSecondsAfterFinished,
 		TTLExplicit:             o.ttlExplicit,
@@ -836,12 +837,57 @@ func buildRunJobProfileAnnotations(outputDir, pvc string, profileOptions jobrend
 	return annotations
 }
 
-func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
-	type mountedPVC struct {
-		path     string
-		pvc      string
-		readOnly bool
+type mountedPVC struct {
+	path     string
+	pvc      string
+	readOnly bool
+}
+
+type resolvedOutputLocation struct {
+	path      string
+	pvc       string
+	mountPath string
+	writable  bool
+}
+
+func relativePathUnderMount(targetPath, mountPath string) (string, bool) {
+	cleanTarget := path.Clean(targetPath)
+	cleanMount := path.Clean(mountPath)
+	if !path.IsAbs(cleanTarget) || !path.IsAbs(cleanMount) {
+		return "", false
 	}
+	if cleanTarget == cleanMount {
+		return ".", true
+	}
+	if cleanMount == "/" {
+		return strings.TrimPrefix(cleanTarget, "/"), true
+	}
+	if strings.HasPrefix(cleanTarget, cleanMount+"/") {
+		return strings.TrimPrefix(cleanTarget, cleanMount+"/"), true
+	}
+	return "", false
+}
+
+func matchLongestPVCMount(targetPath string, mounted []mountedPVC) (mountedPVC, bool) {
+	cleanTarget := path.Clean(targetPath)
+	bestIdx := -1
+	bestLen := -1
+	for i, mount := range mounted {
+		base := path.Clean(mount.path)
+		if _, ok := relativePathUnderMount(cleanTarget, base); ok {
+			if len(base) > bestLen {
+				bestIdx = i
+				bestLen = len(base)
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return mountedPVC{}, false
+	}
+	return mounted[bestIdx], true
+}
+
+func resolveRunJobOutputLocation(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (resolvedOutputLocation, error) {
 	var mounted []mountedPVC
 	if pvcMount != "" {
 		mounted = append(mounted, mountedPVC{path: storage.DurableRoot, pvc: pvcMount})
@@ -859,45 +905,48 @@ func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobre
 	}
 	if output == "" {
 		if len(mounted) == 0 {
-			return nil, "", false, nil
+			return resolvedOutputLocation{}, nil
 		}
-		mount := mounted[0]
-		defaultOutput := path.Clean(path.Join(mount.path, name))
-		return map[string]string{
-			workloadmeta.AnnotationResultPath: defaultOutput,
-			workloadmeta.AnnotationResultPVC:  mount.pvc,
-		}, defaultOutput, !mount.readOnly, nil
+		output = path.Clean(path.Join(mounted[0].path, name))
 	}
 	if !path.IsAbs(output) {
-		return nil, "", false, fmt.Errorf("storage.output %q: must be an absolute path", output)
+		return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: must be an absolute path", output)
 	}
 	if len(mounted) == 0 {
-		return nil, "", false, fmt.Errorf("storage.output %q: no PVC supplied by storage.data_pvc or storage.volumes/mounts; output cannot be retrieved by `tau run get`", output)
+		return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: no PVC supplied by storage.data_pvc or storage.volumes/mounts; output cannot be retrieved by `tau run get`", output)
 	}
 	cleanOutput := path.Clean(output)
-	bestIdx := -1
-	bestLen := -1
-	for i, mount := range mounted {
-		base := path.Clean(mount.path)
-		if cleanOutput == base || (base == "/" && strings.HasPrefix(cleanOutput, "/")) || strings.HasPrefix(cleanOutput, base+"/") {
-			if len(base) > bestLen {
-				bestIdx = i
-				bestLen = len(base)
-			}
-		}
-	}
-	if bestIdx >= 0 {
-		mount := mounted[bestIdx]
-		return map[string]string{
-			workloadmeta.AnnotationResultPath: cleanOutput,
-			workloadmeta.AnnotationResultPVC:  mount.pvc,
-		}, cleanOutput, !mount.readOnly, nil
+	if mount, ok := matchLongestPVCMount(cleanOutput, mounted); ok {
+		return resolvedOutputLocation{
+			path:      cleanOutput,
+			pvc:       mount.pvc,
+			mountPath: path.Clean(mount.path),
+			writable:  !mount.readOnly,
+		}, nil
 	}
 	paths := make([]string, 0, len(mounted))
 	for _, mount := range mounted {
 		paths = append(paths, mount.path)
 	}
-	return nil, "", false, fmt.Errorf("storage.output %q: not under any mounted PVC path %v", output, paths)
+	return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: not under any mounted PVC path %v", output, paths)
+}
+
+func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
+	loc, err := resolveRunJobOutputLocation(name, output, pvcMount, volumes, mounts)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if loc.path == "" {
+		return nil, "", false, nil
+	}
+	return map[string]string{
+		workloadmeta.AnnotationResultPath: loc.path,
+		workloadmeta.AnnotationResultPVC:  loc.pvc,
+	}, loc.path, loc.writable, nil
+}
+
+func resolvePrimaryPVCOutputLocation(name, output, pvc string) (resolvedOutputLocation, error) {
+	return resolveRunJobOutputLocation(name, output, pvc, nil, nil)
 }
 
 func buildPrimaryPVCOutputAnnotations(name, output, pvc string) (map[string]string, string, bool, error) {
