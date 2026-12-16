@@ -649,26 +649,26 @@ spec:
 		if contract.GPUCount != 0 || !contract.CPURequest || !contract.TopologyRequest {
 			t.Fatalf("contract = %+v, want CPU-only TAS contract", contract)
 		}
-		if got := contract.CPURequestQuantity.MilliValue(); got != 1500 {
-			t.Fatalf("CPURequestQuantity = %dm, want 1500m (2x750m topology worker podset)", got)
+		if len(contract.CPUPodSets) != 2 {
+			t.Fatalf("CPUPodSets = %#v, want 2 pod sets (head + worker)", contract.CPUPodSets)
 		}
-		if !reflect.DeepEqual(contract.NodeSelector, map[string]string{"agentpool": "cpu"}) {
-			t.Fatalf("NodeSelector = %v, want cpu selector", contract.NodeSelector)
+		headPS := contract.CPUPodSets[0]
+		workerPS := contract.CPUPodSets[1]
+		if got := headPS.Requests["cpu"]; got.MilliValue() != 500 || headPS.TopologyRequest {
+			t.Fatalf("head podset = %#v, want 500m unannotated head", headPS)
 		}
-		if len(contract.PodTolerations) != 2 {
-			t.Fatalf("PodTolerations = %#v, want 2 per-pod toleration sets", contract.PodTolerations)
+		if got := workerPS.Requests["cpu"]; got.MilliValue() != 1500 || !workerPS.TopologyRequest {
+			t.Fatalf("worker podset = %#v, want 1500m (2x750m) topology worker", workerPS)
 		}
-		hasToleratedPod := false
-		hasUntoleratedPod := false
-		for _, podTols := range contract.PodTolerations {
-			if len(podTols) == 0 {
-				hasUntoleratedPod = true
-			} else if len(podTols) == 1 && podTols[0].Key == "sku" && podTols[0].Value == "gpu" {
-				hasToleratedPod = true
-			}
+		if !reflect.DeepEqual(headPS.NodeSelector, map[string]string{"agentpool": "cpu"}) ||
+			!reflect.DeepEqual(workerPS.NodeSelector, map[string]string{"agentpool": "cpu"}) {
+			t.Fatalf("NodeSelectors = head:%v worker:%v, want cpu selector on both", headPS.NodeSelector, workerPS.NodeSelector)
 		}
-		if !hasToleratedPod || !hasUntoleratedPod {
-			t.Fatalf("PodTolerations = %#v, want one tolerated and one untolerated pod set", contract.PodTolerations)
+		if len(headPS.Tolerations) != 1 || headPS.Tolerations[0].Key != "sku" || headPS.Tolerations[0].Value != "gpu" {
+			t.Fatalf("head tolerations = %#v, want sku=gpu toleration", headPS.Tolerations)
+		}
+		if len(workerPS.Tolerations) != 0 {
+			t.Fatalf("worker tolerations = %#v, want untolerated worker pod set", workerPS.Tolerations)
 		}
 
 		// Because the worker pod does not tolerate sku=gpu:NoSchedule, a tainted TAS flavor must be rejected.
@@ -711,8 +711,246 @@ spec:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if contract.CPURequest || contract.TopologyRequest || contract.CPURequestQuantity.Sign() != 0 {
+		if contract.CPURequest || contract.TopologyRequest || len(contract.CPUPodSets) != 0 {
 			t.Fatalf("0m CPU request should not trigger CPU topology validation: %+v", contract)
+		}
+	})
+}
+
+func TestValidateRenderedQueueMemoryMeteredCPUTopology(t *testing.T) {
+	jobCPUAndMem := []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: mem-queue
+spec:
+  template:
+    metadata:
+      annotations:
+        kueue.x-k8s.io/podset-unconstrained-topology: "true"
+    spec:
+      containers:
+      - resources:
+          requests:
+            cpu: "1"
+            memory: "1Gi"
+`)
+	jobMemOnly := []byte(`apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: mem-queue
+spec:
+  template:
+    metadata:
+      annotations:
+        kueue.x-k8s.io/podset-unconstrained-topology: "true"
+    spec:
+      containers:
+      - resources:
+          requests:
+            memory: "1Gi"
+`)
+
+	for _, tc := range []struct {
+		name         string
+		manifest     []byte
+		flavorSpec   string
+		memoryQuota  string
+		wantErr      bool
+		wantContains string
+	}{
+		{
+			name:         "cpu+memory job rejected on memory-only queue without topologyName",
+			manifest:     jobCPUAndMem,
+			flavorSpec:   `{}`,
+			memoryQuota:  "16Gi",
+			wantErr:      true,
+			wantContains: "do not support TopologyAwareScheduling",
+		},
+		{
+			name:        "cpu+memory job accepted on memory-only queue with TAS flavor",
+			manifest:    jobCPUAndMem,
+			flavorSpec:  `{"topologyName":"default-node-topology"}`,
+			memoryQuota: "16Gi",
+			wantErr:     false,
+		},
+		{
+			name:         "cpu+memory job rejected when memory TAS flavor quota is too small",
+			manifest:     jobCPUAndMem,
+			flavorSpec:   `{"topologyName":"default-node-topology"}`,
+			memoryQuota:  "512Mi",
+			wantErr:      true,
+			wantContains: "enough capacity",
+		},
+		{
+			name:         "memory-only job rejected on memory-only queue without topologyName",
+			manifest:     jobMemOnly,
+			flavorSpec:   `{}`,
+			memoryQuota:  "16Gi",
+			wantErr:      true,
+			wantContains: "do not support TopologyAwareScheduling",
+		},
+		{
+			name:        "memory-only job accepted on memory-only queue with TAS flavor",
+			manifest:    jobMemOnly,
+			flavorSpec:  `{"topologyName":"default-node-topology"}`,
+			memoryQuota: "16Gi",
+			wantErr:     false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRawRunner{
+				outputs: map[string]string{
+					fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "mem-queue", "-o", "json"): `{"metadata":{"name":"mem-queue"},"spec":{"clusterQueue":"mem-cq"}}`,
+					fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "mem-cq", "-o", "json"): fmt.Sprintf(`{
+						"metadata":{"name":"mem-cq"},
+						"spec":{"resourceGroups":[{"flavors":[{"name":"mem-flavor","resources":[{"name":"memory","nominalQuota":%q}]}]}]}
+					}`, tc.memoryQuota),
+					fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "mem-flavor", "-o", "json"): fmt.Sprintf(`{"metadata":{"name":"mem-flavor"},"spec":%s}`, tc.flavorSpec),
+				},
+				errors: map[string]error{},
+			}
+			err := validateRenderedQueue(context.Background(), runner, "workspace", tc.manifest, jobrender.Options{}, queueValidationPolicy{})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tc.wantContains) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected validation to pass, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRenderedQueueRayJobIncludesHeadInQuotaCheck(t *testing.T) {
+	makeRayJob := func(headSelector, workerSelector, headRes, workerRes string) []byte {
+		headSelBlock := ""
+		if headSelector != "" {
+			headSelBlock = "\n          nodeSelector:\n            " + headSelector
+		}
+		workerSelBlock := ""
+		if workerSelector != "" {
+			workerSelBlock = "\n          nodeSelector:\n            " + workerSelector
+		}
+		return []byte(fmt.Sprintf(`apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  labels:
+    kueue.x-k8s.io/queue-name: cpu-queue
+spec:
+  rayClusterSpec:
+    headGroupSpec:
+      template:
+        spec:%s
+          containers:
+          - name: ray-head
+            resources:
+              requests:
+                %s
+    workerGroupSpecs:
+    - replicas: 1
+      template:
+        metadata:
+          annotations:
+            kueue.x-k8s.io/podset-unconstrained-topology: "true"
+        spec:%s
+          containers:
+          - name: ray-worker
+            resources:
+              requests:
+                %s
+`, headSelBlock, headRes, workerSelBlock, workerRes))
+	}
+
+	t.Run("single 3-CPU non-borrowing TAS flavor rejects 2-CPU head plus 2-CPU worker", func(t *testing.T) {
+		runner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): `{"metadata":{"name":"cpu-queue"},"spec":{"clusterQueue":"cpu-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"):                     `{"metadata":{"name":"cpu-cq"},"spec":{"resourceGroups":[{"flavors":[{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]}]}]}}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-tas", "-o", "json"):                  `{"metadata":{"name":"cpu-tas"},"spec":{"topologyName":"default-node-topology"}}`,
+			},
+			errors: map[string]error{},
+		}
+		err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("", "", `cpu: "2"`, `cpu: "2"`), jobrender.Options{}, queueValidationPolicy{})
+		if err == nil || !strings.Contains(err.Error(), "enough capacity") {
+			t.Fatalf("expected 2+2 CPU RayJob to be rejected by 3-CPU TAS flavor, got %v", err)
+		}
+	})
+
+	t.Run("single 4-CPU non-borrowing TAS flavor accepts 2-CPU head plus 2-CPU worker", func(t *testing.T) {
+		runner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): `{"metadata":{"name":"cpu-queue"},"spec":{"clusterQueue":"cpu-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"):                     `{"metadata":{"name":"cpu-cq"},"spec":{"resourceGroups":[{"flavors":[{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"4"}]}]}]}}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-tas", "-o", "json"):                  `{"metadata":{"name":"cpu-tas"},"spec":{"topologyName":"default-node-topology"}}`,
+			},
+			errors: map[string]error{},
+		}
+		if err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("", "", `cpu: "2"`, `cpu: "2"`), jobrender.Options{}, queueValidationPolicy{}); err != nil {
+			t.Fatalf("expected 2+2 CPU RayJob to fit 4-CPU TAS flavor, got %v", err)
+		}
+	})
+
+	t.Run("separate plain flavor allows 2-CPU head alongside 2-CPU worker on 3-CPU TAS flavor", func(t *testing.T) {
+		runner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): `{"metadata":{"name":"cpu-queue"},"spec":{"clusterQueue":"cpu-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"): `{
+					"metadata":{"name":"cpu-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"4"}]}
+					]}]}
+				}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-tas", "-o", "json"):   `{"metadata":{"name":"cpu-tas"},"spec":{"topologyName":"default-node-topology"}}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"): `{"metadata":{"name":"cpu-plain"},"spec":{}}`,
+			},
+			errors: map[string]error{},
+		}
+		if err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("", "", `cpu: "2"`, `cpu: "2"`), jobrender.Options{}, queueValidationPolicy{}); err != nil {
+			t.Fatalf("expected separate flavors to accept 2-CPU head + 2-CPU worker, got %v", err)
+		}
+	})
+
+	t.Run("distinct head and worker selectors place pod sets on separate flavors without conflict", func(t *testing.T) {
+		runner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): `{"metadata":{"name":"cpu-queue"},"spec":{"clusterQueue":"cpu-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"): `{
+					"metadata":{"name":"cpu-cq"},
+					"spec":{"resourceGroups":[{"flavors":[
+						{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+						{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"4"}]}
+					]}]}
+				}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-tas", "-o", "json"):   `{"metadata":{"name":"cpu-tas"},"spec":{"nodeLabels":{"agentpool":"tas"},"topologyName":"default-node-topology"}}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "cpu-plain", "-o", "json"): `{"metadata":{"name":"cpu-plain"},"spec":{"nodeLabels":{"agentpool":"plain"}}}`,
+			},
+			errors: map[string]error{},
+		}
+		if err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("agentpool: plain", "agentpool: tas", `cpu: "2"`, `cpu: "2"`), jobrender.Options{}, queueValidationPolicy{}); err != nil {
+			t.Fatalf("expected separate head/worker selectors to use separate flavors, got %v", err)
+		}
+		if err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("agentpool: tas", "agentpool: tas", `cpu: "2"`, `cpu: "2"`), jobrender.Options{}, queueValidationPolicy{}); err == nil || !strings.Contains(err.Error(), "enough capacity") {
+			t.Fatalf("expected both pod sets pinned to 3-CPU TAS flavor to be rejected, got %v", err)
+		}
+	})
+
+	t.Run("memory-only queue rejects 2Gi head plus 2Gi worker on 3Gi TAS flavor", func(t *testing.T) {
+		runner := &fakeRawRunner{
+			outputs: map[string]string{
+				fakeRawKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): `{"metadata":{"name":"cpu-queue"},"spec":{"clusterQueue":"cpu-cq"}}`,
+				fakeRawKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"):                     `{"metadata":{"name":"cpu-cq"},"spec":{"resourceGroups":[{"flavors":[{"name":"mem-tas","resources":[{"name":"memory","nominalQuota":"3Gi"}]}]}]}}`,
+				fakeRawKey("get", "resourceflavor.kueue.x-k8s.io", "mem-tas", "-o", "json"):                  `{"metadata":{"name":"mem-tas"},"spec":{"topologyName":"default-node-topology"}}`,
+			},
+			errors: map[string]error{},
+		}
+		err := validateRenderedQueue(context.Background(), runner, "workspace", makeRayJob("", "", `memory: "2Gi"`, `memory: "2Gi"`), jobrender.Options{}, queueValidationPolicy{})
+		if err == nil || !strings.Contains(err.Error(), "enough capacity") {
+			t.Fatalf("expected 2Gi+2Gi RayJob to be rejected by 3Gi memory TAS flavor, got %v", err)
 		}
 	})
 }

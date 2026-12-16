@@ -261,15 +261,15 @@ type kubeRawRunner interface {
 }
 
 type renderedQueueContract struct {
-	QueueName          string
-	GPUClass           string
-	GPUCount           int
-	CPURequest         bool
-	CPURequestQuantity resource.Quantity
-	GPUResourceName    string
-	NodeSelector       map[string]string
-	PodTolerations     [][]kueueapi.Toleration
-	TopologyRequest    bool
+	QueueName       string
+	GPUClass        string
+	GPUCount        int
+	CPURequest      bool
+	CPUPodSets      []queueresolve.CPUPodSet
+	GPUResourceName string
+	NodeSelector    map[string]string
+	PodTolerations  [][]kueueapi.Toleration
+	TopologyRequest bool
 }
 
 type queueValidationPolicy struct {
@@ -294,6 +294,24 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 	if len(contract.NodeSelector) > 0 {
 		nodeSelector = contract.NodeSelector
 	}
+	cpuPodSets := contract.CPUPodSets
+	if len(opts.NodeSelector) > 0 && len(cpuPodSets) > 0 {
+		anyPodSelector := false
+		for _, ps := range cpuPodSets {
+			if len(ps.NodeSelector) > 0 {
+				anyPodSelector = true
+				break
+			}
+		}
+		if !anyPodSelector {
+			updated := make([]queueresolve.CPUPodSet, len(cpuPodSets))
+			for i, ps := range cpuPodSets {
+				ps.NodeSelector = opts.NodeSelector
+				updated[i] = ps
+			}
+			cpuPodSets = updated
+		}
+	}
 	gpuResourceName := opts.GPUResourceName
 	if contract.GPUResourceName != "" {
 		gpuResourceName = contract.GPUResourceName
@@ -313,7 +331,7 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 		PodTolerations:          contract.PodTolerations,
 		GPUCount:                contract.GPUCount,
 		CPURequest:              contract.CPURequest,
-		CPURequestQuantity:      contract.CPURequestQuantity,
+		CPUPodSets:              cpuPodSets,
 		GPUResourceName:         gpuResourceName,
 		TopologyRequest:         contract.TopologyRequest,
 		TopologyName:            policy.TopologyName,
@@ -357,22 +375,18 @@ func prepareGeneratedQueueTopology(
 }
 
 type renderedPodConstraints struct {
-	topologyRequest bool
-	cpuRequest      bool
-	maxCPURequest   resource.Quantity
-	gpuSelectors    []map[string]string
-	gpuTolerations  [][]kueueapi.Toleration
-	cpuSelectors    []map[string]string
-	cpuTolerations  [][]kueueapi.Toleration
+	gpuTopologyRequest bool
+	gpuSelectors       []map[string]string
+	gpuTolerations     [][]kueueapi.Toleration
+	cpuPodSets         []queueresolve.CPUPodSet
 }
 
 func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(manifest))
 	var out renderedQueueContract
 	var gpuSelectors []map[string]string
-	var cpuSelectors []map[string]string
 	var gpuTolerations [][]kueueapi.Toleration
-	var cpuTolerations [][]kueueapi.Toleration
+	var gpuTopologyRequest bool
 	for {
 		var obj map[string]any
 		err := dec.Decode(&obj)
@@ -387,16 +401,11 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 		}
 		var docPods renderedPodConstraints
 		collectRenderedPodConstraints(obj, &docPods)
-		if docPods.topologyRequest {
-			out.TopologyRequest = true
-		}
-		if docPods.cpuRequest {
-			out.CPURequest = true
+		if docPods.gpuTopologyRequest {
+			gpuTopologyRequest = true
 		}
 		gpuSelectors = append(gpuSelectors, docPods.gpuSelectors...)
 		gpuTolerations = append(gpuTolerations, docPods.gpuTolerations...)
-		cpuSelectors = append(cpuSelectors, docPods.cpuSelectors...)
-		cpuTolerations = append(cpuTolerations, docPods.cpuTolerations...)
 
 		resourceNames := map[string]struct{}{}
 		collectRenderedGPUResourceNames(obj, resourceNames)
@@ -421,16 +430,18 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 		}
 		if kind, _ := obj["kind"].(string); kind == "RayJob" {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedRayJobGPUCount(obj))
-			out.CPURequestQuantity = maxResourceQuantity(out.CPURequestQuantity, collectRenderedRayJobCPURequest(obj))
+			out.CPUPodSets = append(out.CPUPodSets, collectRenderedRayJobCPUPodSets(obj)...)
 		} else if kind == "Job" {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedJobGPUCount(obj))
-			out.CPURequestQuantity = maxResourceQuantity(out.CPURequestQuantity, collectRenderedJobCPURequest(obj))
+			out.CPUPodSets = append(out.CPUPodSets, collectRenderedJobCPUPodSets(obj)...)
 		} else {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedGPUCount(obj))
-			out.CPURequestQuantity = maxResourceQuantity(out.CPURequestQuantity, docPods.maxCPURequest)
+			out.CPUPodSets = append(out.CPUPodSets, docPods.cpuPodSets...)
 		}
 	}
+	out.CPURequest = len(out.CPUPodSets) > 0
 	if out.GPUCount > 0 {
+		out.TopologyRequest = gpuTopologyRequest
 		for _, selector := range gpuSelectors {
 			var err error
 			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
@@ -440,14 +451,12 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 		}
 		out.PodTolerations = gpuTolerations
 	} else if out.CPURequest {
-		for _, selector := range cpuSelectors {
-			var err error
-			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
-			if err != nil {
-				return renderedQueueContract{}, fmt.Errorf("rendered CPU pod selectors: %w", err)
+		for _, ps := range out.CPUPodSets {
+			if ps.TopologyRequest {
+				out.TopologyRequest = true
+				break
 			}
 		}
-		out.PodTolerations = cpuTolerations
 	}
 	return out, nil
 }
@@ -456,24 +465,17 @@ func collectRenderedPodConstraints(value any, out *renderedPodConstraints) {
 	switch typed := value.(type) {
 	case map[string]any:
 		if spec, ok := typed["spec"].(map[string]any); ok {
-			isGPU := collectRenderedDirectPodGPUCount(spec) > 0
-			isCPU := renderedDirectPodRequestsCPU(spec)
-			if (isGPU || isCPU) && renderedMetadataRequestsTopology(typed) {
-				out.topologyRequest = true
-			}
-			if isGPU {
+			if collectRenderedDirectPodGPUCount(spec) > 0 {
+				if renderedMetadataRequestsTopology(typed) {
+					out.gpuTopologyRequest = true
+				}
 				if selector := renderedNodeSelector(spec["nodeSelector"]); len(selector) > 0 {
 					out.gpuSelectors = append(out.gpuSelectors, selector)
 				}
 				out.gpuTolerations = append(out.gpuTolerations, renderedTolerations(spec["tolerations"]))
 			}
-			if isCPU {
-				out.cpuRequest = true
-				out.maxCPURequest = maxResourceQuantity(out.maxCPURequest, collectRenderedDirectPodCPURequest(spec))
-				if selector := renderedNodeSelector(spec["nodeSelector"]); len(selector) > 0 {
-					out.cpuSelectors = append(out.cpuSelectors, selector)
-				}
-				out.cpuTolerations = append(out.cpuTolerations, renderedTolerations(spec["tolerations"]))
+			if podSet, ok := renderedCPUPodSet(typed, 1); ok {
+				out.cpuPodSets = append(out.cpuPodSets, podSet)
 			}
 		}
 		for _, child := range typed {
@@ -484,6 +486,28 @@ func collectRenderedPodConstraints(value any, out *renderedPodConstraints) {
 			collectRenderedPodConstraints(child, out)
 		}
 	}
+}
+
+func renderedCPUPodSet(template map[string]any, replicas int) (queueresolve.CPUPodSet, bool) {
+	spec, ok := template["spec"].(map[string]any)
+	if !ok {
+		return queueresolve.CPUPodSet{}, false
+	}
+	requests := collectRenderedDirectPodRequests(spec)
+	if len(requests) == 0 {
+		return queueresolve.CPUPodSet{}, false
+	}
+	if replicas > 1 {
+		for name, q := range requests {
+			requests[name] = scaleResourceQuantity(q, replicas)
+		}
+	}
+	return queueresolve.CPUPodSet{
+		Requests:        requests,
+		NodeSelector:    renderedNodeSelector(spec["nodeSelector"]),
+		Tolerations:     renderedTolerations(spec["tolerations"]),
+		TopologyRequest: renderedMetadataRequestsTopology(template),
+	}, true
 }
 
 func renderedMetadataRequestsTopology(value map[string]any) bool {
@@ -501,43 +525,57 @@ func renderedMetadataRequestsTopology(value map[string]any) bool {
 	return false
 }
 
-func renderedDirectPodRequestsCPU(spec map[string]any) bool {
-	q := collectRenderedDirectPodCPURequest(spec)
-	return q.Sign() > 0
-}
-
-func collectRenderedDirectPodCPURequest(spec map[string]any) resource.Quantity {
-	var total resource.Quantity
+func collectRenderedDirectPodRequests(spec map[string]any) map[string]resource.Quantity {
+	totals := map[string]resource.Quantity{}
 	for _, container := range renderedContainerList(spec["containers"]) {
-		if q, ok := renderedContainerCPURequest(container); ok && q.Sign() > 0 {
-			total.Add(q)
+		for name, q := range renderedContainerResourceRequests(container) {
+			addResourceQuantity(totals, name, q)
 		}
 	}
-	var sidecarTotal resource.Quantity
-	var maxInit resource.Quantity
+	sidecarTotals := map[string]resource.Quantity{}
+	maxInits := map[string]resource.Quantity{}
 	for _, container := range renderedContainerList(spec["initContainers"]) {
-		q, ok := renderedContainerCPURequest(container)
-		if !ok || q.Sign() <= 0 {
+		reqs := renderedContainerResourceRequests(container)
+		if len(reqs) == 0 {
 			continue
 		}
 		if renderedString(container, "restartPolicy") == "Always" {
-			sidecarTotal.Add(q)
-			total.Add(q)
-			if sidecarTotal.Cmp(maxInit) > 0 {
-				maxInit = sidecarTotal.DeepCopy()
+			for name, q := range reqs {
+				addResourceQuantity(sidecarTotals, name, q)
+				addResourceQuantity(totals, name, q)
+				sidecar := sidecarTotals[name]
+				if sidecar.Cmp(maxInits[name]) > 0 {
+					maxInits[name] = sidecar.DeepCopy()
+				}
 			}
 			continue
 		}
-		candidate := sidecarTotal.DeepCopy()
-		candidate.Add(q)
-		if candidate.Cmp(maxInit) > 0 {
-			maxInit = candidate
+		for name, q := range reqs {
+			candidate := sidecarTotals[name].DeepCopy()
+			candidate.Add(q)
+			if candidate.Cmp(maxInits[name]) > 0 {
+				maxInits[name] = candidate
+			}
 		}
 	}
-	if maxInit.Cmp(total) > 0 {
-		return maxInit
+	for name, q := range maxInits {
+		if q.Cmp(totals[name]) > 0 {
+			totals[name] = q.DeepCopy()
+		}
 	}
-	return total
+	return totals
+}
+
+func addResourceQuantity(dst map[string]resource.Quantity, name string, q resource.Quantity) {
+	if q.Sign() <= 0 {
+		return
+	}
+	if cur, ok := dst[name]; ok {
+		cur.Add(q)
+		dst[name] = cur
+		return
+	}
+	dst[name] = q.DeepCopy()
 }
 
 func renderedContainerList(value any) []map[string]any {
@@ -551,21 +589,35 @@ func renderedContainerList(value any) []map[string]any {
 	return out
 }
 
-func renderedContainerCPURequest(container map[string]any) (resource.Quantity, bool) {
+func renderedContainerResourceRequests(container map[string]any) map[string]resource.Quantity {
 	resources, _ := container["resources"].(map[string]any)
-	if requests, ok := resources["requests"].(map[string]any); ok {
-		if raw, exists := requests["cpu"]; exists {
-			if q, parsed := renderedResourceQuantity(raw); parsed {
-				return q, true
+	if len(resources) == 0 {
+		return nil
+	}
+	requests, _ := resources["requests"].(map[string]any)
+	limits, _ := resources["limits"].(map[string]any)
+	out := map[string]resource.Quantity{}
+	seenRequest := map[string]bool{}
+	for name, raw := range requests {
+		if isRenderedGPUResource(name) {
+			continue
+		}
+		if q, parsed := renderedResourceQuantity(raw); parsed {
+			seenRequest[name] = true
+			if q.Sign() > 0 {
+				out[name] = q
 			}
 		}
 	}
-	if limits, ok := resources["limits"].(map[string]any); ok {
-		if raw, exists := limits["cpu"]; exists {
-			return renderedResourceQuantity(raw)
+	for name, raw := range limits {
+		if seenRequest[name] || isRenderedGPUResource(name) {
+			continue
+		}
+		if q, parsed := renderedResourceQuantity(raw); parsed && q.Sign() > 0 {
+			out[name] = q
 		}
 	}
-	return resource.Quantity{}, false
+	return out
 }
 
 func renderedResourceQuantity(value any) (resource.Quantity, bool) {
@@ -609,40 +661,30 @@ func renderedNodeSelector(value any) map[string]string {
 	return selector
 }
 
-func collectRenderedJobCPURequest(obj map[string]any) resource.Quantity {
+func collectRenderedJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSet {
 	spec, _ := obj["spec"].(map[string]any)
 	template, _ := spec["template"].(map[string]any)
-	podSpec, _ := template["spec"].(map[string]any)
-	podCPU := collectRenderedDirectPodCPURequest(podSpec)
-	if podCPU.Sign() <= 0 {
-		return resource.Quantity{}
-	}
 	parallelism := intFromYAMLScalar(spec["parallelism"])
 	if parallelism <= 0 {
 		parallelism = 1
 	}
-	return scaleResourceQuantity(podCPU, parallelism)
+	podSet, ok := renderedCPUPodSet(template, parallelism)
+	if !ok {
+		return nil
+	}
+	return []queueresolve.CPUPodSet{podSet}
 }
 
-func collectRenderedRayJobCPURequest(obj map[string]any) resource.Quantity {
+func collectRenderedRayJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSet {
 	spec, _ := obj["spec"].(map[string]any)
 	cluster, _ := spec["rayClusterSpec"].(map[string]any)
-	var topologyMax resource.Quantity
-	var anyMax resource.Quantity
-	consider := func(group map[string]any, replicas int) {
-		template, _ := group["template"].(map[string]any)
-		podSpec, _ := template["spec"].(map[string]any)
-		demand := scaleResourceQuantity(collectRenderedDirectPodCPURequest(podSpec), replicas)
-		if demand.Sign() <= 0 {
-			return
-		}
-		anyMax = maxResourceQuantity(anyMax, demand)
-		if renderedMetadataRequestsTopology(template) {
-			topologyMax = maxResourceQuantity(topologyMax, demand)
-		}
-	}
+	var out []queueresolve.CPUPodSet
 	if head, ok := cluster["headGroupSpec"].(map[string]any); ok {
-		consider(head, 1)
+		if template, ok := head["template"].(map[string]any); ok {
+			if podSet, ok := renderedCPUPodSet(template, 1); ok {
+				out = append(out, podSet)
+			}
+		}
 	}
 	if groups, ok := cluster["workerGroupSpecs"].([]any); ok {
 		for _, raw := range groups {
@@ -651,13 +693,19 @@ func collectRenderedRayJobCPURequest(obj map[string]any) resource.Quantity {
 			if replicas <= 0 {
 				replicas = 1
 			}
-			consider(group, replicas)
+			if template, ok := group["template"].(map[string]any); ok {
+				if podSet, ok := renderedCPUPodSet(template, replicas); ok {
+					out = append(out, podSet)
+				}
+			}
 		}
 	}
-	if topologyMax.Sign() > 0 {
-		return topologyMax
+	if submitter, ok := spec["submitterPodTemplate"].(map[string]any); ok {
+		if podSet, ok := renderedCPUPodSet(submitter, 1); ok {
+			out = append(out, podSet)
+		}
 	}
-	return anyMax
+	return out
 }
 
 func scaleResourceQuantity(q resource.Quantity, factor int) resource.Quantity {
@@ -667,13 +715,6 @@ func scaleResourceQuantity(q resource.Quantity, factor int) resource.Quantity {
 	scaled := q.DeepCopy()
 	scaled.Mul(int64(factor))
 	return scaled
-}
-
-func maxResourceQuantity(a, b resource.Quantity) resource.Quantity {
-	if b.Cmp(a) > 0 {
-		return b.DeepCopy()
-	}
-	return a.DeepCopy()
 }
 
 func collectRenderedDirectPodGPUCount(spec map[string]any) int {

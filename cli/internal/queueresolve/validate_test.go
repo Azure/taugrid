@@ -918,6 +918,278 @@ func TestValidateSelectionCPUTopologyQuotaCeilings(t *testing.T) {
 	}
 }
 
+func TestValidateSelectionCPUTopologyMeteredMemoryWithoutCPU(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clusterQueue string
+		flavors      map[string]string
+		podSets      []CPUPodSet
+		wantErr      bool
+		wantContains string
+		wantNoRFRead bool
+	}{
+		{
+			name: "memory-only queue rejects CPU+memory job when memory flavor lacks topologyName",
+			clusterQueue: `{
+				"metadata":{"name":"mem-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"mem-plain","resources":[{"name":"memory","nominalQuota":"16Gi"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"mem-plain": resourceFlavorObject("mem-plain", "", "", ""),
+			},
+			podSets: []CPUPodSet{{
+				Requests: map[string]resource.Quantity{
+					"cpu":    resource.MustParse("1"),
+					"memory": resource.MustParse("1Gi"),
+				},
+				TopologyRequest: true,
+			}},
+			wantErr:      true,
+			wantContains: "do not support TopologyAwareScheduling",
+		},
+		{
+			name: "memory-only queue accepts CPU+memory job when memory flavor supports TAS",
+			clusterQueue: `{
+				"metadata":{"name":"mem-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"mem-tas","resources":[{"name":"memory","nominalQuota":"16Gi"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"mem-tas": resourceFlavorObject("mem-tas", "", "default-node-topology", ""),
+			},
+			podSets: []CPUPodSet{{
+				Requests: map[string]resource.Quantity{
+					"cpu":    resource.MustParse("1"),
+					"memory": resource.MustParse("1Gi"),
+				},
+				TopologyRequest: true,
+			}},
+			wantErr: false,
+		},
+		{
+			name: "separate cpu and memory resource groups reject when memory group lacks TAS",
+			clusterQueue: `{
+				"metadata":{"name":"mem-cq"},
+				"spec":{"resourceGroups":[
+					{"flavors":[{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"16"}]}]},
+					{"flavors":[{"name":"mem-plain","resources":[{"name":"memory","nominalQuota":"16Gi"}]}]}
+				]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas":   resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+				"mem-plain": resourceFlavorObject("mem-plain", "", "", ""),
+			},
+			podSets: []CPUPodSet{{
+				Requests: map[string]resource.Quantity{
+					"cpu":    resource.MustParse("1"),
+					"memory": resource.MustParse("1Gi"),
+				},
+				TopologyRequest: true,
+			}},
+			wantErr:      true,
+			wantContains: "do not support TopologyAwareScheduling",
+		},
+		{
+			name: "GPU-only queue skips flavor reads when no requested CPU/memory resource is metered",
+			clusterQueue: `{
+				"metadata":{"name":"mem-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"gpu-plain","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{},
+			podSets: []CPUPodSet{{
+				Requests: map[string]resource.Quantity{
+					"cpu":    resource.MustParse("1"),
+					"memory": resource.MustParse("1Gi"),
+				},
+				TopologyRequest: true,
+			}},
+			wantErr:      false,
+			wantNoRFRead: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outputs := map[string]string{
+				validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "mem-queue", "-o", "json"): localQueueObject("mem-queue", "mem-cq", nil),
+				validationKey("get", "clusterqueue.kueue.x-k8s.io", "mem-cq", "-o", "json"):                     tc.clusterQueue,
+			}
+			for name, obj := range tc.flavors {
+				outputs[validationKey("get", "resourceflavor.kueue.x-k8s.io", name, "-o", "json")] = obj
+			}
+			runner := &validationFakeRunner{outputs: outputs, errors: map[string]error{}}
+			_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+				Namespace:       "workspace",
+				QueueName:       "mem-queue",
+				TopologyRequest: true,
+				CPUPodSets:      tc.podSets,
+			})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tc.wantContains) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected validation to pass, got %v", err)
+			}
+			if tc.wantNoRFRead {
+				for _, call := range runner.calls {
+					if containsString(call, "resourceflavor.kueue.x-k8s.io") {
+						t.Fatalf("unexpected ResourceFlavor read when no requested resource is metered: %v", call)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestValidateSelectionCPUTopologyMultiPodSetQuotaAssignment(t *testing.T) {
+	head2CPU := CPUPodSet{
+		Requests:        map[string]resource.Quantity{"cpu": resource.MustParse("2")},
+		TopologyRequest: false,
+	}
+	worker2CPU := CPUPodSet{
+		Requests:        map[string]resource.Quantity{"cpu": resource.MustParse("2")},
+		TopologyRequest: true,
+	}
+	for _, tc := range []struct {
+		name         string
+		clusterQueue string
+		flavors      map[string]string
+		podSets      []CPUPodSet
+		wantErr      bool
+	}{
+		{
+			name: "single 3-CPU non-borrowing TAS flavor rejects 2-CPU head + 2-CPU worker",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas": resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+			},
+			podSets: []CPUPodSet{head2CPU, worker2CPU},
+			wantErr: true,
+		},
+		{
+			name: "single 4-CPU non-borrowing TAS flavor accepts 2-CPU head + 2-CPU worker",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"4"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas": resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+			},
+			podSets: []CPUPodSet{head2CPU, worker2CPU},
+			wantErr: false,
+		},
+		{
+			name: "3-CPU TAS flavor plus 4-CPU plain flavor allows separate flavors",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"4"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas":   resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+				"cpu-plain": resourceFlavorObject("cpu-plain", "", "", ""),
+			},
+			podSets: []CPUPodSet{head2CPU, worker2CPU},
+			wantErr: false,
+		},
+		{
+			name: "3-CPU TAS flavor plus 1-CPU plain flavor rejects when head cannot fit plain",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"1"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas":   resourceFlavorObject("cpu-tas", "", "default-node-topology", ""),
+				"cpu-plain": resourceFlavorObject("cpu-plain", "", "", ""),
+			},
+			podSets: []CPUPodSet{head2CPU, worker2CPU},
+			wantErr: true,
+		},
+		{
+			name: "both pod sets pinned to 3-CPU TAS flavor by selector cannot spill head to plain flavor",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"10"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas":   resourceFlavorObjectWithLabels("cpu-tas", map[string]string{"agentpool": "tas"}, "default-node-topology", ""),
+				"cpu-plain": resourceFlavorObjectWithLabels("cpu-plain", map[string]string{"agentpool": "plain"}, "", ""),
+			},
+			podSets: []CPUPodSet{
+				{Requests: map[string]resource.Quantity{"cpu": resource.MustParse("2")}, NodeSelector: map[string]string{"agentpool": "tas"}, TopologyRequest: false},
+				{Requests: map[string]resource.Quantity{"cpu": resource.MustParse("2")}, NodeSelector: map[string]string{"agentpool": "tas"}, TopologyRequest: true},
+			},
+			wantErr: true,
+		},
+		{
+			name: "head pinned to plain flavor and worker pinned to TAS flavor succeed on separate flavors",
+			clusterQueue: `{
+				"metadata":{"name":"cpu-cq"},
+				"spec":{"resourceGroups":[{"flavors":[
+					{"name":"cpu-tas","resources":[{"name":"cpu","nominalQuota":"3"}]},
+					{"name":"cpu-plain","resources":[{"name":"cpu","nominalQuota":"10"}]}
+				]}]}
+			}`,
+			flavors: map[string]string{
+				"cpu-tas":   resourceFlavorObjectWithLabels("cpu-tas", map[string]string{"agentpool": "tas"}, "default-node-topology", ""),
+				"cpu-plain": resourceFlavorObjectWithLabels("cpu-plain", map[string]string{"agentpool": "plain"}, "", ""),
+			},
+			podSets: []CPUPodSet{
+				{Requests: map[string]resource.Quantity{"cpu": resource.MustParse("2")}, NodeSelector: map[string]string{"agentpool": "plain"}, TopologyRequest: false},
+				{Requests: map[string]resource.Quantity{"cpu": resource.MustParse("2")}, NodeSelector: map[string]string{"agentpool": "tas"}, TopologyRequest: true},
+			},
+			wantErr: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outputs := map[string]string{
+				validationKey("-n", "workspace", "get", "localqueue.kueue.x-k8s.io", "cpu-queue", "-o", "json"): localQueueObject("cpu-queue", "cpu-cq", nil),
+				validationKey("get", "clusterqueue.kueue.x-k8s.io", "cpu-cq", "-o", "json"):                     tc.clusterQueue,
+			}
+			for name, obj := range tc.flavors {
+				outputs[validationKey("get", "resourceflavor.kueue.x-k8s.io", name, "-o", "json")] = obj
+			}
+			runner := &validationFakeRunner{outputs: outputs, errors: map[string]error{}}
+			_, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+				Namespace:       "workspace",
+				QueueName:       "cpu-queue",
+				TopologyRequest: true,
+				CPUPodSets:      tc.podSets,
+			})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "enough capacity") {
+					t.Fatalf("expected capacity error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected validation to pass, got %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateSelectionAcceptsTopologyCapableWorkspaceQueue(t *testing.T) {
 	runner := &validationFakeRunner{
 		outputs: map[string]string{

@@ -22,6 +22,13 @@ type RawRunner interface {
 	Raw(context.Context, []string, []byte) (string, error)
 }
 
+type CPUPodSet struct {
+	Requests        map[string]resource.Quantity
+	NodeSelector    map[string]string
+	Tolerations     []kueueapi.Toleration
+	TopologyRequest bool
+}
+
 type ValidationOptions struct {
 	Namespace               string
 	QueueName               string
@@ -38,6 +45,7 @@ type ValidationOptions struct {
 	GPUCount                int
 	CPURequest              bool
 	CPURequestQuantity      resource.Quantity
+	CPUPodSets              []CPUPodSet
 	GPUResourceName         string
 }
 
@@ -67,6 +75,7 @@ type validationTarget struct {
 	GPUCount                int
 	CPURequest              bool
 	CPURequestQuantity      resource.Quantity
+	CPUPodSets              []CPUPodSet
 	GPUResourceName         string
 }
 
@@ -300,14 +309,49 @@ func (o ValidationOptions) resolve() validationTarget {
 		NodeSelector:            o.NodeSelector,
 		PodTolerations:          o.PodTolerations,
 		GPUCount:                o.GPUCount,
-		CPURequest:              o.CPURequest || o.CPURequestQuantity.Sign() > 0,
+		CPURequest:              o.CPURequest || o.CPURequestQuantity.Sign() > 0 || len(o.CPUPodSets) > 0,
 		CPURequestQuantity:      o.CPURequestQuantity.DeepCopy(),
+		CPUPodSets:              cloneCPUPodSets(o.CPUPodSets),
 		GPUResourceName:         strings.TrimSpace(o.GPUResourceName),
 	}
 	if target.Namespace == "" {
 		target.Namespace = topology.DefaultLocalQueueNamespace
 	}
 	return target
+}
+
+func cloneCPUPodSets(src []CPUPodSet) []CPUPodSet {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]CPUPodSet, 0, len(src))
+	for _, ps := range src {
+		var reqs map[string]resource.Quantity
+		if len(ps.Requests) > 0 {
+			reqs = make(map[string]resource.Quantity, len(ps.Requests))
+			for k, v := range ps.Requests {
+				reqs[k] = v.DeepCopy()
+			}
+		}
+		var sel map[string]string
+		if len(ps.NodeSelector) > 0 {
+			sel = make(map[string]string, len(ps.NodeSelector))
+			for k, v := range ps.NodeSelector {
+				sel[k] = v
+			}
+		}
+		var tols []kueueapi.Toleration
+		if len(ps.Tolerations) > 0 {
+			tols = append([]kueueapi.Toleration(nil), ps.Tolerations...)
+		}
+		out = append(out, CPUPodSet{
+			Requests:        reqs,
+			NodeSelector:    sel,
+			Tolerations:     tols,
+			TopologyRequest: ps.TopologyRequest,
+		})
+	}
+	return out
 }
 
 func getLocalQueue(ctx context.Context, r RawRunner, namespace, queueName string) (kueueapi.LocalQueue, error) {
@@ -633,86 +677,432 @@ func validateQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueapi.C
 		target.ClusterQueue, strings.Join(names, ", "))
 }
 
+type cpuPodSetCheck struct {
+	requests        map[string]resource.Quantity
+	nodeSelector    map[string]string
+	podTolerations  [][]kueueapi.Toleration
+	topologyRequest bool
+}
+
+type cpuResourceQuota struct {
+	nominalQuota   kueueapi.Quantity
+	borrowingLimit kueueapi.Quantity
+}
+
+type cpuFlavorQuota struct {
+	name      string
+	resources map[string]cpuResourceQuota
+}
+
+type readableCPUFlavor struct {
+	quota cpuFlavorQuota
+	rf    kueueapi.ResourceFlavor
+}
+
+type savedQuantity struct {
+	qty     resource.Quantity
+	existed bool
+}
+
+func (t validationTarget) resolvedCPUPodSets() []cpuPodSetCheck {
+	if len(t.CPUPodSets) > 0 {
+		out := make([]cpuPodSetCheck, 0, len(t.CPUPodSets))
+		for _, ps := range t.CPUPodSets {
+			if len(ps.Requests) == 0 {
+				continue
+			}
+			out = append(out, cpuPodSetCheck{
+				requests:        ps.Requests,
+				nodeSelector:    ps.NodeSelector,
+				podTolerations:  [][]kueueapi.Toleration{ps.Tolerations},
+				topologyRequest: ps.TopologyRequest,
+			})
+		}
+		return out
+	}
+	if !t.CPURequest && t.CPURequestQuantity.Sign() <= 0 {
+		return nil
+	}
+	return []cpuPodSetCheck{{
+		requests:        map[string]resource.Quantity{"cpu": t.CPURequestQuantity.DeepCopy()},
+		nodeSelector:    t.NodeSelector,
+		podTolerations:  t.PodTolerations,
+		topologyRequest: t.TopologyRequest,
+	}}
+}
+
 func validateCPUQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueapi.ClusterQueue, target validationTarget) error {
-	if !target.CPURequest || target.GPUCount > 0 || !target.TopologyRequest {
+	if target.GPUCount > 0 || !target.TopologyRequest {
 		return nil
 	}
-	flavorNames, hasCPUResource := compatibleCPUFlavorNames(cq, target.ResourceFlavor, target.CPURequestQuantity)
-	if !hasCPUResource && target.ResourceFlavor == "" {
+	podSets := target.resolvedCPUPodSets()
+	if len(podSets) == 0 {
 		return nil
 	}
-	if len(flavorNames) == 0 {
-		return fmt.Errorf(
-			"CPU workload sets policy.topology, but no CPU ResourceFlavor in ClusterQueue %q has enough CPU capacity to support TopologyAwareScheduling; use a topology-capable CPU flavor with sufficient quota or omit independent/unconstrained topology for this queue",
-			target.ClusterQueue,
-		)
+	hasAnyTopologyPodSet := false
+	for _, ps := range podSets {
+		if ps.topologyRequest {
+			hasAnyTopologyPodSet = true
+			break
+		}
 	}
-	var unreadable []string
-	for _, name := range flavorNames {
+	if !hasAnyTopologyPodSet {
+		return nil
+	}
+
+	inCohort := cq.Cohort() != ""
+	rfCache := map[string]kueueapi.ResourceFlavor{}
+	rfErrCache := map[string]error{}
+	readFlavor := func(name string) (kueueapi.ResourceFlavor, error) {
+		if rf, ok := rfCache[name]; ok {
+			return rf, nil
+		}
+		if err, ok := rfErrCache[name]; ok {
+			return kueueapi.ResourceFlavor{}, err
+		}
 		rf, err := getResourceFlavor(ctx, r, name)
 		if err != nil {
-			unreadable = append(unreadable, fmt.Sprintf("%s (%s)", name, err))
+			rfErrCache[name] = err
+			return kueueapi.ResourceFlavor{}, err
+		}
+		rfCache[name] = rf
+		return rf, nil
+	}
+
+	matchedAnyGroup := false
+	for _, group := range cq.Spec.ResourceGroups {
+		metered := map[string]struct{}{}
+		flavorByName := map[string]cpuFlavorQuota{}
+		for _, flavor := range group.Flavors {
+			for _, res := range flavor.Resources {
+				metered[res.Name] = struct{}{}
+			}
+			if target.ResourceFlavor != "" && flavor.Name != target.ResourceFlavor {
+				continue
+			}
+			if _, seen := flavorByName[flavor.Name]; seen {
+				continue
+			}
+			resMap := make(map[string]cpuResourceQuota, len(flavor.Resources))
+			for _, res := range flavor.Resources {
+				resMap[res.Name] = cpuResourceQuota{
+					nominalQuota:   res.NominalQuota,
+					borrowingLimit: res.BorrowingLimit,
+				}
+			}
+			flavorByName[flavor.Name] = cpuFlavorQuota{
+				name:      flavor.Name,
+				resources: resMap,
+			}
+		}
+		if len(metered) == 0 {
 			continue
 		}
-		if !resourceFlavorMatchesNodeSelector(rf, target.NodeSelector) {
+
+		var activePodSets []cpuPodSetCheck
+		hasTopologyPodSet := false
+		for _, ps := range podSets {
+			if !podSetOverlapsMetered(ps.requests, metered) {
+				continue
+			}
+			activePodSets = append(activePodSets, ps)
+			if ps.topologyRequest {
+				hasTopologyPodSet = true
+			}
+		}
+		if !hasTopologyPodSet {
 			continue
 		}
-		if !resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
+		matchedAnyGroup = true
+
+		if target.ResourceFlavor != "" && len(flavorByName) == 0 {
+			if err := validatePinnedCPUFlavor(target.ClusterQueue, target.ResourceFlavor, activePodSets, readFlavor); err != nil {
+				return err
+			}
 			continue
 		}
-		if strings.TrimSpace(rf.Spec.TopologyName) != "" {
+
+		groupFlavors := make([]cpuFlavorQuota, 0, len(flavorByName))
+		for _, fl := range flavorByName {
+			groupFlavors = append(groupFlavors, fl)
+		}
+		sort.Slice(groupFlavors, func(i, j int) bool {
+			return groupFlavors[i].name < groupFlavors[j].name
+		})
+
+		if err := validateCPUResourceGroup(inCohort, target.ClusterQueue, metered, activePodSets, groupFlavors, readFlavor); err != nil {
+			return err
+		}
+	}
+
+	if !matchedAnyGroup && target.ResourceFlavor != "" {
+		return validatePinnedCPUFlavor(target.ClusterQueue, target.ResourceFlavor, podSets, readFlavor)
+	}
+	return nil
+}
+
+func validatePinnedCPUFlavor(
+	clusterQueue, flavorName string,
+	podSets []cpuPodSetCheck,
+	readFlavor func(string) (kueueapi.ResourceFlavor, error),
+) error {
+	rf, err := readFlavor(flavorName)
+	if err != nil {
+		return fmt.Errorf(
+			"cannot verify CPU policy.topology compatibility with ClusterQueue %q because ResourceFlavor capabilities could not be read: %s (%s); grant read access to ResourceFlavors or ask the platform owner to inspect the queue",
+			clusterQueue,
+			flavorName,
+			err,
+		)
+	}
+	for _, ps := range podSets {
+		if !resourceFlavorMatchesNodeSelector(rf, ps.nodeSelector) ||
+			!resourceFlavorMatchesPodTolerations(rf, ps.podTolerations) {
+			return fmt.Errorf(
+				"CPU workload sets policy.topology, but compatible CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
+				clusterQueue,
+			)
+		}
+		if ps.topologyRequest && strings.TrimSpace(rf.Spec.TopologyName) == "" {
+			return fmt.Errorf(
+				"CPU workload sets policy.topology, but compatible CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
+				clusterQueue,
+			)
+		}
+	}
+	return nil
+}
+
+func validateCPUResourceGroup(
+	inCohort bool,
+	clusterQueue string,
+	metered map[string]struct{},
+	activePodSets []cpuPodSetCheck,
+	groupFlavors []cpuFlavorQuota,
+	readFlavor func(string) (kueueapi.ResourceFlavor, error),
+) error {
+	var candidates []cpuFlavorQuota
+	podSetHasCandidate := make([]bool, len(activePodSets))
+	for _, fl := range groupFlavors {
+		fitsAny := false
+		for i, ps := range activePodSets {
+			if flavorFitsSinglePodSet(inCohort, fl, metered, ps.requests) {
+				podSetHasCandidate[i] = true
+				fitsAny = true
+			}
+		}
+		if fitsAny {
+			candidates = append(candidates, fl)
+		}
+	}
+	for _, ok := range podSetHasCandidate {
+		if !ok {
+			return fmt.Errorf(
+				"CPU workload sets policy.topology, but no ResourceFlavor in ClusterQueue %q has enough capacity to support TopologyAwareScheduling; use a topology-capable flavor with sufficient quota or omit independent/unconstrained topology for this queue",
+				clusterQueue,
+			)
+		}
+	}
+
+	var readable []readableCPUFlavor
+	var unreadable []string
+	for _, fl := range candidates {
+		rf, err := readFlavor(fl.name)
+		if err != nil {
+			unreadable = append(unreadable, fmt.Sprintf("%s (%s)", fl.name, err))
+			continue
+		}
+		readable = append(readable, readableCPUFlavor{quota: fl, rf: rf})
+		if canAssignCPUPodSets(inCohort, activePodSets, metered, readable) {
 			return nil
 		}
 	}
 	if len(unreadable) > 0 {
 		return fmt.Errorf(
 			"cannot verify CPU policy.topology compatibility with ClusterQueue %q because ResourceFlavor capabilities could not be read: %s; grant read access to ResourceFlavors or ask the platform owner to inspect the queue",
-			target.ClusterQueue,
+			clusterQueue,
 			strings.Join(unreadable, ", "),
+		)
+	}
+	if allTopologyPodSetsHaveCompatibleTASFlavor(inCohort, activePodSets, metered, readable) {
+		return fmt.Errorf(
+			"CPU workload sets policy.topology, but no ResourceFlavor in ClusterQueue %q has enough capacity to support TopologyAwareScheduling; use a topology-capable flavor with sufficient quota or omit independent/unconstrained topology for this queue",
+			clusterQueue,
 		)
 	}
 	return fmt.Errorf(
 		"CPU workload sets policy.topology, but compatible CPU ResourceFlavors in ClusterQueue %q do not support TopologyAwareScheduling; use a topology-capable CPU flavor or omit independent/unconstrained topology for this queue",
-		target.ClusterQueue,
+		clusterQueue,
 	)
 }
 
-func compatibleCPUFlavorNames(cq kueueapi.ClusterQueue, pinnedFlavor string, requested resource.Quantity) ([]string, bool) {
-	inCohort := cq.Cohort() != ""
-	seen := map[string]bool{}
-	var names []string
-	hasCPUResource := false
-	pinnedHasCPUResource := false
-	for _, group := range cq.Spec.ResourceGroups {
-		for _, flavor := range group.Flavors {
-			if pinnedFlavor != "" && flavor.Name != pinnedFlavor {
-				continue
-			}
-			if seen[flavor.Name] {
-				continue
-			}
-			for _, res := range flavor.Resources {
-				if res.Name != "cpu" {
-					continue
-				}
-				hasCPUResource = true
-				if pinnedFlavor != "" {
-					pinnedHasCPUResource = true
-				}
-				if !flavorResourceFitsRequest(inCohort, res.NominalQuota, res.BorrowingLimit, requested) {
-					continue
-				}
-				seen[flavor.Name] = true
-				names = append(names, flavor.Name)
+func podSetOverlapsMetered(requests map[string]resource.Quantity, metered map[string]struct{}) bool {
+	for resName := range requests {
+		if _, ok := metered[resName]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func flavorFitsSinglePodSet(inCohort bool, fl cpuFlavorQuota, metered map[string]struct{}, requests map[string]resource.Quantity) bool {
+	for resName, reqQty := range requests {
+		if _, ok := metered[resName]; !ok {
+			continue
+		}
+		res, ok := fl.resources[resName]
+		if !ok {
+			return false
+		}
+		if !flavorResourceFitsRequest(inCohort, res.nominalQuota, res.borrowingLimit, reqQty) {
+			return false
+		}
+	}
+	return true
+}
+
+func flavorEligibleForCPUPodSet(inCohort bool, fl readableCPUFlavor, metered map[string]struct{}, ps cpuPodSetCheck) bool {
+	if ps.topologyRequest && strings.TrimSpace(fl.rf.Spec.TopologyName) == "" {
+		return false
+	}
+	if !resourceFlavorMatchesNodeSelector(fl.rf, ps.nodeSelector) {
+		return false
+	}
+	if !resourceFlavorMatchesPodTolerations(fl.rf, ps.podTolerations) {
+		return false
+	}
+	return flavorFitsSinglePodSet(inCohort, fl.quota, metered, ps.requests)
+}
+
+func allTopologyPodSetsHaveCompatibleTASFlavor(
+	inCohort bool,
+	podSets []cpuPodSetCheck,
+	metered map[string]struct{},
+	flavors []readableCPUFlavor,
+) bool {
+	for _, ps := range podSets {
+		if !ps.topologyRequest {
+			continue
+		}
+		found := false
+		for _, fl := range flavors {
+			if flavorEligibleForCPUPodSet(inCohort, fl, metered, ps) {
+				found = true
 				break
 			}
 		}
+		if !found {
+			return false
+		}
 	}
-	if pinnedFlavor != "" && !pinnedHasCPUResource {
-		return []string{pinnedFlavor}, hasCPUResource
+	return true
+}
+
+func canAssignCPUPodSets(
+	inCohort bool,
+	podSets []cpuPodSetCheck,
+	metered map[string]struct{},
+	flavors []readableCPUFlavor,
+) bool {
+	if len(podSets) == 0 {
+		return true
 	}
-	sort.Strings(names)
-	return names, hasCPUResource
+	eligible := make([][]int, len(podSets))
+	for i, ps := range podSets {
+		for j, fl := range flavors {
+			if flavorEligibleForCPUPodSet(inCohort, fl, metered, ps) {
+				eligible[i] = append(eligible[i], j)
+			}
+		}
+		if len(eligible[i]) == 0 {
+			return false
+		}
+	}
+	order := make([]int, len(podSets))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool {
+		return len(eligible[order[a]]) < len(eligible[order[b]])
+	})
+
+	used := make([]map[string]resource.Quantity, len(flavors))
+	for i := range used {
+		used[i] = map[string]resource.Quantity{}
+	}
+
+	var backtrack func(step int) bool
+	backtrack = func(step int) bool {
+		if step == len(order) {
+			return true
+		}
+		ps := podSets[order[step]]
+		for _, flavorIdx := range eligible[order[step]] {
+			fl := flavors[flavorIdx]
+			if !canAddPodSetToFlavor(inCohort, fl.quota, metered, used[flavorIdx], ps.requests) {
+				continue
+			}
+			prev := applyPodSetDemand(used[flavorIdx], metered, ps.requests)
+			if backtrack(step + 1) {
+				return true
+			}
+			restorePodSetDemand(used[flavorIdx], prev)
+		}
+		return false
+	}
+	return backtrack(0)
+}
+
+func canAddPodSetToFlavor(
+	inCohort bool,
+	quota cpuFlavorQuota,
+	metered map[string]struct{},
+	current map[string]resource.Quantity,
+	requests map[string]resource.Quantity,
+) bool {
+	for resName, reqQty := range requests {
+		if _, ok := metered[resName]; !ok {
+			continue
+		}
+		res, ok := quota.resources[resName]
+		if !ok {
+			return false
+		}
+		total := current[resName].DeepCopy()
+		total.Add(reqQty)
+		if !flavorResourceFitsRequest(inCohort, res.nominalQuota, res.borrowingLimit, total) {
+			return false
+		}
+	}
+	return true
+}
+
+func applyPodSetDemand(used map[string]resource.Quantity, metered map[string]struct{}, requests map[string]resource.Quantity) map[string]savedQuantity {
+	prev := make(map[string]savedQuantity, len(requests))
+	for resName, reqQty := range requests {
+		if _, ok := metered[resName]; !ok {
+			continue
+		}
+		cur, existed := used[resName]
+		prev[resName] = savedQuantity{qty: cur.DeepCopy(), existed: existed}
+		if existed {
+			cur.Add(reqQty)
+			used[resName] = cur
+		} else {
+			used[resName] = reqQty.DeepCopy()
+		}
+	}
+	return prev
+}
+
+func restorePodSetDemand(used map[string]resource.Quantity, prev map[string]savedQuantity) {
+	for resName, saved := range prev {
+		if saved.existed {
+			used[resName] = saved.qty
+		} else {
+			delete(used, resName)
+		}
+	}
 }
 
 func flavorResourceFitsRequest(inCohort bool, nominalQuota, borrowingLimit kueueapi.Quantity, requested resource.Quantity) bool {
