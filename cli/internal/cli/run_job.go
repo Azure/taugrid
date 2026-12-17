@@ -172,7 +172,7 @@ func prepareRunJobSource(
 	return &runconfig.Source{Image: pinned, Path: sourcePath}, nil
 }
 
-func effectiveRunJobMetricsCollectorImage(enabled bool, configuredImage string) string {
+func selectDirectMetricsOffloadImage(enabled bool, configuredImage string) string {
 	if !enabled {
 		return ""
 	}
@@ -486,7 +486,7 @@ func executeRunJobSubmission(ctx context.Context, stdout, stderr io.Writer, requ
 			preparedSource,
 			o.script,
 			firstNonEmpty(o.image, p.Runtime.Image),
-			effectiveRunJobMetricsCollectorImage(o.metricsOffloadEnabled, firstNonEmpty(opts.MetricsOffload.Image, o.metricsOffloadImage)),
+			opts.MetricsOffload.Image,
 			o.dryRun,
 		)
 		if err != nil {
@@ -850,9 +850,9 @@ func validateMetricsSessionID(sessionID string) error {
 }
 
 func applyDirectMetricsOffloadEnvPolicy(opts *metricsoffload.Options) error {
+	opts.Image = selectDirectMetricsOffloadImage(true, opts.Image)
 	for env, target := range map[string]*string{
 		"TAU_METRICS_OFFLOAD_RUNTIME":         &opts.Runtime,
-		"TAU_METRICS_OFFLOAD_IMAGE":           &opts.Image,
 		"TAU_METRICS_OFFLOAD_SOURCE":          &opts.Source,
 		"TAU_METRICS_OFFLOAD_OUT":             &opts.Out,
 		"TAU_METRICS_OFFLOAD_DELIVERY_MODE":   &opts.DeliveryMode,

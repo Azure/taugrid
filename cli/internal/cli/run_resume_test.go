@@ -1823,6 +1823,87 @@ func TestResumeSourceDirRejectsMetricsCollectorEnvOverrideBeforeCleanup(t *testi
 	}
 }
 
+func TestResumeSourceDirRejectsMetricsCollectorDefaultHTTPSPortCollisionBeforeCleanup(t *testing.T) {
+	dir := t.TempDir()
+	srcDir := filepath.Join(dir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TAU_METRICS_OFFLOAD_IMAGE", "example.azurecr.io/rl-src:dev")
+
+	origBuilder := buildAndPushSourceImage
+	t.Cleanup(func() { buildAndPushSourceImage = origBuilder })
+	buildAndPushSourceImage = func(context.Context, io.Writer, string, string, string, string) (string, error) {
+		t.Fatal("buildAndPushSourceImage must not run when :443 push target collides with TAU_METRICS_OFFLOAD_IMAGE")
+		return "", nil
+	}
+
+	zeroGPUs := 0
+	targetOptions := defaultRunDispatchOptions()
+	targetOptions.engine = "job"
+	targetOptions.profileName = "tau-cpu-smoke"
+	targetOptions.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	targetOptions.script = "train.py"
+	targetOptions.jobGPUs = &zeroGPUs
+	targetOptions.metricsOffloadEnabled = true
+	targetOptions.metricsOffloadImage = "example.azurecr.io/taugrid/collector:v0.9.0"
+	targetOptions.source = &runconfig.Source{
+		Dir:   srcDir,
+		Image: "example.azurecr.io:443/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&targetOptions)
+	setAuthoritativeProfileCardinalityForTest(&targetOptions, 0, 1)
+
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+
+	deleteCalls := 0
+	executeCalls := 0
+	err := runResumeCommand(
+		command,
+		"resume-metrics-443-collision",
+		resumeRouting{
+			ConfigPath:    filepath.Join(dir, "tau.yaml"),
+			KubeContext:   "test-context",
+			Namespace:     "ray",
+			TargetOptions: targetOptions,
+		},
+		"",
+		"",
+		false,
+		resumeCommandHooks{
+			fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot("resume-metrics-443-collision")
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			validatePermissions: func(context.Context, string, string, string, status.Snapshot) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "metrics collector image") {
+		t.Fatalf("resume error = %v, want metrics collector image collision", err)
+	}
+	if deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("metrics collector :443 collision must not delete or submit: delete=%d execute=%d", deleteCalls, executeCalls)
+	}
+}
+
 func TestResumeSourceDirPreparesBeforeCleanupAndSubmitsValidatedDigest(t *testing.T) {
 	dir := t.TempDir()
 	srcDir := filepath.Join(dir, "src")

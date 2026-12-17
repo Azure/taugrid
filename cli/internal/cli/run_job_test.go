@@ -1466,6 +1466,12 @@ func TestRunSourceDirRejectsMetricsCollectorImageCollisionBeforePush(t *testing.
 			envImage:    "example.azurecr.io/taugrid/collector:v2.0.0",
 			sourceImage: "example.azurecr.io/taugrid/collector:v2.0.0",
 		},
+		{
+			name:        "explicit 443 source matches omitted port env override collector image",
+			configImage: "example.azurecr.io/taugrid/collector:v0.9.0",
+			envImage:    "example.azurecr.io/taugrid/collector:v2.0.0",
+			sourceImage: "example.azurecr.io:443/taugrid/collector:v2.0.0",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1527,6 +1533,49 @@ func TestRunSourceDirRejectsMetricsCollectorImageCollisionBeforePush(t *testing.
 			}, "tau run --config tau.yaml")
 			if err == nil || !strings.Contains(err.Error(), "metrics collector image") {
 				t.Fatalf("error = %v, want metrics collector image collision", err)
+			}
+		})
+	}
+}
+
+func TestDirectMetricsOffloadImageSelectorMatchesEnvPolicy(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured string
+		envValue   string
+		want       string
+	}{
+		{
+			name:       "configured image without env override",
+			configured: " example.azurecr.io/taugrid/collector:v1.0.0 ",
+			want:       "example.azurecr.io/taugrid/collector:v1.0.0",
+		},
+		{
+			name:       "env override takes precedence over configured image",
+			configured: "example.azurecr.io/taugrid/collector:v1.0.0",
+			envValue:   " example.azurecr.io/taugrid/collector:v2.0.0 ",
+			want:       "example.azurecr.io/taugrid/collector:v2.0.0",
+		},
+		{
+			name:       "whitespace env falls back to configured image",
+			configured: "example.azurecr.io/taugrid/collector:v1.0.0",
+			envValue:   "   ",
+			want:       "example.azurecr.io/taugrid/collector:v1.0.0",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TAU_METRICS_OFFLOAD_IMAGE", tt.envValue)
+			if got := selectDirectMetricsOffloadImage(false, tt.configured); got != "" {
+				t.Fatalf("selectDirectMetricsOffloadImage(disabled) = %q, want empty", got)
+			}
+			gotSelected := selectDirectMetricsOffloadImage(true, tt.configured)
+			opts := metricsoffload.Options{Image: tt.configured}
+			if err := applyDirectMetricsOffloadEnvPolicy(&opts); err != nil {
+				t.Fatalf("applyDirectMetricsOffloadEnvPolicy: %v", err)
+			}
+			if gotSelected != tt.want || opts.Image != tt.want || gotSelected != opts.Image {
+				t.Fatalf("selected=%q policy=%q want=%q", gotSelected, opts.Image, tt.want)
 			}
 		})
 	}

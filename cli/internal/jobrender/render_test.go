@@ -290,7 +290,8 @@ func TestRender_SourceStagesPinnedTreeWithoutEnvTransport(t *testing.T) {
 		t.Fatalf("source init = %v", sourceInit)
 	}
 	if got := fmt.Sprint(sourceInit["args"]); !strings.Contains(got, "/workspace") ||
-		!strings.Contains(got, "chmod -R a+rwX /tau-source") ||
+		strings.Contains(got, "chmod -R a+rwX /tau-source") ||
+		!strings.Contains(got, `chmod -R a+rwX "$entry"`) ||
 		!strings.Contains(got, `chmod a+x "/tau-source/$2"`) {
 		t.Fatalf("source args = %v", sourceInit["args"])
 	}
@@ -334,6 +335,116 @@ func TestRender_SourceInitMakesEntrypointExecutableForNonRootMain(t *testing.T) 
 	}
 	if !strings.Contains(got, "exec /tau/source/scripts/run.sh") || strings.Contains(got, "chmod +x /tau/source/scripts/run.sh") {
 		t.Fatalf("main container should execute the init-normalized source directly:\n%s", out)
+	}
+}
+
+func TestRender_SourceInitRestrictedModeDoesNotChmodStagingRoot(t *testing.T) {
+	out, err := Render(trainProfile(), Options{
+		Name:         "restricted-source-job",
+		Namespace:    "tau-default",
+		ScriptPath:   "scripts/run.sh",
+		SecurityMode: runconfig.SecurityModeRestricted,
+		Source: &runconfig.Source{
+			Image: "example.azurecr.io/research-source@sha256:" + strings.Repeat("d", 64),
+			Path:  "/workspace",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := parseYAML(t, out)
+	pod := m["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	sourceInit := pod["initContainers"].([]any)[0].(map[string]any)
+	sc := sourceInit["securityContext"].(map[string]any)
+	if sc["runAsNonRoot"] != true || sc["allowPrivilegeEscalation"] != false {
+		t.Fatalf("restricted tau-source securityContext = %v", sc)
+	}
+
+	args := sourceInit["args"].([]any)
+	script, ok := args[1].(string)
+	if !ok {
+		t.Fatalf("tau-source script arg = %T", args[1])
+	}
+	if strings.Contains(script, "chmod -R a+rwX /tau-source") {
+		t.Fatalf("tau-source script must not chmod the emptyDir root /tau-source:\n%s", script)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	realChmod, err := exec.LookPath("chmod")
+	if err != nil {
+		t.Skipf("chmod not found: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "workspace")
+	stagingDir := filepath.Join(tmpDir, "staging")
+	binDir := filepath.Join(tmpDir, "bin")
+	for _, dir := range []string{
+		filepath.Join(srcDir, "scripts"),
+		filepath.Join(srcDir, "dir with spaces"),
+		stagingDir,
+		binDir,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for rel, content := range map[string]string{
+		"scripts/run.sh":             "#!/bin/sh\necho ok\n",
+		".env":                       "KEY=VAL\n",
+		"..double-dot":               "meta\n",
+		"dir with spaces/helper.txt": "hello\n",
+	} {
+		full := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(tmpDir, "missing-target"), filepath.Join(srcDir, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a kubelet-owned root emptyDir where chmod on stagingDir itself fails with EPERM.
+	wrapper := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    %q|%q)
+      echo "chmod: $arg: Operation not permitted" >&2
+      exit 1
+      ;;
+  esac
+done
+exec %q "$@"
+`, stagingDir, stagingDir+"/", realChmod)
+	if err := os.WriteFile(filepath.Join(binDir, "chmod"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	adaptedScript := strings.ReplaceAll(script, "/tau-source", stagingDir)
+	cmd := exec.Command("/bin/sh", "-c", adaptedScript, "tau-source", srcDir, "scripts/run.sh")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("tau-source init script failed when staging root rejects chmod: %v\n%s", err, output)
+	}
+
+	for _, rel := range []string{"scripts/run.sh", ".env", "..double-dot", "dir with spaces/helper.txt"} {
+		info, err := os.Stat(filepath.Join(stagingDir, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("stat staged %s: %v", rel, err)
+		}
+		if info.Mode().Perm()&0o444 != 0o444 {
+			t.Fatalf("staged %s mode = %04o, want world-readable", rel, info.Mode().Perm())
+		}
+	}
+	epInfo, err := os.Stat(filepath.Join(stagingDir, "scripts", "run.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epInfo.Mode().Perm()&0o111 != 0o111 {
+		t.Fatalf("staged entrypoint mode = %04o, want executable", epInfo.Mode().Perm())
 	}
 }
 

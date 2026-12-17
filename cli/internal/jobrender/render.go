@@ -1065,7 +1065,7 @@ func applySource(pod, container map[string]any, source *runconfig.Source, entryp
 		"command": []string{"/bin/sh"},
 		"args": []string{
 			"-c",
-			`cp -R -- "$1"/. /tau-source/ && chmod -R a+rwX /tau-source && chmod a+x "/tau-source/$2"`,
+			`set -e; cp -R -- "$1"/. /tau-source/; for entry in /tau-source/* /tau-source/.[!.]* /tau-source/..?*; do if [ ! -L "$entry" ] && [ -e "$entry" ]; then chmod -R a+rwX "$entry"; fi; done; chmod a+x "/tau-source/$2"`,
 			"tau-source",
 			source.Path,
 			entrypoint,

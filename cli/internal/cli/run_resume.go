@@ -583,7 +583,7 @@ func runResumeCommand(
 				targetOptions.source,
 				targetOptions.script,
 				effectiveRunJobRuntimeImage(targetOptions),
-				effectiveRunJobMetricsCollectorImage(targetOptions.metricsOffloadEnabled, targetOptions.metricsOffloadImage),
+				selectDirectMetricsOffloadImage(targetOptions.metricsOffloadEnabled, targetOptions.metricsOffloadImage),
 				"",
 			)
 			if err != nil {

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"regexp"
@@ -718,18 +719,38 @@ func (s *Source) ValidatePushTargetAgainst(role, targetImage string) error {
 	}
 	srcTagged, srcHasTag := reference.TagNameOnly(srcNamed).(reference.NamedTagged)
 	targetTagged, targetHasTag := reference.TagNameOnly(targetNamed).(reference.NamedTagged)
-	if srcHasTag && targetHasTag && srcTagged.Name() == targetTagged.Name() && srcTagged.Tag() == targetTagged.Tag() {
-		return fmt.Errorf(
-			"run.source.image %q targets the same image tag (%s:%s) as the %s %q; pushing the source image would overwrite the %s; use a dedicated source repository or tag",
-			s.Image,
-			srcTagged.Name(),
-			srcTagged.Tag(),
-			role,
-			targetImage,
-			role,
-		)
+	if srcHasTag && targetHasTag {
+		srcRepo := normalizedPushTargetRepo(srcTagged)
+		targetRepo := normalizedPushTargetRepo(targetTagged)
+		if srcRepo == targetRepo && srcTagged.Tag() == targetTagged.Tag() {
+			return fmt.Errorf(
+				"run.source.image %q targets the same image tag (%s:%s) as the %s %q; pushing the source image would overwrite the %s; use a dedicated source repository or tag",
+				s.Image,
+				srcRepo,
+				srcTagged.Tag(),
+				role,
+				targetImage,
+				role,
+			)
+		}
 	}
 	return nil
+}
+
+func normalizedPushTargetRepo(named reference.Named) string {
+	domain := strings.ToLower(reference.Domain(named))
+	if host, port, err := net.SplitHostPort(domain); err == nil && port == "443" {
+		if strings.Contains(host, ":") {
+			domain = "[" + host + "]"
+		} else {
+			domain = host
+		}
+	}
+	repoPath := reference.Path(named)
+	if domain == "" {
+		return repoPath
+	}
+	return domain + "/" + repoPath
 }
 
 func (s Source) PinDigest(digest string) (string, error) {
