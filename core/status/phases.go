@@ -900,18 +900,47 @@ func podSchedulingBlockedOnStorage(s Snapshot) bool {
 		if p.Node != "" {
 			continue
 		}
-		for _, c := range p.Conditions {
-			if c.Type == "PodScheduled" && c.Status == "False" && strings.Contains(c.Message, insufficientStorageMessage) {
+		if message, found := podUnscheduledMessage(p); found {
+			if strings.Contains(message, insufficientStorageMessage) {
 				return true
 			}
+			continue
 		}
-	}
-	for _, e := range s.Events {
-		if eventReasonIs(e, "FailedScheduling", "SchedulingFailed") && strings.Contains(e.Message, insufficientStorageMessage) {
+		if e, found := latestPodSchedulingEvent(s.Events, p.Name); found && strings.Contains(e.Message, insufficientStorageMessage) {
 			return true
 		}
 	}
 	return false
+}
+
+func podUnscheduledMessage(p Pod) (string, bool) {
+	for _, c := range p.Conditions {
+		if c.Type == "PodScheduled" && c.Status == "False" {
+			return c.Message, true
+		}
+	}
+	return "", false
+}
+
+func latestPodSchedulingEvent(events []Event, podName string) (Event, bool) {
+	var latest Event
+	found := false
+	for _, e := range events {
+		if !strings.EqualFold(e.InvolvedKind, "Pod") || e.InvolvedName != podName || !eventReasonIs(e, "FailedScheduling", "SchedulingFailed") {
+			continue
+		}
+		if !found || eventLastSeen(e).After(eventLastSeen(latest)) {
+			latest, found = e, true
+		}
+	}
+	return latest, found
+}
+
+func eventLastSeen(e Event) time.Time {
+	if !e.LastSeen.IsZero() {
+		return e.LastSeen
+	}
+	return e.FirstSeen
 }
 
 func uniqueResourceClaimNames(s Snapshot) []string {

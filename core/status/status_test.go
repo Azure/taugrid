@@ -2032,15 +2032,50 @@ func TestPodSchedulingPhaseExplainsInsufficientNodeStorage(t *testing.T) {
 		})
 	}
 
-	phase := podSchedulingPhase(Snapshot{Pods: []Pod{{
-		Name:  "train-0",
-		Phase: "Pending",
-		Conditions: []Condition{{
-			Type: "PodScheduled", Status: "False", Reason: "Unschedulable",
-			Message: "0/4 nodes are available: 4 Insufficient nvidia.com/gpu.",
-		}},
-	}}})
-	if strings.Contains(phase.Detail, "free storage") || strings.Contains(phase.Hint, "hot_size") {
-		t.Fatalf("podSchedulingPhase() = %#v, want no storage warning", phase)
+	gpuMessage := "0/4 nodes are available: 4 Insufficient nvidia.com/gpu."
+	earlier := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Minute)
+	gpuPending := Pod{
+		Name:       "train-1",
+		Phase:      "Pending",
+		Conditions: []Condition{{Type: "PodScheduled", Status: "False", Reason: "Unschedulable", Message: gpuMessage}},
+	}
+	storageEvent := Event{InvolvedKind: "Pod", InvolvedName: "train-0", Reason: "FailedScheduling", Message: message, LastSeen: earlier}
+	for _, test := range []struct {
+		name string
+		snap Snapshot
+	}{
+		{name: "pod waiting for GPUs", snap: Snapshot{Pods: []Pod{gpuPending}}},
+		{
+			name: "storage event of a pod that has since been scheduled",
+			snap: Snapshot{
+				Pods:   []Pod{{Name: "train-0", Phase: "Running", Node: "gpu-1"}, gpuPending},
+				Events: []Event{storageEvent},
+			},
+		},
+		{
+			name: "storage event older than the pod's current condition",
+			snap: Snapshot{
+				Pods:   []Pod{{Name: "train-0", Phase: "Pending", Conditions: gpuPending.Conditions}},
+				Events: []Event{storageEvent},
+			},
+		},
+		{
+			name: "storage event followed by a newer scheduling event",
+			snap: Snapshot{
+				Pods: []Pod{{Name: "train-0", Phase: "Pending"}},
+				Events: []Event{
+					storageEvent,
+					{InvolvedKind: "Pod", InvolvedName: "train-0", Reason: "FailedScheduling", Message: gpuMessage, LastSeen: later},
+				},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			phase := podSchedulingPhase(test.snap)
+			if strings.Contains(phase.Detail, "free storage") || strings.Contains(phase.Hint, "hot_size") {
+				t.Fatalf("podSchedulingPhase() = %#v, want no storage warning", phase)
+			}
+		})
 	}
 }
