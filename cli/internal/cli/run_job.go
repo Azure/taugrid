@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -52,9 +53,12 @@ func newRunJobRequest(options unresolvedRunOptions, name string) (runJobRequest,
 				"Either switch to engine: rayjob to ship the project directory, or remove run.working_dir " +
 				"and keep the run to a single self-contained entrypoint.")
 	}
-	if options.output == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
-		options.output = defaultRunOutputPath(firstNonEmpty(options.defaultOutputName, name))
-	}
+	options.output = resolveJobRequestedOutput(
+		options.output,
+		options.dataPVC,
+		options.resultPVC,
+		firstNonEmpty(options.defaultOutputName, name),
+	)
 	if options.metricsOffloadEnabled && strings.TrimSpace(options.metricsSessionID) == "" {
 		sessionID, err := newMetricsSessionID()
 		if err != nil {
@@ -139,7 +143,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if ns == "" {
 		ns = defaultRenderNamespace
 	}
-	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(o)
+	pvcMount, volumes, volumeMounts, resolvedOutput, err := resolveRunJobOutput(o, request.Name)
 	if err != nil {
 		return err
 	}
@@ -155,16 +159,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 	if err != nil {
 		return err
 	}
-	annotations, outputDir, outputWritable, err := buildRunJobOutputAnnotations(
-		firstNonEmpty(o.defaultOutputName, request.Name),
-		o.output,
-		pvcMount,
-		volumes,
-		volumeMounts,
-	)
-	if err != nil {
-		return err
-	}
+	annotations, outputDir, outputWritable := outputAnnotationsFromLocation(resolvedOutput.location)
 	artifactPublication := artifactpublish.Runtime{
 		Mode:          o.outputPublish,
 		OutputDir:     outputDir,
@@ -609,7 +604,6 @@ func resolveResolvedMetricsOffload(o resolvedDirectRunOptions, runID, namespace,
 		return metricsoffload.Runtime{}, err
 	}
 	runtimeRoot := path.Join(metricsoffload.RuntimeMountPath, "metrics", o.metricsSessionID)
-	durableRoot := path.Join(outputDir, ".tau", "metrics", o.metricsSessionID)
 	doneTimeout, err := metricsoffload.TerminalDrainTimeout(
 		policy.ADXMaxAttempts,
 		policy.ADXRetryBackoff,
@@ -629,7 +623,7 @@ func resolveResolvedMetricsOffload(o resolvedDirectRunOptions, runID, namespace,
 		Tags:                    tags,
 		Source:                  source,
 		Store:                   path.Join(runtimeRoot, "expstore"),
-		Out:                     firstNonEmpty(policy.Out, path.Join(durableRoot, "offload")),
+		Out:                     resolveDirectMetricsOffloadOutPath(outputDir, o.metricsSessionID, policy.Out),
 		History:                 history,
 		CompletionFile:          "/var/run/tau/metrics-completion.json",
 		Interval:                interval,
@@ -850,6 +844,57 @@ type resolvedOutputLocation struct {
 	writable  bool
 }
 
+type resolvedRunOutput struct {
+	location resolvedOutputLocation
+	mounted  []mountedPVC
+}
+
+func resolveDirectMetricsOffloadOutPath(outputDir, sessionID, configuredOut string) string {
+	if out := strings.TrimSpace(configuredOut); out != "" {
+		return path.Clean(out)
+	}
+	if strings.TrimSpace(outputDir) == "" || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	return path.Clean(path.Join(outputDir, ".tau", "metrics", sessionID, "offload"))
+}
+
+func effectiveMetricsOffloadOutOption(configuredOut string) string {
+	out := strings.TrimSpace(configuredOut)
+	if envOut := strings.TrimSpace(os.Getenv("TAU_METRICS_OFFLOAD_OUT")); envOut != "" {
+		out = envOut
+	}
+	return out
+}
+
+func parseRecordedMountedPVCs(raw string) ([]mountedPVC, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var recorded []experiment.StorageMount
+	if err := json.Unmarshal([]byte(raw), &recorded); err != nil {
+		return nil, err
+	}
+	mounted := make([]mountedPVC, 0, len(recorded))
+	for _, m := range recorded {
+		if !strings.EqualFold(strings.TrimSpace(m.Source), "pvc") {
+			continue
+		}
+		pvc := strings.TrimSpace(m.SourceRef)
+		mountPath := strings.TrimSpace(m.Path)
+		if pvc == "" || mountPath == "" {
+			continue
+		}
+		mounted = append(mounted, mountedPVC{
+			path:     mountPath,
+			pvc:      pvc,
+			readOnly: m.ReadOnly,
+		})
+	}
+	return mounted, nil
+}
+
 func relativePathUnderMount(targetPath, mountPath string) (string, bool) {
 	cleanTarget := path.Clean(targetPath)
 	cleanMount := path.Clean(mountPath)
@@ -866,6 +911,17 @@ func relativePathUnderMount(targetPath, mountPath string) (string, bool) {
 		return strings.TrimPrefix(cleanTarget, cleanMount+"/"), true
 	}
 	return "", false
+}
+
+func translatePathToHelperMount(targetPath, mountPath string) (string, bool) {
+	rel, ok := relativePathUnderMount(targetPath, mountPath)
+	if !ok {
+		return "", false
+	}
+	if rel == "." {
+		return storage.DurableRoot, true
+	}
+	return path.Join(storage.DurableRoot, rel), true
 }
 
 func matchLongestPVCMount(targetPath string, mounted []mountedPVC) (mountedPVC, bool) {
@@ -887,7 +943,28 @@ func matchLongestPVCMount(targetPath string, mounted []mountedPVC) (mountedPVC, 
 	return mounted[bestIdx], true
 }
 
-func resolveRunJobOutputLocation(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (resolvedOutputLocation, error) {
+func resolveJobRequestedOutput(output, dataPVC, resultPVC, outputName string) string {
+	if strings.TrimSpace(output) == "" && firstNonEmpty(dataPVC, resultPVC) != "" {
+		return defaultRunOutputPath(outputName)
+	}
+	return output
+}
+
+func resolveRunJobOutput(o resolvedRunJobOptions, name string) (string, []jobrender.Volume, []jobrender.VolumeMount, resolvedRunOutput, error) {
+	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(o)
+	if err != nil {
+		return "", nil, nil, resolvedRunOutput{}, err
+	}
+	outputName := firstNonEmpty(o.defaultOutputName, name)
+	requestedOutput := resolveJobRequestedOutput(o.output, o.dataPVC, o.resultPVC, outputName)
+	out, err := resolveOutputLocation(outputName, requestedOutput, pvcMount, volumes, volumeMounts)
+	if err != nil {
+		return "", nil, nil, resolvedRunOutput{}, err
+	}
+	return pvcMount, volumes, volumeMounts, out, nil
+}
+
+func resolveOutputLocation(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (resolvedRunOutput, error) {
 	var mounted []mountedPVC
 	if pvcMount != "" {
 		mounted = append(mounted, mountedPVC{path: storage.DurableRoot, pvc: pvcMount})
@@ -905,52 +982,43 @@ func resolveRunJobOutputLocation(name, output, pvcMount string, volumes []jobren
 	}
 	if output == "" {
 		if len(mounted) == 0 {
-			return resolvedOutputLocation{}, nil
+			return resolvedRunOutput{mounted: mounted}, nil
 		}
 		output = path.Clean(path.Join(mounted[0].path, name))
 	}
 	if !path.IsAbs(output) {
-		return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: must be an absolute path", output)
+		return resolvedRunOutput{}, fmt.Errorf("storage.output %q: must be an absolute path", output)
 	}
 	if len(mounted) == 0 {
-		return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: no PVC supplied by storage.data_pvc or storage.volumes/mounts; output cannot be retrieved by `tau run get`", output)
+		return resolvedRunOutput{}, fmt.Errorf("storage.output %q: no PVC supplied by storage.data_pvc or storage.volumes/mounts; output cannot be retrieved by `tau run get`", output)
 	}
 	cleanOutput := path.Clean(output)
 	if mount, ok := matchLongestPVCMount(cleanOutput, mounted); ok {
-		return resolvedOutputLocation{
-			path:      cleanOutput,
-			pvc:       mount.pvc,
-			mountPath: path.Clean(mount.path),
-			writable:  !mount.readOnly,
+		return resolvedRunOutput{
+			location: resolvedOutputLocation{
+				path:      cleanOutput,
+				pvc:       mount.pvc,
+				mountPath: path.Clean(mount.path),
+				writable:  !mount.readOnly,
+			},
+			mounted: mounted,
 		}, nil
 	}
 	paths := make([]string, 0, len(mounted))
 	for _, mount := range mounted {
 		paths = append(paths, mount.path)
 	}
-	return resolvedOutputLocation{}, fmt.Errorf("storage.output %q: not under any mounted PVC path %v", output, paths)
+	return resolvedRunOutput{}, fmt.Errorf("storage.output %q: not under any mounted PVC path %v", output, paths)
 }
 
-func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
-	loc, err := resolveRunJobOutputLocation(name, output, pvcMount, volumes, mounts)
-	if err != nil {
-		return nil, "", false, err
-	}
+func outputAnnotationsFromLocation(loc resolvedOutputLocation) (map[string]string, string, bool) {
 	if loc.path == "" {
-		return nil, "", false, nil
+		return nil, "", false
 	}
 	return map[string]string{
 		workloadmeta.AnnotationResultPath: loc.path,
 		workloadmeta.AnnotationResultPVC:  loc.pvc,
-	}, loc.path, loc.writable, nil
-}
-
-func resolvePrimaryPVCOutputLocation(name, output, pvc string) (resolvedOutputLocation, error) {
-	return resolveRunJobOutputLocation(name, output, pvc, nil, nil)
-}
-
-func buildPrimaryPVCOutputAnnotations(name, output, pvc string) (map[string]string, string, bool, error) {
-	return buildRunJobOutputAnnotations(name, output, pvc, nil, nil)
+	}, loc.path, loc.writable
 }
 
 func patchRunJobHeadlessServiceOwnerRef(ctx context.Context, runner kubeRawRunner, namespace, jobName string) error {

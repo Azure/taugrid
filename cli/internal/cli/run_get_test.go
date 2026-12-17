@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
@@ -255,4 +256,201 @@ func TestRunGetStaysQuietWhenArtifactsPresent(t *testing.T) {
 	if got := out.String(); strings.Contains(got, "storage.checkpoint") {
 		t.Errorf("missing-checkpoint diagnostic shown for a run with artifacts:\n%s", got)
 	}
+}
+
+func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
+	nestedMountsJSON := `[{"source":"pvc","path":"/data","source_ref":"outer"},{"source":"pvc","path":"/data/runs","source_ref":"inner"}]`
+
+	makeRef := func(t *testing.T, annotations map[string]string) runResultRef {
+		t.Helper()
+		var parts []string
+		for k, v := range annotations {
+			parts = append(parts, `"`+k+`":`+`"`+strings.ReplaceAll(v, `"`, `\"`)+`"`)
+		}
+		raw := `{"metadata":{"annotations":{` + strings.Join(parts, ",") + `}}}`
+		ref, err := parseRunResultRef([]byte(raw), "job")
+		if err != nil {
+			t.Fatalf("parseRunResultRef: %v", err)
+		}
+		return ref
+	}
+
+	t.Run("single file under nested mount reads relative to inner mount", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:    "/data/runs/j1/metrics.json",
+			workloadmeta.AnnotationResultPVC:     "inner",
+			workloadmeta.AnnotationStorageMounts: nestedMountsJSON,
+		})
+		var fetchedPVC, fetchedPath string
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(cmd, "", "research", "j1", "", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			fetchFile: func(_ context.Context, _, _, _, pvc, filePath string) ([]byte, error) {
+				fetchedPVC, fetchedPath = pvc, filePath
+				return []byte(`{"loss":0.1}`), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet: %v", err)
+		}
+		if fetchedPVC != "inner" || fetchedPath != "/data/j1/metrics.json" {
+			t.Fatalf("fetched (%q, %q), want (inner, /data/j1/metrics.json)", fetchedPVC, fetchedPath)
+		}
+	})
+
+	t.Run("directory listing and --artifact under nested mount translate to inner mount", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:    "/data/runs/j1",
+			workloadmeta.AnnotationResultPVC:     "inner",
+			workloadmeta.AnnotationStorageMounts: nestedMountsJSON,
+		})
+		var listedPVC, listedPath string
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(cmd, "", "research", "j1", "", "", "", "table", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			listRecursive: func(_ context.Context, _, _, _, pvc, dirPath string) ([]string, error) {
+				listedPVC, listedPath = pvc, dirPath
+				return []string{"metrics.json"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet list: %v", err)
+		}
+		if listedPVC != "inner" || listedPath != "/data/j1" {
+			t.Fatalf("listed (%q, %q), want (inner, /data/j1)", listedPVC, listedPath)
+		}
+
+		var fetchedPVC, fetchedPath string
+		out.Reset()
+		err = executeRunGet(cmd, "", "research", "j1", "metrics.json", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			fetchFile: func(_ context.Context, _, _, _, pvc, filePath string) ([]byte, error) {
+				fetchedPVC, fetchedPath = pvc, filePath
+				return []byte("ok"), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet artifact: %v", err)
+		}
+		if fetchedPVC != "inner" || fetchedPath != "/data/j1/metrics.json" {
+			t.Fatalf("artifact fetched (%q, %q), want (inner, /data/j1/metrics.json)", fetchedPVC, fetchedPath)
+		}
+	})
+
+	t.Run("mount root directory translates to /data", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:    "/data/runs",
+			workloadmeta.AnnotationResultPVC:     "inner",
+			workloadmeta.AnnotationStorageMounts: nestedMountsJSON,
+		})
+		var listedPath string
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(cmd, "", "research", "runs", "", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			listRecursive: func(_ context.Context, _, _, _, _, dirPath string) ([]string, error) {
+				listedPath = dirPath
+				return []string{"metrics.json"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet mount root: %v", err)
+		}
+		if listedPath != "/data" {
+			t.Fatalf("listedPath = %q, want /data", listedPath)
+		}
+	})
+
+	t.Run("staged publication translates marker and listing under nested mount", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:            "/data/runs/j1",
+			workloadmeta.AnnotationResultPVC:             "inner",
+			workloadmeta.AnnotationArtifactPublication:   "staged",
+			workloadmeta.AnnotationArtifactPublicationID: "pub-1",
+			workloadmeta.AnnotationStorageMounts:         nestedMountsJSON,
+		})
+		var markerPath, listedPath string
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(cmd, "", "research", "j1", "", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			fetchFile: func(_ context.Context, _, _, _, pvc, filePath string) ([]byte, error) {
+				if pvc != "inner" {
+					t.Fatalf("marker PVC = %q, want inner", pvc)
+				}
+				markerPath = filePath
+				return []byte("complete pub-1\n"), nil
+			},
+			listRecursive: func(_ context.Context, _, _, _, pvc, dirPath string) ([]string, error) {
+				if pvc != "inner" {
+					t.Fatalf("list PVC = %q, want inner", pvc)
+				}
+				listedPath = dirPath
+				return []string{"metrics.json"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet staged: %v", err)
+		}
+		if want := "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1/" + artifactpublish.CompletionMarker; markerPath != want {
+			t.Fatalf("markerPath = %q, want %q", markerPath, want)
+		}
+		if want := "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1"; listedPath != want {
+			t.Fatalf("listedPath = %q, want %q", listedPath, want)
+		}
+	})
+
+	t.Run("custom non-/data mount translates into helper /data root", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:    "/data-nfs/runs/j1/metrics.json",
+			workloadmeta.AnnotationResultPVC:     "training-nfs",
+			workloadmeta.AnnotationStorageMounts: `[{"source":"pvc","path":"/data-nfs","source_ref":"training-nfs"}]`,
+		})
+		var fetchedPath string
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(cmd, "", "research", "j1", "", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			fetchFile: func(_ context.Context, _, _, _, _, filePath string) ([]byte, error) {
+				fetchedPath = filePath
+				return []byte("ok"), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("executeRunGet custom mount: %v", err)
+		}
+		if fetchedPath != "/data/runs/j1/metrics.json" {
+			t.Fatalf("fetchedPath = %q, want /data/runs/j1/metrics.json", fetchedPath)
+		}
+	})
+
+	t.Run("conflicting result-pvc and storage-mounts rejected before reading", func(t *testing.T) {
+		ref := makeRef(t, map[string]string{
+			workloadmeta.AnnotationResultPath:    "/data/runs/j1/metrics.json",
+			workloadmeta.AnnotationResultPVC:     "outer",
+			workloadmeta.AnnotationStorageMounts: nestedMountsJSON,
+		})
+		called := false
+		cmd := &cobra.Command{}
+		err := executeRunGet(cmd, "", "research", "j1", "", "", "", "raw", runGetHooks{
+			lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
+			fetchFile: func(context.Context, string, string, string, string, string) ([]byte, error) {
+				called = true
+				return nil, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "conflicts with effective mount PVC") {
+			t.Fatalf("conflict error = %v", err)
+		}
+		if called {
+			t.Fatal("fetchFile was called despite conflicting PVC mount")
+		}
+	})
 }

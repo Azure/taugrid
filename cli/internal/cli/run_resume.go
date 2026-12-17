@@ -5,7 +5,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +21,6 @@ import (
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/experiment"
 	"github.com/Azure/taugrid/core/kube"
-	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -645,8 +643,8 @@ func recordedCheckpointRunDir(annotations map[string]string) string {
 }
 
 func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unresolvedRunOptions, name string) error {
-	if !options.metricsOffloadEnabled ||
-		strings.TrimSpace(snapshot.Annotations[workloadmeta.AnnotationMetricsSession]) == "" {
+	sessionID := strings.TrimSpace(snapshot.Annotations[workloadmeta.AnnotationMetricsSession])
+	if !options.metricsOffloadEnabled || sessionID == "" {
 		return nil
 	}
 	previousOutput := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationResultPath])
@@ -658,10 +656,11 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 			explicitOutput,
 		)
 	}
-	currentLoc, err := resolveMetricsResumeOutputLocation(options, name)
+	currentOut, err := resolveRunOutputForOptions(options, name)
 	if err != nil {
 		return err
 	}
+	currentLoc := currentOut.location
 	if previousOutput != "" && currentLoc.path != "" && path.Clean(previousOutput) != path.Clean(currentLoc.path) {
 		return fmt.Errorf(
 			"metrics-enabled resume cannot change storage.output from %q to %q because telemetry checkpoints are session-scoped beneath the original output; start a fresh run instead",
@@ -669,10 +668,23 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 			currentLoc.path,
 		)
 	}
+	rawMounts := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationStorageMounts])
+	hasRecordedMounts := rawMounts != ""
+	var recordedMounts []mountedPVC
+	if hasRecordedMounts {
+		recordedMounts, err = parseRecordedMountedPVCs(rawMounts)
+		if err != nil {
+			return fmt.Errorf(
+				"metrics-enabled resume cannot verify the original PVC mount path: invalid %s annotation: %w",
+				experiment.AnnotationStorageMounts,
+				err,
+			)
+		}
+	}
 	previousMountPath := ""
 	hasPreviousMount := false
 	if previousOutput != "" {
-		recordedPVC, mountPath, found, err := resolveRecordedMetricsOutputLocation(snapshot, previousOutput, previousPVC)
+		recordedPVC, mountPath, found, err := resolveRecordedMetricsOutputLocation(recordedMounts, hasRecordedMounts, previousOutput, previousPVC)
 		if err != nil {
 			return err
 		}
@@ -709,41 +721,115 @@ func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unreso
 			)
 		}
 	}
+
+	effectiveOut := effectiveMetricsOffloadOutOption(options.metricsOffloadOut)
+	var previousOutDir, currentOutDir string
+	if options.file != "" {
+		previousOutDir = firstNonEmpty(effectiveOut, storage.DurableFinetuneDir(name)+"/metrics-offload")
+		currentOutDir = previousOutDir
+	} else {
+		previousOutDir = resolveDirectMetricsOffloadOutPath(previousOutput, sessionID, effectiveOut)
+		currentOutDir = resolveDirectMetricsOffloadOutPath(currentLoc.path, sessionID, effectiveOut)
+	}
+	return validateMetricsCollectorOutLocation(
+		previousOutDir,
+		currentOutDir,
+		previousPVC,
+		recordedMounts,
+		hasRecordedMounts,
+		currentOut.mounted,
+	)
+}
+
+func validateMetricsCollectorOutLocation(
+	previousOutDir, currentOutDir, previousPVC string,
+	recordedMounts []mountedPVC,
+	hasRecordedMounts bool,
+	currentMounts []mountedPVC,
+) error {
+	if previousOutDir == "" && currentOutDir == "" {
+		return nil
+	}
+	var previousMount mountedPVC
+	hasPrevious := false
+	if previousOutDir != "" {
+		cleanPrev := path.Clean(previousOutDir)
+		if path.IsAbs(cleanPrev) {
+			if hasRecordedMounts {
+				previousMount, hasPrevious = matchLongestPVCMount(cleanPrev, recordedMounts)
+			} else if previousPVC != "" {
+				if _, ok := relativePathUnderMount(cleanPrev, storage.DurableRoot); ok {
+					previousMount = mountedPVC{path: storage.DurableRoot, pvc: previousPVC}
+					hasPrevious = true
+				}
+			}
+		}
+	}
+	var currentMount mountedPVC
+	hasCurrent := false
+	if currentOutDir != "" {
+		cleanCurr := path.Clean(currentOutDir)
+		if path.IsAbs(cleanCurr) {
+			currentMount, hasCurrent = matchLongestPVCMount(cleanCurr, currentMounts)
+		}
+	}
+	if !hasPrevious {
+		if hasRecordedMounts && hasCurrent {
+			return fmt.Errorf(
+				"metrics-enabled resume cannot move the metrics collector --out directory %q onto PVC %q (mount %q) because telemetry spool state must remain at the original location; start a fresh run instead",
+				currentOutDir,
+				currentMount.pvc,
+				path.Clean(currentMount.path),
+			)
+		}
+		return nil
+	}
+	if !hasCurrent {
+		return fmt.Errorf(
+			"metrics-enabled resume requires the metrics collector --out directory %q to remain backed by PVC %q because telemetry spool state must remain on the original volume; start a fresh run instead",
+			currentOutDir,
+			previousMount.pvc,
+		)
+	}
+	if currentMount.readOnly {
+		return fmt.Errorf(
+			"metrics-enabled resume requires the metrics collector --out directory %q on PVC %q (mount %q) to be writable; start a fresh run instead",
+			currentOutDir,
+			currentMount.pvc,
+			path.Clean(currentMount.path),
+		)
+	}
+	if previousMount.pvc != currentMount.pvc {
+		return fmt.Errorf(
+			"metrics-enabled resume cannot change the metrics collector --out PVC from %q to %q because telemetry spool state must remain on the original volume; start a fresh run instead",
+			previousMount.pvc,
+			currentMount.pvc,
+		)
+	}
+	prevMountPath := path.Clean(previousMount.path)
+	currMountPath := path.Clean(currentMount.path)
+	previousRel, prevOK := relativePathUnderMount(previousOutDir, prevMountPath)
+	currentRel, currOK := relativePathUnderMount(currentOutDir, currMountPath)
+	if prevOK && currOK && previousRel != currentRel {
+		return fmt.Errorf(
+			"metrics-enabled resume cannot change the metrics collector --out path on PVC %q from %q (mount %q) to %q (mount %q) because telemetry spool state must remain at the same location on the original volume; start a fresh run instead",
+			currentMount.pvc,
+			previousRel,
+			prevMountPath,
+			currentRel,
+			currMountPath,
+		)
+	}
 	return nil
 }
 
-func resolveRecordedMetricsOutputLocation(snapshot status.Snapshot, previousOutput, previousPVC string) (string, string, bool, error) {
+func resolveRecordedMetricsOutputLocation(recordedMounts []mountedPVC, hasRecordedMounts bool, previousOutput, previousPVC string) (string, string, bool, error) {
 	cleanOutput := path.Clean(strings.TrimSpace(previousOutput))
 	if !path.IsAbs(cleanOutput) {
 		return previousPVC, "", false, nil
 	}
-	rawMounts := strings.TrimSpace(snapshot.Annotations[experiment.AnnotationStorageMounts])
-	if rawMounts != "" {
-		var recorded []experiment.StorageMount
-		if err := json.Unmarshal([]byte(rawMounts), &recorded); err != nil {
-			return "", "", false, fmt.Errorf(
-				"metrics-enabled resume cannot verify the original PVC mount path: invalid %s annotation: %w",
-				experiment.AnnotationStorageMounts,
-				err,
-			)
-		}
-		mounted := make([]mountedPVC, 0, len(recorded))
-		for _, m := range recorded {
-			if !strings.EqualFold(strings.TrimSpace(m.Source), "pvc") {
-				continue
-			}
-			pvc := strings.TrimSpace(m.SourceRef)
-			mountPath := strings.TrimSpace(m.Path)
-			if pvc == "" || mountPath == "" {
-				continue
-			}
-			mounted = append(mounted, mountedPVC{
-				path:     mountPath,
-				pvc:      pvc,
-				readOnly: m.ReadOnly,
-			})
-		}
-		match, ok := matchLongestPVCMount(cleanOutput, mounted)
+	if hasRecordedMounts {
+		match, ok := matchLongestPVCMount(cleanOutput, recordedMounts)
 		if !ok {
 			if previousPVC != "" {
 				return "", "", false, fmt.Errorf(
@@ -773,56 +859,43 @@ func resolveRecordedMetricsOutputLocation(snapshot status.Snapshot, previousOutp
 	return previousPVC, "", false, nil
 }
 
-func resolveMetricsResumeOutputLocation(options unresolvedRunOptions, name string) (resolvedOutputLocation, error) {
+func resolveRunOutputForOptions(options unresolvedRunOptions, name string) (resolvedRunOutput, error) {
 	if options.file != "" {
 		dataPVC := strings.TrimSpace(firstNonEmpty(options.dataPVC, options.resultPVC))
+		var mounted []mountedPVC
 		mountPath := ""
 		if dataPVC != "" {
 			mountPath = storage.DurableRoot
+			mounted = []mountedPVC{{path: storage.DurableRoot, pvc: dataPVC}}
 		}
-		return resolvedOutputLocation{
-			path:      strings.TrimSpace(options.output),
-			pvc:       dataPVC,
-			mountPath: mountPath,
-			writable:  dataPVC != "",
+		return resolvedRunOutput{
+			location: resolvedOutputLocation{
+				path:      strings.TrimSpace(options.output),
+				pvc:       dataPVC,
+				mountPath: mountPath,
+				writable:  dataPVC != "",
+			},
+			mounted: mounted,
 		}, nil
 	}
-	outputName := firstNonEmpty(options.defaultOutputName, name)
-	requestedOutput := strings.TrimSpace(options.output)
-	if isMetricsResumeRayJob(options) {
-		if options.resultPVC != "" && options.dataPVC != "" && options.resultPVC != options.dataPVC {
-			return resolvedOutputLocation{}, fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
-		}
-		if len(options.volumeSpecs) > 0 || len(options.mountSpecs) > 0 {
-			return resolvedOutputLocation{}, fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
-		}
-		dataPVC, err := cleanStorageFlag("storage.data_pvc", firstNonEmpty(options.dataPVC, options.resultPVC))
-		if err != nil {
-			return resolvedOutputLocation{}, err
-		}
-		return resolvePrimaryPVCOutputLocation(outputName, requestedOutput, dataPVC)
-	}
-	if err := validateRunJobStorageConfig(options); err != nil {
-		return resolvedOutputLocation{}, err
-	}
-	pvcMount, volumes, volumeMounts, err := resolveRunJobStorage(resolveRunJobOptions(options))
+	engine, err := resolveDirectRunEngine(options)
 	if err != nil {
-		return resolvedOutputLocation{}, err
+		return resolvedRunOutput{}, err
 	}
-	if requestedOutput == "" && firstNonEmpty(options.dataPVC, options.resultPVC) != "" {
-		requestedOutput = defaultRunOutputPath(outputName)
+	switch engine {
+	case directRunEngineRayJob:
+		if err := validateRunRayJobStorageConfig(options); err != nil {
+			return resolvedRunOutput{}, err
+		}
+		_, out, err := resolveRunRayJobOutput(resolveRunRayJobOptions(options), name)
+		return out, err
+	default:
+		if err := validateRunJobStorageConfig(options); err != nil {
+			return resolvedRunOutput{}, err
+		}
+		_, _, _, out, err := resolveRunJobOutput(resolveRunJobOptions(options), name)
+		return out, err
 	}
-	return resolveRunJobOutputLocation(outputName, requestedOutput, pvcMount, volumes, volumeMounts)
-}
-
-func isMetricsResumeRayJob(o unresolvedRunOptions) bool {
-	if normalized, err := runconfig.NormalizeEngine(o.engine); err == nil && normalized != "" {
-		return normalized == runconfig.EngineRayJob
-	}
-	if kindEngine, ok := directWorkloadKindAliases[strings.ToLower(strings.TrimSpace(o.workloadKind))]; ok && kindEngine != "" {
-		return kindEngine == directRunEngineRayJob
-	}
-	return o.workers > 1 || o.gpusPerWorkerExplicit || o.gpusPerWorker > 1 || len(o.runtimePip) > 0
 }
 
 func applyResumeOverrides(o *unresolvedRunOptions, ns, kubeContext, dryRun string) {

@@ -812,6 +812,15 @@ func TestAutoDisableDefaultPrioritiesKeepsExistingClasses(t *testing.T) {
 	}
 }
 
+func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
+	out, err := resolveOutputLocation(name, output, pvcMount, volumes, mounts)
+	if err != nil {
+		return nil, "", false, err
+	}
+	annotations, outputPath, writable := outputAnnotationsFromLocation(out.location)
+	return annotations, outputPath, writable, nil
+}
+
 func TestBuildRunJobOutputAnnotationsAcceptsExplicitMountPath(t *testing.T) {
 	annotations, outputDir, writable, err := buildRunJobOutputAnnotations(
 		"j1",

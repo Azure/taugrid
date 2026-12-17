@@ -24,6 +24,34 @@ type runResultRef struct {
 	Publication        string
 	PublicationID      string
 	CheckpointArtifact string
+	StorageMounts      []mountedPVC
+}
+
+type runGetHooks struct {
+	lookupRef     func(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error)
+	fetchFile     func(ctx context.Context, kubeContext, namespace, name, pvc, filePath string) ([]byte, error)
+	listRecursive func(ctx context.Context, kubeContext, namespace, name, pvc, dirPath string) ([]string, error)
+}
+
+func (h runGetHooks) ref(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error) {
+	if h.lookupRef != nil {
+		return h.lookupRef(ctx, kubeContext, namespace, name)
+	}
+	return runResultRefFor(ctx, kubeContext, namespace, name)
+}
+
+func (h runGetHooks) file(ctx context.Context, kubeContext, namespace, name, pvc, filePath string) ([]byte, error) {
+	if h.fetchFile != nil {
+		return h.fetchFile(ctx, kubeContext, namespace, name, pvc, filePath)
+	}
+	return fetchPVCFile(ctx, kubeContext, namespace, name, pvc, filePath)
+}
+
+func (h runGetHooks) list(ctx context.Context, kubeContext, namespace, name, pvc, dirPath string) ([]string, error) {
+	if h.listRecursive != nil {
+		return h.listRecursive(ctx, kubeContext, namespace, name, pvc, dirPath)
+	}
+	return fetchPVCListRecursive(ctx, kubeContext, namespace, name, pvc, dirPath)
 }
 
 func cleanRelativeArtifact(artifact string) (string, error) {
@@ -69,72 +97,7 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 				return err
 			}
 			defer restore()
-			switch output {
-			case "table", "json", "raw":
-			default:
-				return fmt.Errorf("--output must be one of: table, json, raw")
-			}
-
-			ref := runResultRef{}
-			if pathOverride == "" || pvcOverride == "" {
-				ref, err = runResultRefFor(cmd.Context(), resolvedContext, ns, name)
-				if err != nil {
-					return err
-				}
-			}
-			if pathOverride != "" {
-				ref.Path = pathOverride
-			}
-			if pvcOverride != "" {
-				ref.PVC = pvcOverride
-			}
-			if ref.Path == "" {
-				return fmt.Errorf("run workload %s/%s has no %s; resubmit with storage.output, or pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPath)
-			}
-			if ref.PVC == "" {
-				return fmt.Errorf("run workload %s/%s has no %s; pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPVC)
-			}
-			resultPath := ref.Path
-			if ref.Publication == artifactpublish.ModeStaged {
-				if strings.TrimSpace(ref.PublicationID) == "" {
-					return fmt.Errorf("staged artifact publication has no generation ID")
-				}
-				resultPath = path.Join(ref.Path, artifactpublish.GenerationsDir, ref.PublicationID)
-				marker := path.Join(resultPath, artifactpublish.CompletionMarker)
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, marker)
-				if err != nil {
-					return fmt.Errorf("staged artifacts are not completely published: %w", err)
-				}
-				if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
-					return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
-				}
-			}
-
-			isDir := looksLikeDirectory(resultPath)
-			if isDir && artifact != "" {
-				cleanArtifact, err := cleanRelativeArtifact(artifact)
-				if err != nil {
-					return err
-				}
-				file := path.Join(resultPath, cleanArtifact)
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, file)
-				if err != nil {
-					return err
-				}
-				return writeRunGet(cmd, output, raw, nil, file, ref.PVC, "")
-			}
-			if !isDir {
-				raw, err := fetchPVCFile(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath)
-				if err != nil {
-					return err
-				}
-				return writeRunGet(cmd, output, raw, nil, resultPath, ref.PVC, "")
-			}
-			entries, err := fetchPVCListRecursive(cmd.Context(), resolvedContext, ns, name, ref.PVC, resultPath)
-			if err != nil {
-				return err
-			}
-			return writeRunGet(cmd, output, nil, entries, resultPath, ref.PVC, ref.CheckpointArtifact)
+			return executeRunGet(cmd, resolvedContext, ns, name, artifact, pathOverride, pvcOverride, output, runGetHooks{})
 		},
 	}
 	connection.add(cmd)
@@ -143,6 +106,118 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 	cmd.Flags().StringVar(&pvcOverride, "pvc", "", "override the recorded result PVC")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or raw (human-readable), or json (machine-readable)")
 	return cmd
+}
+
+func executeRunGet(
+	cmd *cobra.Command,
+	resolvedContext, ns, name, artifact, pathOverride, pvcOverride, output string,
+	hooks runGetHooks,
+) error {
+	switch output {
+	case "table", "json", "raw":
+	default:
+		return fmt.Errorf("--output must be one of: table, json, raw")
+	}
+
+	ref := runResultRef{}
+	var err error
+	if pathOverride == "" || pvcOverride == "" {
+		ref, err = hooks.ref(cmd.Context(), resolvedContext, ns, name)
+		if err != nil {
+			return err
+		}
+	}
+	recordedPVC := ref.PVC
+	if pathOverride != "" {
+		ref.Path = pathOverride
+	}
+	if pvcOverride != "" {
+		ref.PVC = pvcOverride
+	}
+	if ref.Path == "" {
+		return fmt.Errorf("run workload %s/%s has no %s; resubmit with storage.output, or pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPath)
+	}
+	if ref.PVC == "" {
+		return fmt.Errorf("run workload %s/%s has no %s; pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPVC)
+	}
+	displayPath := ref.Path
+	helperPath, err := resolveRunGetHelperPath(ref, recordedPVC, pathOverride, pvcOverride)
+	if err != nil {
+		return err
+	}
+	if ref.Publication == artifactpublish.ModeStaged {
+		if strings.TrimSpace(ref.PublicationID) == "" {
+			return fmt.Errorf("staged artifact publication has no generation ID")
+		}
+		displayPath = path.Join(displayPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		helperPath = path.Join(helperPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		marker := path.Join(helperPath, artifactpublish.CompletionMarker)
+		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, marker)
+		if err != nil {
+			return fmt.Errorf("staged artifacts are not completely published: %w", err)
+		}
+		if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
+			return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
+		}
+	}
+
+	isDir := looksLikeDirectory(displayPath)
+	if isDir && artifact != "" {
+		cleanArtifact, err := cleanRelativeArtifact(artifact)
+		if err != nil {
+			return err
+		}
+		displayFile := path.Join(displayPath, cleanArtifact)
+		helperFile := path.Join(helperPath, cleanArtifact)
+		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperFile)
+		if err != nil {
+			return err
+		}
+		return writeRunGet(cmd, output, raw, nil, displayFile, ref.PVC, "")
+	}
+	if !isDir {
+		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperPath)
+		if err != nil {
+			return err
+		}
+		return writeRunGet(cmd, output, raw, nil, displayPath, ref.PVC, "")
+	}
+	entries, err := hooks.list(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperPath)
+	if err != nil {
+		return err
+	}
+	return writeRunGet(cmd, output, nil, entries, displayPath, ref.PVC, ref.CheckpointArtifact)
+}
+
+func resolveRunGetHelperPath(ref runResultRef, recordedPVC, pathOverride, pvcOverride string) (string, error) {
+	if len(ref.StorageMounts) == 0 {
+		return ref.Path, nil
+	}
+	if pvcOverride != "" && recordedPVC != "" && pvcOverride != recordedPVC {
+		return ref.Path, nil
+	}
+	cleanPath := path.Clean(strings.TrimSpace(ref.Path))
+	if !path.IsAbs(cleanPath) {
+		return ref.Path, nil
+	}
+	match, ok := matchLongestPVCMount(cleanPath, ref.StorageMounts)
+	if !ok {
+		if pathOverride != "" || pvcOverride != "" {
+			return ref.Path, nil
+		}
+		return "", fmt.Errorf("result path %q is not under any recorded PVC mount in %s", ref.Path, workloadmeta.AnnotationStorageMounts)
+	}
+	if match.pvc != ref.PVC {
+		if pathOverride != "" || pvcOverride != "" {
+			return ref.Path, nil
+		}
+		return "", fmt.Errorf("recorded result PVC %q conflicts with effective mount PVC %q at %q", ref.PVC, match.pvc, path.Clean(match.path))
+	}
+	translated, ok := translatePathToHelperMount(cleanPath, match.path)
+	if !ok {
+		return ref.Path, nil
+	}
+	return translated, nil
 }
 
 func runResultRefFor(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error) {
@@ -200,12 +275,17 @@ func parseRunResultRef(raw []byte, resource string) (runResultRef, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return runResultRef{}, fmt.Errorf("parse run %s json: %w", resource, err)
 	}
+	mounts, err := parseRecordedMountedPVCs(obj.Metadata.Annotations[workloadmeta.AnnotationStorageMounts])
+	if err != nil {
+		return runResultRef{}, fmt.Errorf("parse %s annotation on %s: %w", workloadmeta.AnnotationStorageMounts, resource, err)
+	}
 	return runResultRef{
 		Path:               obj.Metadata.Annotations[workloadmeta.AnnotationResultPath],
 		PVC:                obj.Metadata.Annotations[workloadmeta.AnnotationResultPVC],
 		Publication:        obj.Metadata.Annotations[workloadmeta.AnnotationArtifactPublication],
 		PublicationID:      obj.Metadata.Annotations[workloadmeta.AnnotationArtifactPublicationID],
 		CheckpointArtifact: obj.Metadata.Annotations[workloadmeta.AnnotationCheckpointArtifact],
+		StorageMounts:      mounts,
 	}, nil
 }
 

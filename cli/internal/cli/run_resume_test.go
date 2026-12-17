@@ -2594,3 +2594,205 @@ policy:
 		})
 	}
 }
+
+func TestValidateMetricsResumeStateLocationChecksCollectorOutMount(t *testing.T) {
+	t.Setenv("TAU_METRICS_OFFLOAD_OUT", "")
+	snapshot := status.Snapshot{Annotations: map[string]string{
+		workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+		experiment.AnnotationResultPath:       "/data/runs/exp",
+		experiment.AnnotationResultPVC:        "original-pvc",
+		experiment.AnnotationStorageMounts:    `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`,
+	}}
+	newOptions := func(volumes, mounts []string) runDispatchOptions {
+		options := defaultRunDispatchOptions()
+		options.engine = "job"
+		options.output = "/data/runs/exp"
+		options.volumeSpecs = volumes
+		options.mountSpecs = mounts
+		options.metricsOffloadEnabled = true
+		return options
+	}
+
+	t.Run("adding different PVC at <output>/.tau rejected", func(t *testing.T) {
+		options := newOptions(
+			[]string{"base=pvc:original-pvc", "spool=pvc:other-pvc"},
+			[]string{"base:/data", "spool:/data/runs/exp/.tau"},
+		)
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), `cannot change the metrics collector --out PVC from "original-pvc" to "other-pvc"`) {
+			t.Fatalf("error = %v, want collector --out PVC drift error", err)
+		}
+	})
+
+	t.Run("mounting same PVC at <output>/.tau rejected for claim-relative drift", func(t *testing.T) {
+		options := newOptions(
+			[]string{"base=pvc:original-pvc", "spool=pvc:original-pvc"},
+			[]string{"base:/data", "spool:/data/runs/exp/.tau"},
+		)
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), "cannot change the metrics collector --out path on PVC") {
+			t.Fatalf("error = %v, want collector --out claim-relative drift error", err)
+		}
+	})
+
+	t.Run("mounting read-only PVC at <output>/.tau rejected", func(t *testing.T) {
+		options := newOptions(
+			[]string{"base=pvc:original-pvc", "spool=pvc:original-pvc"},
+			[]string{"base:/data", "spool:/data/runs/exp/.tau:ro"},
+		)
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), "to be writable") {
+			t.Fatalf("error = %v, want read-only collector --out error", err)
+		}
+	})
+
+	t.Run("explicit non-PVC metrics.offload.out accepted", func(t *testing.T) {
+		options := newOptions(
+			[]string{"base=pvc:original-pvc"},
+			[]string{"base:/data"},
+		)
+		options.metricsOffloadOut = "/var/run/tau/metrics-offload"
+		if err := validateMetricsResumeStateLocation(snapshot, options, "exp"); err != nil {
+			t.Fatalf("non-PVC metrics.offload.out rejected: %v", err)
+		}
+	})
+
+	t.Run("explicit PVC metrics.offload.out shadowed by new PVC rejected", func(t *testing.T) {
+		options := newOptions(
+			[]string{"base=pvc:original-pvc", "spool=pvc:other-pvc"},
+			[]string{"base:/data", "spool:/data/spool"},
+		)
+		options.metricsOffloadOut = "/data/spool"
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), `cannot change the metrics collector --out PVC from "original-pvc" to "other-pvc"`) {
+			t.Fatalf("error = %v, want collector --out PVC drift error", err)
+		}
+	})
+}
+
+func TestResumeMetricsJobWithSpoolMountAtDotTauFailsBeforeDelete(t *testing.T) {
+	t.Setenv("TAU_METRICS_OFFLOAD_OUT", "")
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	script := filepath.Join(root, "train.py")
+	writeRunRoutingFile(t, script, "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, `name: exp
+engine: job
+entrypoint: train.py
+compute:
+  gpus: 0
+runtime:
+  image: python:3.12
+storage:
+  volumes:
+    - base=pvc:original-pvc
+    - spool=pvc:spool-pvc
+  mounts:
+    - base:/data
+    - spool:/data/runs/exp/.tau
+experiment:
+  project: sample
+  name: exp-1
+metrics:
+  history:
+    - metrics.jsonl
+  offload:
+    enabled: true
+policy:
+  profile: test-routing
+`)
+	validateCalls := 0
+	deleteCalls := 0
+	executeCalls := 0
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return &fakeRunConnectionEnsurer{} },
+		resumeCommandHooks{
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				snapshot.Annotations = map[string]string{
+					workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+					workloadmeta.AnnotationResultPath:     "/data/runs/exp",
+					workloadmeta.AnnotationResultPVC:      "original-pvc",
+					workloadmeta.AnnotationStorageMounts:  `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`,
+				}
+				return snapshot, nil
+			},
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				validateCalls++
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				executeCalls++
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "exp", "--config", config, "-n", "research"})
+	err := command.Execute()
+	if err == nil || !strings.Contains(err.Error(), `cannot change the metrics collector --out PVC from "original-pvc" to "spool-pvc"`) {
+		t.Fatalf("resume error = %v, want collector --out PVC drift error", err)
+	}
+	if validateCalls != 0 || deleteCalls != 0 || executeCalls != 0 {
+		t.Fatalf("calls validate=%d delete=%d execute=%d, want all 0", validateCalls, deleteCalls, executeCalls)
+	}
+}
+
+func TestResolveRunOutputForOptionsMatchesSubmissionEngineAndOutput(t *testing.T) {
+	t.Run("implicit CPU RayJob (gpusPerWorker=0) matches resolveDirectRunEngine and RayJob default output", func(t *testing.T) {
+		options := defaultRunDispatchOptions()
+		options.gpusPerWorker = 0
+		options.dataPVC = "workspace-data"
+		options.metricsOffloadEnabled = true
+
+		engine, err := resolveDirectRunEngine(options)
+		if err != nil {
+			t.Fatalf("resolveDirectRunEngine: %v", err)
+		}
+		if engine != directRunEngineRayJob {
+			t.Fatalf("engine = %q, want rayjob", engine)
+		}
+		out, err := resolveRunOutputForOptions(options, "cpu-ray-run")
+		if err != nil {
+			t.Fatalf("resolveRunOutputForOptions: %v", err)
+		}
+		if out.location.path != "/data/cpu-ray-run" || out.location.pvc != "workspace-data" {
+			t.Fatalf("resolved output = %+v, want /data/cpu-ray-run on workspace-data", out.location)
+		}
+
+		// Resume preflight accepts a snapshot recorded by that CPU RayJob without false Job-path drift.
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-cpu-ray",
+			experiment.AnnotationResultPath:       "/data/cpu-ray-run",
+			experiment.AnnotationResultPVC:        "workspace-data",
+			experiment.AnnotationStorageMounts:    `[{"source":"pvc","path":"/data","source_ref":"workspace-data"}]`,
+		}}
+		if err := validateMetricsResumeStateLocation(snapshot, options, "cpu-ray-run"); err != nil {
+			t.Fatalf("validateMetricsResumeStateLocation rejected matching CPU RayJob: %v", err)
+		}
+	})
+
+	t.Run("conflicting engine and workload_kind fails in resume preflight before delete", func(t *testing.T) {
+		options := defaultRunDispatchOptions()
+		options.engine = "job"
+		options.workloadKind = "rayjob"
+		options.dataPVC = "workspace-data"
+		options.metricsOffloadEnabled = true
+		snapshot := status.Snapshot{Annotations: map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-conflict",
+			experiment.AnnotationResultPath:       "/data/runs/exp",
+			experiment.AnnotationResultPVC:        "workspace-data",
+		}}
+		err := validateMetricsResumeStateLocation(snapshot, options, "exp")
+		if err == nil || !strings.Contains(err.Error(), "conflicts with workload_kind") {
+			t.Fatalf("error = %v, want engine/workload_kind conflict error", err)
+		}
+	})
+}

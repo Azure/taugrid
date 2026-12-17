@@ -5,6 +5,8 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -190,4 +192,170 @@ func TestHelperPodPayloadArgSizeGuard(t *testing.T) {
 	if _, err := helperPodPayloadArg(make([]byte, maxHelperPodScriptArgPayload)); err == nil {
 		t.Fatal("expected oversized helper pod payload to fail")
 	}
+}
+
+func TestRebuildModelRegistryRecordResolvesGeneratedRunAndRejectsAmbiguous(t *testing.T) {
+	const (
+		run  = "puffer5-breakout-a1b2c3"
+		gen1 = "20261217t100000z-0123456789abcdef01234567"
+		gen2 = "20261217t110000z-fedcba9876543210fedcba98"
+	)
+	indexPayload := func(gen string) []byte {
+		return []byte(fmt.Sprintf(`{
+  "schema_version": 1,
+  "run": %q,
+  "namespace": "research",
+  "resource_name": %q,
+  "created_at": "2026-12-17T12:00:00Z",
+  "artifacts": [{
+    "name": "checkpoint",
+    "manifest_path": "last.safetensors",
+    "durable_path": "/data/checkpoints/finetunes/%s/%s/artifacts/last.safetensors",
+    "status": "ready",
+    "file_count": 1
+  }]
+}`, run, run, run, gen))
+	}
+
+	notFound := func(filePath string) error {
+		return fmt.Errorf("result artifact not found at %s on PVC blob-training — has the run finished?", filePath)
+	}
+
+	t.Run("single generated run resolves by plain run name", func(t *testing.T) {
+		indexPath := "/data/checkpoints/finetunes/" + run + "/" + gen1 + "/artifacts.json"
+		files := map[string][]byte{
+			indexPath: indexPayload(gen1),
+			"/data/checkpoints/finetunes/" + run + "/" + gen1 + "/metrics.json": []byte(`{"eval":{"loss":0.25}}`),
+			// Legacy top-level metrics must not be picked up for a generated run.
+			"/data/checkpoints/finetunes/" + run + "/metrics.json": []byte(`{"eval":{"loss":9.99}}`),
+		}
+		record, err := rebuildModelRegistryRecordWithDeps(
+			context.Background(),
+			"blob-training",
+			run,
+			"my-model",
+			func(ctx context.Context, runName, pvc string) ([]byte, string, error) {
+				return resolveManagedWorkflowArtifactsWithDeps(
+					ctx,
+					runName,
+					pvc,
+					nil,
+					func(context.Context, string) ([]string, error) {
+						return []string{gen1 + "/artifacts.json"}, nil
+					},
+					func(_ context.Context, p string) ([]byte, error) {
+						if raw, ok := files[p]; ok {
+							return raw, nil
+						}
+						return nil, notFound(p)
+					},
+				)
+			},
+			func(_ context.Context, _, _, p string) ([]byte, error) {
+				if raw, ok := files[p]; ok {
+					return raw, nil
+				}
+				return nil, notFound(p)
+			},
+			func(_ context.Context, _, _ string, candidates []string) ([]byte, string, error) {
+				for _, c := range candidates {
+					if raw, ok := files[c]; ok {
+						return raw, c, nil
+					}
+				}
+				return nil, "", notFound(strings.Join(candidates, ", "))
+			},
+		)
+		if err != nil {
+			t.Fatalf("rebuildModelRegistryRecordWithDeps: %v", err)
+		}
+		if record.Run != run {
+			t.Fatalf("record.Run = %q, want %q", record.Run, run)
+		}
+		if record.ArtifactsIndex != indexPath {
+			t.Fatalf("record.ArtifactsIndex = %q, want %q", record.ArtifactsIndex, indexPath)
+		}
+		if len(record.Artifacts) != 1 || record.Artifacts[0].DurablePath != "/data/checkpoints/finetunes/"+run+"/"+gen1+"/artifacts/last.safetensors" {
+			t.Fatalf("record.Artifacts = %+v", record.Artifacts)
+		}
+		if record.Metrics["eval.loss"] != 0.25 {
+			t.Fatalf("record.Metrics = %+v, want eval.loss=0.25 from matching generation", record.Metrics)
+		}
+	})
+
+	t.Run("multiple generations under same run name rejected even when stale model.json exists", func(t *testing.T) {
+		staleModelJSON := []byte(`{"schema_version":1,"model":"stale","run":"` + run + `"}`)
+		_, err := rebuildModelRegistryRecordWithDeps(
+			context.Background(),
+			"blob-training",
+			run,
+			"",
+			func(ctx context.Context, runName, pvc string) ([]byte, string, error) {
+				return resolveManagedWorkflowArtifactsWithDeps(
+					ctx,
+					runName,
+					pvc,
+					nil,
+					func(context.Context, string) ([]string, error) {
+						return []string{gen1 + "/artifacts.json", gen2 + "/artifacts.json"}, nil
+					},
+					func(_ context.Context, p string) ([]byte, error) {
+						return nil, notFound(p)
+					},
+				)
+			},
+			func(_ context.Context, _, _, p string) ([]byte, error) {
+				if strings.HasSuffix(p, "/model.json") {
+					return staleModelJSON, nil
+				}
+				return nil, notFound(p)
+			},
+			func(_ context.Context, _, _ string, candidates []string) ([]byte, string, error) {
+				return nil, "", notFound(strings.Join(candidates, ", "))
+			},
+		)
+		if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+			t.Fatalf("expected ambiguity error, got: %v", err)
+		}
+	})
+
+	t.Run("explicit run/generation disambiguates and preserves canonical registry run name", func(t *testing.T) {
+		indexPath := "/data/checkpoints/finetunes/" + run + "/" + gen2 + "/artifacts.json"
+		record, err := rebuildModelRegistryRecordWithDeps(
+			context.Background(),
+			"blob-training",
+			run+"/"+gen2,
+			"my-model",
+			func(ctx context.Context, runName, pvc string) ([]byte, string, error) {
+				return resolveManagedWorkflowArtifactsWithDeps(
+					ctx,
+					runName,
+					pvc,
+					nil,
+					nil,
+					func(_ context.Context, p string) ([]byte, error) {
+						if p == indexPath {
+							return indexPayload(gen2), nil
+						}
+						return nil, notFound(p)
+					},
+				)
+			},
+			func(_ context.Context, _, _, p string) ([]byte, error) {
+				return nil, notFound(p)
+			},
+			func(_ context.Context, _, _ string, candidates []string) ([]byte, string, error) {
+				return nil, "", notFound(strings.Join(candidates, ", "))
+			},
+		)
+		if err != nil {
+			t.Fatalf("explicit rebuild failed: %v", err)
+		}
+		if record.Run != run {
+			t.Fatalf("record.Run = %q, want %q", record.Run, run)
+		}
+		if record.ArtifactsIndex != indexPath {
+			t.Fatalf("record.ArtifactsIndex = %q, want %q", record.ArtifactsIndex, indexPath)
+		}
+	})
 }

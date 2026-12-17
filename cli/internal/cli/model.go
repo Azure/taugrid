@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactindex"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/kube"
 )
@@ -746,40 +748,100 @@ func resolveModelRef(ctx context.Context, kubeContext, namespace, pvcName, ref s
 }
 
 func rebuildModelRegistryRecord(ctx context.Context, kubeContext, namespace, pvcName, run, modelOverride string) (modelRegistryRecord, error) {
+	return rebuildModelRegistryRecordWithDeps(
+		ctx,
+		pvcName,
+		run,
+		modelOverride,
+		func(ctx context.Context, runName, pvc string) ([]byte, string, error) {
+			return fetchManagedWorkflowArtifacts(ctx, kubeContext, namespace, runName, pvc)
+		},
+		func(ctx context.Context, runName, pvc, filePath string) ([]byte, error) {
+			return fetchPVCFile(ctx, kubeContext, namespace, runName, pvc, filePath)
+		},
+		func(ctx context.Context, runName, pvc string, candidates []string) ([]byte, string, error) {
+			return fetchFirstPVCFile(ctx, kubeContext, namespace, runName, pvc, candidates)
+		},
+	)
+}
+
+func rebuildModelRegistryRecordWithDeps(
+	ctx context.Context,
+	pvcName, run, modelOverride string,
+	fetchArtifacts func(context.Context, string, string) ([]byte, string, error),
+	readFile func(context.Context, string, string, string) ([]byte, error),
+	readFirstFile func(context.Context, string, string, []string) ([]byte, string, error),
+) (modelRegistryRecord, error) {
+	run = strings.TrimSpace(run)
+	if run == "" {
+		return modelRegistryRecord{}, fmt.Errorf("run: required")
+	}
+	if err := artifactindex.ValidateRunDir(run); err != nil {
+		return modelRegistryRecord{}, err
+	}
 	if modelOverride != "" {
 		if err := validateRegistrySegment("model", modelOverride); err != nil {
 			return modelRegistryRecord{}, err
 		}
 	}
-	if modelOverride == "" {
-		raw, err := fetchPVCFile(ctx, kubeContext, namespace, run, pvcName, storage.DurableFinetuneModelFile(run))
-		if err == nil {
-			record, parseErr := parseModelRegistryRecord(raw)
-			if parseErr != nil {
-				return modelRegistryRecord{}, fmt.Errorf("existing model.json for %s is corrupt: %w", run, parseErr)
-			}
-			return record, nil
-		}
-		if !isPVCNotFound(err) {
-			return modelRegistryRecord{}, err
-		}
-	}
-	artifactsRaw, artifactsPath, err := fetchManagedWorkflowArtifacts(ctx, kubeContext, namespace, run, pvcName)
+	artifactsRaw, artifactsPath, err := fetchArtifacts(ctx, run, pvcName)
 	if err != nil {
+		if modelOverride == "" && !strings.Contains(run, "/") && isArtifactIndexNotFound(err) {
+			raw, modelErr := readFile(ctx, run, pvcName, storage.DurableFinetuneModelFile(run))
+			if modelErr == nil {
+				record, parseErr := parseModelRegistryRecord(raw)
+				if parseErr != nil {
+					return modelRegistryRecord{}, fmt.Errorf("existing model.json for %s is corrupt: %w", run, parseErr)
+				}
+				return record, nil
+			}
+			if !isPVCNotFound(modelErr) {
+				return modelRegistryRecord{}, modelErr
+			}
+		}
 		return modelRegistryRecord{}, err
 	}
 	var artifacts managedWorkflowArtifactIndex
 	if err := json.Unmarshal(artifactsRaw, &artifacts); err != nil {
 		return modelRegistryRecord{}, fmt.Errorf("parse artifacts.json for %s: %w", run, err)
 	}
+	recordRun := run
+	if strings.Contains(run, "/") {
+		recordRun = strings.TrimSpace(artifacts.Run)
+		if recordRun == "" {
+			recordRun, _, _ = strings.Cut(run, "/")
+		}
+	}
+	if err := validateRegistrySegment("run", recordRun); err != nil {
+		return modelRegistryRecord{}, err
+	}
+	artifactsDir := path.Dir(artifactsPath)
+	if modelOverride == "" {
+		modelFilePath := path.Join(artifactsDir, storage.FinetuneModelFile)
+		raw, modelErr := readFile(ctx, recordRun, pvcName, modelFilePath)
+		if modelErr == nil {
+			record, parseErr := parseModelRegistryRecord(raw)
+			if parseErr != nil {
+				return modelRegistryRecord{}, fmt.Errorf("existing model.json for %s is corrupt: %w", run, parseErr)
+			}
+			return record, nil
+		}
+		if !isPVCNotFound(modelErr) {
+			return modelRegistryRecord{}, modelErr
+		}
+	}
 	modelName := modelOverride
 	if modelName == "" {
 		modelName = defaultModelRegistryModel
 	}
+	metricsCandidates := managedWorkflowResultCandidatePaths(recordRun, "")
+	if artifactsDir != storage.DurableFinetuneDir(recordRun) {
+		metricsCandidates = []string{path.Join(artifactsDir, "metrics.json")}
+	}
 	metricsPath := ""
 	metrics := map[string]float64{}
-	if metricsRaw, path, err := fetchFirstPVCFile(ctx, kubeContext, namespace, run, pvcName, managedWorkflowResultCandidatePaths(run, "")); err == nil {
-		metricsPath = path
+	if metricsRaw, matchedPath, err := readFirstFile(ctx, recordRun, pvcName, metricsCandidates); err == nil {
+		metricsPath = matchedPath
 		metrics = numericMetricsFromJSON(metricsRaw)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -787,13 +849,13 @@ func rebuildModelRegistryRecord(ctx context.Context, kubeContext, namespace, pvc
 		SchemaVersion:  1,
 		Kind:           "tau.model",
 		Model:          modelName,
-		Run:            run,
+		Run:            recordRun,
 		Namespace:      artifacts.Namespace,
 		ResourceName:   artifacts.ResourceName,
 		CreatedAt:      artifacts.CreatedAt,
 		CompletedAt:    now,
-		RecordPath:     storage.DurableFinetuneModelFile(run),
-		RegistryPath:   storage.ModelRegistryRunFile(modelName, run),
+		RecordPath:     storage.DurableFinetuneModelFile(recordRun),
+		RegistryPath:   storage.ModelRegistryRunFile(modelName, recordRun),
 		ArtifactsIndex: artifactsPath,
 		ModelMetadata: map[string]any{
 			"name": modelName,
@@ -903,6 +965,10 @@ func selectModelArtifact(record modelRegistryRecord, artifactName string) (manag
 
 func isPVCNotFound(err error) bool {
 	return err != nil && (strings.Contains(err.Error(), "result artifact not found at ") || strings.Contains(err.Error(), "result directory not found at "))
+}
+
+func isArtifactIndexNotFound(err error) bool {
+	return err != nil && (isPVCNotFound(err) || strings.Contains(err.Error(), "artifact index not found at "))
 }
 
 func writePVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, path string, data []byte) error {
