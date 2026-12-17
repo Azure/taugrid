@@ -75,6 +75,14 @@ func (h retryResolutionHooks) profile(
 	return resolveClusterRunWorkloadProfile(ctx, dispatch)
 }
 
+func restoreRequestedTeam(o *unresolvedRunOptions) {
+	if o.teamInferred || o.teamFromWorkspace {
+		o.team = ""
+		o.teamInferred = false
+		o.teamFromWorkspace = false
+	}
+}
+
 func refreshRetryWorkspacePlacement(
 	ctx context.Context,
 	cmd *cobra.Command,
@@ -119,6 +127,7 @@ func refreshRetryWorkspacePlacement(
 	dispatch.workspace = placement.Workspace
 	dispatch.experiment.Workspace = placement.Workspace
 	dispatch.workspaceClusterQueue = placement.ClusterQueue
+	restoreRequestedTeam(&dispatch)
 	if currentWorkspace.Spec.TeamRef != nil {
 		dispatch.workspaceTeam = strings.TrimSpace(currentWorkspace.Spec.TeamRef.Name)
 	} else {

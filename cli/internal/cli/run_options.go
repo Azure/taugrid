@@ -46,6 +46,7 @@ type runPlacement struct {
 	directJobProfile          *profile.Profile
 	team                      string
 	teamInferred              bool
+	teamFromWorkspace         bool
 	lane                      string
 	laneInferred              bool
 	gpuClass                  string
