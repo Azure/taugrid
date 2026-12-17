@@ -1731,6 +1731,129 @@ func TestValidateSelectionAndSelectQueueAlignCohortOmittedBorrowingLimit(t *test
 	}
 }
 
+func TestValidateSelectionSharedCapabilityLookupDistinguishesConflictsAndSelectorOnly(t *testing.T) {
+	runner := &validationFakeRunner{
+		outputs: map[string]string{
+			validationKey("-n", "ray", "get", "localqueue.kueue.x-k8s.io", "jobqueue", "-o", "json"): localQueueObject("jobqueue", "tau-cq", nil),
+			validationKey("get", "clusterqueue.kueue.x-k8s.io", "tau-cq", "-o", "json"): `{
+				"metadata":{"name":"tau-cq"},
+				"spec":{"resourceGroups":[{"coveredResources":["nvidia.com/gpu"],"flavors":[
+					{"name":"conflicting-labeled","resources":[{"name":"nvidia.com/gpu","nominalQuota":"16"}]},
+					{"name":"empty-labeled","resources":[{"name":"nvidia.com/gpu","nominalQuota":"16"}]},
+					{"name":"disallowed-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"16"}]},
+					{"name":"allowed-pool","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+					{"name":"explicit-labeled","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4"}]}
+				]}]},
+				"status":{"conditions":[{"type":"Active","status":"True"}]}
+			}`,
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "conflicting-labeled", "-o", "json"): resourceFlavorObjectWithLabels(
+				"conflicting-labeled", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassH200141GB}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "empty-labeled", "-o", "json"): resourceFlavorObjectWithLabels(
+				"empty-labeled", map[string]string{topology.NodeLabelGPUClass: ""}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "disallowed-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"disallowed-pool", map[string]string{"pool": "h200"}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "allowed-pool", "-o", "json"): resourceFlavorObjectWithLabels(
+				"allowed-pool", map[string]string{"pool": "a100"}, "", ""),
+			validationKey("get", "resourceflavor.kueue.x-k8s.io", "explicit-labeled", "-o", "json"): resourceFlavorObjectWithLabels(
+				"explicit-labeled", map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB}, "", ""),
+		},
+		errors: map[string]error{},
+	}
+
+	capabilities := []profile.ResolvedGPUClassCapability{
+		{
+			ClusterQueue: "tau-cq",
+			Resource:     kueueapi.GPUResourceDevicePlugin,
+			GPUClasses:   []string{topology.GPUClassA10080GB, topology.GPUClassH200141GB},
+			Flavors: []profile.ResolvedGPUClassFlavorCapability{
+				// Even if unobserved, explicit conflicting or empty labels on the ResourceFlavor must be rejected.
+				{ResourceFlavor: "conflicting-labeled", Unobserved: true},
+				{ResourceFlavor: "empty-labeled", Unobserved: true},
+				{ResourceFlavor: "disallowed-pool", GPUClasses: []string{topology.GPUClassH200141GB}},
+				{ResourceFlavor: "allowed-pool", GPUClasses: []string{topology.GPUClassA10080GB}},
+			},
+		},
+	}
+
+	// Concrete gpu_class + matching pod nodeSelector must resolve the capability lookup
+	// after binding ClusterQueue from the LocalQueue and pick allowed-pool.
+	report, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	})
+	if err != nil {
+		t.Fatalf("ValidateSelection(concrete class + selector) error = %v", err)
+	}
+	if report.ResourceFlavor != "allowed-pool" {
+		t.Fatalf("ResourceFlavor = %q, want allowed-pool", report.ResourceFlavor)
+	}
+
+	// Explicit label conflict must stay distinct from missing capability on a pinned flavor.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		ResourceFlavor:       "conflicting-labeled",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	}); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("conflicting-labeled error = %v, want explicit conflicting-label error", err)
+	}
+
+	// Selector-only request (no concrete GPUClass) still uses the shared lookup for unlabeled
+	// pools, rejects conflicting labels, and keeps explicit-label matching intact.
+	selectorOnlyReport, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	})
+	if err != nil {
+		t.Fatalf("ValidateSelection(selector-only) error = %v", err)
+	}
+	if selectorOnlyReport.ResourceFlavor != "allowed-pool" {
+		t.Fatalf("selector-only ResourceFlavor = %q, want allowed-pool", selectorOnlyReport.ResourceFlavor)
+	}
+
+	// Pinned explicit-labeled flavor is accepted on selector-only request (exact label match),
+	// whereas concrete GPUClass with published capability requires the flavor to be allowed.
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		ResourceFlavor:       "explicit-labeled",
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	}); err != nil {
+		t.Fatalf("selector-only pinned explicit-labeled error = %v, want nil", err)
+	}
+	if _, err := ValidateSelection(context.Background(), runner, ValidationOptions{
+		Namespace:            "ray",
+		QueueName:            "jobqueue",
+		ClusterQueue:         "tau-cq",
+		ResourceFlavor:       "explicit-labeled",
+		GPUClass:             topology.GPUClassA10080GB,
+		GPUClassCapabilities: capabilities,
+		NodeSelector:         map[string]string{topology.NodeLabelGPUClass: topology.GPUClassA10080GB},
+		GPUCount:             4,
+		GPUResourceName:      kueueapi.GPUResourceDevicePlugin,
+	}); err == nil || !strings.Contains(err.Error(), "does not provide gpu_class") {
+		t.Fatalf("concrete class pinned explicit-labeled error = %v, want capability rejection", err)
+	}
+}
+
 func localQueueObject(name, clusterQueue string, labels map[string]string) string {
 	return fmt.Sprintf(`{"metadata":{"name":%q,"namespace":"ray","labels":%s},"spec":{"clusterQueue":%q}}`, name, labelsJSON(labels), clusterQueue)
 }

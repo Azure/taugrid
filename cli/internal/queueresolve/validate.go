@@ -59,6 +59,7 @@ type validationTarget struct {
 	GPUClass                string
 	ExecutionTarget         profile.ExecutionTarget
 	GPUClassCapabilities    []profile.ResolvedGPUClassCapability
+	gpuClassLookup          gpuClassCapabilityLookup
 	ClusterQueue            string
 	ResourceFlavor          string
 	TopologyName            string
@@ -71,12 +72,67 @@ type validationTarget struct {
 	RequestedResources      []string
 }
 
-func (t validationTarget) gpuClassCapability() (profile.ResolvedGPUClassCapability, bool) {
-	if t.ClusterQueue == "" || t.GPUResourceName == "" || len(t.GPUClassCapabilities) == 0 {
-		return profile.ResolvedGPUClassCapability{}, false
+type gpuClassCapabilityLookup struct {
+	published bool
+	flavors   map[string]gpuClassFlavorLookup
+}
+
+type gpuClassFlavorLookup struct {
+	classes    map[string]struct{}
+	unobserved bool
+}
+
+func normalizeFlavorKey(value string) string {
+	return strings.Trim(strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " ", "-"), ".")
+}
+
+func newGPUClassCapabilityLookup(
+	clusterQueue, gpuResourceName string,
+	capabilities []profile.ResolvedGPUClassCapability,
+) gpuClassCapabilityLookup {
+	if clusterQueue == "" || gpuResourceName == "" || len(capabilities) == 0 {
+		return gpuClassCapabilityLookup{}
 	}
-	resolved := profile.ResolvedWorkloadProfile{GPUClassCapabilities: t.GPUClassCapabilities}
-	return resolved.GPUClassCapabilityFor(t.ClusterQueue, t.GPUResourceName)
+	resolved := profile.ResolvedWorkloadProfile{GPUClassCapabilities: capabilities}
+	cap, published := resolved.GPUClassCapabilityFor(clusterQueue, gpuResourceName)
+	if !published {
+		return gpuClassCapabilityLookup{}
+	}
+	flavors := make(map[string]gpuClassFlavorLookup, len(cap.Flavors))
+	for _, flavor := range cap.Flavors {
+		key := normalizeFlavorKey(flavor.ResourceFlavor)
+		if key == "" {
+			continue
+		}
+		classes := make(map[string]struct{}, len(flavor.GPUClasses))
+		for _, c := range flavor.GPUClasses {
+			classes[c] = struct{}{}
+		}
+		flavors[key] = gpuClassFlavorLookup{
+			classes:    classes,
+			unobserved: flavor.Unobserved,
+		}
+	}
+	return gpuClassCapabilityLookup{
+		published: true,
+		flavors:   flavors,
+	}
+}
+
+func (l gpuClassCapabilityLookup) flavorAllowsGPUClass(flavorName, gpuClass string) bool {
+	flavor, ok := l.flavors[normalizeFlavorKey(flavorName)]
+	if !ok {
+		return false
+	}
+	if flavor.unobserved {
+		return true
+	}
+	_, allowed := flavor.classes[gpuClass]
+	return allowed
+}
+
+func (t *validationTarget) bindGPUClassCapability() {
+	t.gpuClassLookup = newGPUClassCapabilityLookup(t.ClusterQueue, t.GPUResourceName, t.GPUClassCapabilities)
 }
 
 func (t validationTarget) allowUnlabeledGPUClass(flavorName, gpuClass string) bool {
@@ -87,16 +143,11 @@ func (t validationTarget) allowUnlabeledGPUClass(flavorName, gpuClass string) bo
 	if t.ExecutionTarget == profile.ExecutionTargetMultiKueue {
 		return true
 	}
-	cap, published := t.gpuClassCapability()
-	return published && cap.FlavorAllowsGPUClass(flavorName, class)
+	return t.gpuClassLookup.published && t.gpuClassLookup.flavorAllowsGPUClass(flavorName, class)
 }
 
 func (t validationTarget) allowsFlexibleGPUClassLabel() bool {
-	if t.ExecutionTarget == profile.ExecutionTargetMultiKueue {
-		return true
-	}
-	_, published := t.gpuClassCapability()
-	return published
+	return t.ExecutionTarget == profile.ExecutionTargetMultiKueue || t.gpuClassLookup.published
 }
 
 func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions) (ValidationReport, error) {
@@ -127,6 +178,7 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 	}
 	target.ClusterQueue = firstNonEmpty(target.ClusterQueue, actualClusterQueue)
 	report.ClusterQueue = target.ClusterQueue
+	target.bindGPUClassCapability()
 
 	cq, err := getClusterQueue(ctx, r, target.ClusterQueue)
 	if err != nil {
@@ -683,7 +735,7 @@ func validateOptionalTopologyLabels(kind, name string, labels map[string]string,
 func validateResourceFlavor(rf kueueapi.ResourceFlavor, target validationTarget) error {
 	if !resourceFlavorMatchesTargetGPUClass(rf, target) {
 		got, hasLabel := rf.Spec.NodeLabels[topology.NodeLabelGPUClass]
-		if hasLabel && target.allowsFlexibleGPUClassLabel() {
+		if hasLabel && strings.TrimSpace(got) != target.GPUClass && target.allowsFlexibleGPUClassLabel() {
 			return fmt.Errorf(
 				"ResourceFlavor %q has conflicting %s=%q for gpu_class %q; choose a matching ResourceFlavor or update its nodeLabels",
 				rf.Metadata.Name, topology.NodeLabelGPUClass, strings.TrimSpace(got), target.GPUClass)
@@ -915,8 +967,8 @@ func resourceFlavorMatchesTargetGPUClass(rf kueueapi.ResourceFlavor, target vali
 	if target.ExecutionTarget == profile.ExecutionTargetMultiKueue {
 		return resourceFlavorMatchesGPUClass(rf, class, true)
 	}
-	if cap, published := target.gpuClassCapability(); published {
-		if !cap.FlavorAllowsGPUClass(rf.Metadata.Name, class) {
+	if target.gpuClassLookup.published {
+		if !target.gpuClassLookup.flavorAllowsGPUClass(rf.Metadata.Name, class) {
 			return false
 		}
 		return resourceFlavorMatchesGPUClass(rf, class, true)

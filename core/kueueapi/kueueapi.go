@@ -5,11 +5,14 @@ package kueueapi
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -36,6 +39,11 @@ func (q *Quantity) UnmarshalJSON(data []byte) error {
 	var s string
 	if err := json.Unmarshal(data, &s); err == nil {
 		q.raw = s
+		return nil
+	}
+	var n int64
+	if err := json.Unmarshal(data, &n); err == nil {
+		q.raw = strconv.FormatInt(n, 10)
 		return nil
 	}
 	var f float64
@@ -140,6 +148,87 @@ type ClusterQueue struct {
 	} `json:"status"`
 }
 
+// ClusterQueueFromUnstructured validates the spec.resourceGroups structure of an
+// unstructured ClusterQueue and decodes its cohort and resourceGroups using the
+// same JSON quota types and borrowingLimit semantics as the CLI.
+func ClusterQueueFromUnstructured(obj *unstructured.Unstructured) (ClusterQueue, error) {
+	if obj == nil {
+		return ClusterQueue{}, errors.New("ClusterQueue object is nil")
+	}
+	resourceGroups, found, err := unstructured.NestedSlice(obj.Object, "spec", "resourceGroups")
+	if err != nil {
+		return ClusterQueue{}, err
+	}
+	if found {
+		for groupIndex, rawGroup := range resourceGroups {
+			group, ok := rawGroup.(map[string]any)
+			if !ok {
+				return ClusterQueue{}, fmt.Errorf("spec.resourceGroups[%d] must be an object", groupIndex)
+			}
+			if _, _, err := unstructured.NestedStringSlice(group, "coveredResources"); err != nil {
+				return ClusterQueue{}, err
+			}
+			rawFlavors, flavorsFound, err := unstructured.NestedSlice(group, "flavors")
+			if err != nil {
+				return ClusterQueue{}, err
+			}
+			if !flavorsFound {
+				continue
+			}
+			for flavorIndex, rawFlavor := range rawFlavors {
+				flavor, ok := rawFlavor.(map[string]any)
+				if !ok {
+					return ClusterQueue{}, fmt.Errorf("spec.resourceGroups[%d].flavors[%d] must be an object", groupIndex, flavorIndex)
+				}
+				name, nameFound, err := unstructured.NestedString(flavor, "name")
+				if err != nil {
+					return ClusterQueue{}, err
+				}
+				if !nameFound || strings.TrimSpace(name) == "" {
+					return ClusterQueue{}, fmt.Errorf("spec.resourceGroups[%d].flavors[%d].name is required", groupIndex, flavorIndex)
+				}
+			}
+		}
+	}
+
+	rawSpec := map[string]any{}
+	if spec, specFound, err := unstructured.NestedMap(obj.Object, "spec"); err != nil {
+		return ClusterQueue{}, err
+	} else if specFound {
+		if v, ok := spec["cohort"]; ok {
+			rawSpec["cohort"] = v
+		}
+		if v, ok := spec["cohortName"]; ok {
+			rawSpec["cohortName"] = v
+		}
+		if found {
+			rawSpec["resourceGroups"] = resourceGroups
+		}
+	}
+
+	data, err := json.Marshal(map[string]any{"spec": rawSpec})
+	if err != nil {
+		return ClusterQueue{}, fmt.Errorf("marshal ClusterQueue spec: %w", err)
+	}
+	var cq ClusterQueue
+	if err := json.Unmarshal(data, &cq); err != nil {
+		return ClusterQueue{}, fmt.Errorf("decode ClusterQueue spec: %w", err)
+	}
+	cq.Metadata.Name = obj.GetName()
+	for gi := range cq.Spec.ResourceGroups {
+		for ci := range cq.Spec.ResourceGroups[gi].CoveredResources {
+			cq.Spec.ResourceGroups[gi].CoveredResources[ci] = strings.TrimSpace(cq.Spec.ResourceGroups[gi].CoveredResources[ci])
+		}
+		for fi := range cq.Spec.ResourceGroups[gi].Flavors {
+			cq.Spec.ResourceGroups[gi].Flavors[fi].Name = strings.TrimSpace(cq.Spec.ResourceGroups[gi].Flavors[fi].Name)
+			for ri := range cq.Spec.ResourceGroups[gi].Flavors[fi].Resources {
+				cq.Spec.ResourceGroups[gi].Flavors[fi].Resources[ri].Name = strings.TrimSpace(cq.Spec.ResourceGroups[gi].Flavors[fi].Resources[ri].Name)
+			}
+		}
+	}
+	return cq, nil
+}
+
 func (rg ClusterQueueResourceGroup) CoversResource(resourceName string) bool {
 	for _, covered := range rg.CoveredResources {
 		if strings.TrimSpace(covered) == resourceName {
@@ -156,7 +245,10 @@ func (rg ClusterQueueResourceGroup) CoversResource(resourceName string) bool {
 	return false
 }
 
-func (cq ClusterQueue) FlavorCoversResource(rg ClusterQueueResourceGroup, f ClusterQueueFlavorQuota, resourceName string) bool {
+// FlavorCanAdmitResource reports whether flavor f in resource group rg can admit
+// required units of resourceName. When f declares no per-resource quota entries,
+// it falls back to rg.CoveredResources.
+func (cq ClusterQueue) FlavorCanAdmitResource(rg ClusterQueueResourceGroup, f ClusterQueueFlavorQuota, resourceName string, required int64) bool {
 	if len(f.Resources) == 0 {
 		for _, covered := range rg.CoveredResources {
 			if strings.TrimSpace(covered) == resourceName {
@@ -165,16 +257,15 @@ func (cq ClusterQueue) FlavorCoversResource(rg ClusterQueueResourceGroup, f Clus
 		}
 		return false
 	}
-	for _, r := range f.Resources {
-		if strings.TrimSpace(r.Name) != resourceName {
-			continue
-		}
-		if r.NominalQuota.Positive() || r.BorrowingLimit.Positive() {
-			return true
-		}
-		return r.BorrowingLimit.Empty() && cq.Cohort() != ""
+	cap, ok := gpuCapacityForFlavor(f, resourceName, cq.Cohort() != "")
+	if !ok {
+		return false
 	}
-	return false
+	return cap.CanAdmit(required)
+}
+
+func (cq ClusterQueue) FlavorCoversResource(rg ClusterQueueResourceGroup, f ClusterQueueFlavorQuota, resourceName string) bool {
+	return cq.FlavorCanAdmitResource(rg, f, resourceName, 1)
 }
 
 func (cq ClusterQueue) Cohort() string {
@@ -363,7 +454,8 @@ func gpuCapacityForFlavor(f ClusterQueueFlavorQuota, resourceName string, hasCoh
 	var total ResourceCapacity
 	var found bool
 	for _, r := range f.Resources {
-		if (resourceName == "" && isGPUResource(r.Name)) || r.Name == resourceName {
+		name := strings.TrimSpace(r.Name)
+		if (resourceName == "" && isGPUResource(name)) || name == resourceName {
 			var borrowing *int64
 			if !r.BorrowingLimit.Empty() {
 				b := r.BorrowingLimit.Int64()

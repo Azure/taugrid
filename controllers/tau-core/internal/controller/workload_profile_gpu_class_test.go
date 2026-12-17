@@ -988,6 +988,279 @@ func TestWorkloadProfileGPUClassCapabilitiesCohortOmittedVsExplicitZeroBorrowing
 	}
 }
 
+func TestWorkloadProfileGPUClassCapabilitiesDetectAbsentLargerPoolAndIgnoreCPUNodes(t *testing.T) {
+	p8 := testWorkloadProfile("train-8g", []string{"alpha"})
+	p8.GPUsPerWorker = 8
+	p8.Placement = profile.PlacementUnconstrained
+	p8.Priorities.DisableDefaultPriorities = true
+	p8.Priorities.WorkloadPriorityClassName = ""
+	p8.Priorities.PodPriorityClassName = ""
+
+	pSite := testWorkloadProfile("site-8g", []string{"alpha"})
+	pSite.DefaultLocalQueue = "train-8g"
+	pSite.GPUsPerWorker = 8
+	pSite.Placement = profile.PlacementUnconstrained
+	pSite.NodeSelector = map[string]string{labelkeys.LabelSite: "east"}
+	pSite.Priorities.DisableDefaultPriorities = true
+	pSite.Priorities.WorkloadPriorityClassName = ""
+	pSite.Priorities.PodPriorityClassName = ""
+
+	makeCluster := func(rules []tauv1alpha1.TauNodeLabelRule) *tauv1alpha1.TauCluster {
+		cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p8, pSite})
+		cluster.Spec.Nodes.LabelRules = rules
+		return cluster
+	}
+
+	cq := testGPUClusterQueue("gpu-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "a100-shared",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "16"},
+					},
+				},
+				map[string]any{
+					"name": "east-site-gpu",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "16"},
+					},
+				},
+			},
+		},
+	})
+
+	baseObjects := func(nodes ...client.Object) []client.Object {
+		objs := []client.Object{
+			testLocalQueue("alpha", "train-8g", "gpu-cq"),
+			cq,
+			testLabeledResourceFlavor("a100-shared", map[string]string{labelkeys.LabelGPUClass: "a100-80gb"}),
+			testLabeledResourceFlavor("east-site-gpu", map[string]string{labelkeys.LabelSite: "east"}),
+		}
+		return append(objs, nodes...)
+	}
+
+	bothPoolRules := []tauv1alpha1.TauNodeLabelRule{
+		{
+			Match:  tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_NC96ads_A100_v4"}},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+		{
+			Match:  tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_ND96amsr_A100_v4"}},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+	}
+
+	// 1. Live 4-GPU A100 node must not mask a scaled-to-zero 8-GPU A100 pool on the same flavor,
+	// and a CPU-only node matching site=east must not mask the scaled-to-zero east GPU pool.
+	live4GAndCPU := baseObjects(
+		testGPUNode("a100-4g-0", map[string]string{
+			azureVMSizeLabel:        "Standard_NC96ads_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+		testGPUNode("east-cpu-0", map[string]string{
+			azureVMSizeLabel:    "Standard_D16ds_v6",
+			labelkeys.LabelSite: "east",
+		}, corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("16")}, true, false),
+	)
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(live4GAndCPU...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), makeCluster(bothPoolRules))
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(live4G+CPU) error = %v", err)
+	}
+	byName := make(map[string]profile.ResolvedWorkloadProfile, len(state.status.Profiles))
+	for _, resolved := range state.status.Profiles {
+		byName[resolved.Name] = resolved
+	}
+	cap8, published := byName["train-8g"].GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published || !cap8.FlavorAllowsGPUClass("a100-shared", "a100-80gb") {
+		t.Fatalf("train-8g should preserve absent 8-GPU A100 pool alongside live 4-GPU node: (%#v, %v)", cap8, published)
+	}
+	siteCap, published := byName["site-8g"].GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published {
+		t.Fatal("site-8g nvidia.com/gpu capability not published")
+	}
+	eastFlavor, ok := siteCap.FlavorCapability("east-site-gpu")
+	if !ok || !eastFlavor.Unobserved {
+		t.Fatalf("CPU-only node masked scaled-to-zero east-site-gpu pool: (%#v, %v)", eastFlavor, ok)
+	}
+
+	// 2. When the 8-GPU A100 pool is present but cordoned, it must NOT be treated as absent.
+	cordoned8G := baseObjects(
+		testGPUNode("a100-4g-0", map[string]string{
+			azureVMSizeLabel:        "Standard_NC96ads_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+		testGPUNode("a100-8g-cordoned", map[string]string{
+			azureVMSizeLabel:        "Standard_ND96amsr_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}, true, true),
+	)
+	reconcilerCordoned := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cordoned8G...).Build(),
+	}
+	stateCordoned, err := reconcilerCordoned.observeWorkloadProfiles(context.Background(), makeCluster(bothPoolRules))
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(cordoned8G) error = %v", err)
+	}
+	for _, resolved := range stateCordoned.status.Profiles {
+		if resolved.Name == "train-8g" {
+			cap, _ := resolved.GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+			if cap.FlavorAllowsGPUClass("a100-shared", "a100-80gb") {
+				t.Fatalf("cordoned 8-GPU A100 pool must not be treated as absent: %#v", cap)
+			}
+		}
+	}
+
+	// 3. Two live 4-GPU A100 nodes without any configured 8-GPU pool must NOT sum to 8 GPUs.
+	smallOnlyRules := []tauv1alpha1.TauNodeLabelRule{
+		{
+			Match:  tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_NC96ads_A100_v4"}},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+	}
+	twoSmallNodes := baseObjects(
+		testGPUNode("a100-4g-0", map[string]string{
+			azureVMSizeLabel:        "Standard_NC96ads_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+		testGPUNode("a100-4g-1", map[string]string{
+			azureVMSizeLabel:        "Standard_NC96ads_A100_v4",
+			labelkeys.LabelGPUClass: "a100-80gb",
+		}, corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}, true, false),
+	)
+	reconcilerSmall := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(twoSmallNodes...).Build(),
+	}
+	stateSmall, err := reconcilerSmall.observeWorkloadProfiles(context.Background(), makeCluster(smallOnlyRules))
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(twoSmallNodes) error = %v", err)
+	}
+	for _, resolved := range stateSmall.status.Profiles {
+		if resolved.Name == "train-8g" {
+			cap, _ := resolved.GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+			if cap.FlavorAllowsGPUClass("a100-shared", "a100-80gb") {
+				t.Fatalf("two 4-GPU nodes without an 8-GPU pool must not satisfy an 8-GPU worker: %#v", cap)
+			}
+		}
+	}
+}
+
+func TestWorkloadProfileGPUClassCapabilitiesCombineCompatibleLabelRulesPerVMSize(t *testing.T) {
+	// One rule supplies both pool and gpu-class for a 4-GPU SKU, while two separate rules
+	// supply one key each for an 8-GPU SKU. At zero nodes the inferred maximum must be 8.
+	splitRules := []tauv1alpha1.TauNodeLabelRule{
+		{
+			Match: tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_NC96ads_A100_v4"}},
+			Labels: map[string]string{
+				"pool":                  "shared",
+				labelkeys.LabelGPUClass: "a100-80gb",
+			},
+		},
+		{
+			Match:  tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_ND96amsr_A100_v4"}},
+			Labels: map[string]string{"pool": "shared"},
+		},
+		{
+			Match:  tauv1alpha1.TauNodeMatch{VMSizes: []string{"Standard_ND96amsr_A100_v4"}},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+	}
+
+	combined := map[string]string{
+		"pool":                  "shared",
+		labelkeys.LabelGPUClass: "a100-80gb",
+	}
+	got, known := configuredNodeGPUCapacity(combined, splitRules, nvidiaGPUResourceName)
+	if !known || got != 8 {
+		t.Fatalf("configuredNodeGPUCapacity(splitRules) = (%d, %v), want (8, true)", got, known)
+	}
+
+	// Conflicting conditional match labels on the 8-GPU SKU cannot fire together on one node,
+	// so only the 4-GPU SKU satisfies both keys.
+	conflictingRules := []tauv1alpha1.TauNodeLabelRule{
+		splitRules[0],
+		{
+			Match: tauv1alpha1.TauNodeMatch{
+				VMSizes: []string{"Standard_ND96amsr_A100_v4"},
+				Labels:  map[string]string{"zone": "east"},
+			},
+			Labels: map[string]string{"pool": "shared"},
+		},
+		{
+			Match: tauv1alpha1.TauNodeMatch{
+				VMSizes: []string{"Standard_ND96amsr_A100_v4"},
+				Labels:  map[string]string{"zone": "west"},
+			},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+	}
+	gotConflict, knownConflict := configuredNodeGPUCapacity(combined, conflictingRules, nvidiaGPUResourceName)
+	if !knownConflict || gotConflict != 4 {
+		t.Fatalf("configuredNodeGPUCapacity(conflictingRules) = (%d, %v), want (4, true)", gotConflict, knownConflict)
+	}
+
+	// VM-size-agnostic rules covering the selector keys make capacity inconclusive (unknown),
+	// so scaled-down pools are not falsely capped at 4.
+	inconclusiveRules := []tauv1alpha1.TauNodeLabelRule{
+		splitRules[0],
+		{
+			Match:  tauv1alpha1.TauNodeMatch{Labels: map[string]string{"agentpool": "custom-8g"}},
+			Labels: map[string]string{"pool": "shared"},
+		},
+		{
+			Match:  tauv1alpha1.TauNodeMatch{Labels: map[string]string{"agentpool": "custom-8g"}},
+			Labels: map[string]string{labelkeys.LabelGPUClass: "a100-80gb"},
+		},
+	}
+	if gotInconclusive, knownInconclusive := configuredNodeGPUCapacity(combined, inconclusiveRules, nvidiaGPUResourceName); knownInconclusive {
+		t.Fatalf("configuredNodeGPUCapacity(inconclusiveRules) = (%d, %v), want unknown (0, false)", gotInconclusive, knownInconclusive)
+	}
+
+	// End-to-end profile observation at zero nodes with splitRules must allow an 8-GPU worker.
+	p8 := testWorkloadProfile("train-8g", []string{"alpha"})
+	p8.GPUsPerWorker = 8
+	p8.Placement = profile.PlacementUnconstrained
+	p8.Priorities.DisableDefaultPriorities = true
+	p8.Priorities.WorkloadPriorityClassName = ""
+	p8.Priorities.PodPriorityClassName = ""
+
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{p8})
+	cluster.Spec.Nodes.LabelRules = splitRules
+	cq := testGPUClusterQueue("gpu-cq", []map[string]any{
+		{
+			"coveredResources": []any{"nvidia.com/gpu"},
+			"flavors": []any{
+				map[string]any{
+					"name": "shared-a100",
+					"resources": []any{
+						map[string]any{"name": "nvidia.com/gpu", "nominalQuota": "8"},
+					},
+				},
+			},
+		},
+	})
+	objects := []client.Object{
+		testLocalQueue("alpha", "train-8g", "gpu-cq"),
+		cq,
+		testLabeledResourceFlavor("shared-a100", combined),
+	}
+	reconciler := &TauClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build(),
+	}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles(splitRules) error = %v", err)
+	}
+	cap8, published := state.status.Profiles[0].GPUClassCapabilityFor("gpu-cq", "nvidia.com/gpu")
+	if !published || !cap8.FlavorAllowsGPUClass("shared-a100", "a100-80gb") {
+		t.Fatalf("train-8g at zero nodes with split rules should allow a100-80gb: (%#v, %v)", cap8, published)
+	}
+}
+
 func testResourceSlice(name, nodeName, driver string, devices []string) *unstructured.Unstructured {
 	rawDevices := make([]any, 0, len(devices))
 	for _, d := range devices {

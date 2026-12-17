@@ -22,7 +22,6 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -236,8 +235,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 	clusterQueueOK := localOK
 	clusterQueueIssues := make([]string, 0)
 	flavorNames := make(map[string]struct{})
-	clusterQueueGroups := make(map[string][]clusterQueueResourceGroup, len(clusterQueueNames))
-	clusterQueueCohorts := make(map[string]bool, len(clusterQueueNames))
+	clusterQueues := make(map[string]kueueapi.ClusterQueue, len(clusterQueueNames))
 	executionObservations := make([]clusterQueueExecutionObservation, 0, len(clusterQueueNames))
 	for _, name := range sortedSet(clusterQueueNames) {
 		clusterQueue := newQueueObject(clusterQueueGVK)
@@ -267,17 +265,16 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 			clusterQueueOK = false
 			clusterQueueIssues = append(clusterQueueIssues, fmt.Sprintf("ClusterQueue %s is inactive%s", name, detail))
 		}
-		groups, err := clusterQueueResourceGroups(clusterQueue)
+		decodedCQ, err := kueueapi.ClusterQueueFromUnstructured(clusterQueue)
 		if err != nil {
 			clusterQueueOK = false
 			clusterQueueIssues = append(clusterQueueIssues, fmt.Sprintf("ClusterQueue %s has malformed resource flavors: %v", name, err))
 			continue
 		}
-		clusterQueueGroups[name] = groups
-		clusterQueueCohorts[name] = hasClusterQueueCohort(clusterQueue)
-		for _, group := range groups {
-			for _, flavor := range group.flavors {
-				flavorNames[flavor.name] = struct{}{}
+		clusterQueues[name] = decodedCQ
+		for _, group := range decodedCQ.Spec.ResourceGroups {
+			for _, flavor := range group.Flavors {
+				flavorNames[flavor.Name] = struct{}{}
 			}
 		}
 	}
@@ -413,7 +410,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 
 	hotVolumeOK := true
 	if normalized.HotVolume != nil {
-		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups, flavorNodeLabels, generation, inventory)
+		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueues, flavorNodeLabels, generation, inventory)
 		observationErr = errors.Join(observationErr, err)
 		hotVolumeOK = hotCondition.Status == metav1.ConditionTrue
 		resolved.Conditions = append(resolved.Conditions, hotCondition)
@@ -424,8 +421,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 			ctx,
 			normalized,
 			cluster.Spec.Nodes.LabelRules,
-			clusterQueueGroups,
-			clusterQueueCohorts,
+			clusterQueues,
 			flavorNodeLabels,
 			inventory,
 		)
@@ -699,7 +695,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 	ctx context.Context,
 	workloadProfile profile.WorkloadProfile,
 	flavorsOK bool,
-	clusterQueueGroups map[string][]clusterQueueResourceGroup,
+	clusterQueues map[string]kueueapi.ClusterQueue,
 	flavorNodeLabels map[string]map[string]string,
 	generation int64,
 	inventory *profileObservationInventory,
@@ -728,16 +724,16 @@ func (r *TauClusterReconciler) observeHotVolume(
 	if err != nil {
 		return notReady(fmt.Sprintf("cannot list nodes: %v", err)), fmt.Errorf("list nodes: %w", err)
 	}
-	eligibility := make([][][]labels.Selector, 0, len(clusterQueueGroups))
-	for _, groups := range clusterQueueGroups {
-		required := make([][]labels.Selector, 0, len(groups))
-		for _, group := range groups {
+	eligibility := make([][][]labels.Selector, 0, len(clusterQueues))
+	for _, cq := range clusterQueues {
+		required := make([][]labels.Selector, 0, len(cq.Spec.ResourceGroups))
+		for _, group := range cq.Spec.ResourceGroups {
 			if !resourceGroupRequired(group, workloadProfile.GPUsPerWorker) {
 				continue
 			}
-			alternatives := make([]labels.Selector, 0, len(group.flavors))
-			for _, flavor := range group.flavors {
-				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor.name]))
+			alternatives := make([]labels.Selector, 0, len(group.Flavors))
+			for _, flavor := range group.Flavors {
+				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor.Name]))
 			}
 			required = append(required, alternatives)
 		}
@@ -792,11 +788,11 @@ func (r *TauClusterReconciler) observeHotVolume(
 		generation), nil
 }
 
-func resourceGroupRequired(group clusterQueueResourceGroup, gpusPerWorker int32) bool {
-	if gpusPerWorker > 0 || len(group.coveredResources) == 0 {
+func resourceGroupRequired(group kueueapi.ClusterQueueResourceGroup, gpusPerWorker int32) bool {
+	if gpusPerWorker > 0 || len(group.CoveredResources) == 0 {
 		return true
 	}
-	for _, resourceName := range group.coveredResources {
+	for _, resourceName := range group.CoveredResources {
 		if resourceName != nvidiaGPUResourceName && resourceName != torchrunHostSlotResource {
 			return true
 		}
@@ -862,70 +858,10 @@ func optionalNestedString(obj *unstructured.Unstructured, fields ...string) (str
 	return strings.TrimSpace(value), nil
 }
 
-type clusterQueueResourceGroup struct {
-	coveredResources []string
-	flavors          []clusterQueueFlavorQuota
-}
-
-type clusterQueueFlavorQuota struct {
-	name      string
-	resources map[string]flavorResourceQuota
-}
-
-type flavorResourceQuota struct {
-	nominal   resource.Quantity
-	borrowing *resource.Quantity
-}
-
-func hasClusterQueueCohort(clusterQueue *unstructured.Unstructured) bool {
-	if cohort, _, _ := unstructured.NestedString(clusterQueue.Object, "spec", "cohort"); strings.TrimSpace(cohort) != "" {
-		return true
-	}
-	if cohort, _, _ := unstructured.NestedString(clusterQueue.Object, "spec", "cohortName"); strings.TrimSpace(cohort) != "" {
-		return true
-	}
-	return false
-}
-
 func isObservedGPUResource(name string) bool {
 	return name == nvidiaGPUResourceName ||
 		name == draGPUResourceName ||
 		strings.HasPrefix(name, "nvidia.com/mig-")
-}
-
-func parseUnstructuredQuantity(raw any) (resource.Quantity, bool) {
-	switch typed := raw.(type) {
-	case string:
-		q, err := resource.ParseQuantity(strings.TrimSpace(typed))
-		if err != nil {
-			return resource.Quantity{}, false
-		}
-		return q, true
-	case int64:
-		return *resource.NewQuantity(typed, resource.DecimalSI), true
-	case int:
-		return *resource.NewQuantity(int64(typed), resource.DecimalSI), true
-	case float64:
-		return *resource.NewQuantity(int64(typed), resource.DecimalSI), true
-	default:
-		return resource.Quantity{}, false
-	}
-}
-
-func flavorCoversGPUResource(fq clusterQueueFlavorQuota, groupCovered []string, resourceName string, hasCohort bool, requiredGPUs int64) bool {
-	if len(fq.resources) > 0 {
-		q, ok := fq.resources[resourceName]
-		if !ok {
-			return false
-		}
-		var borrowing *int64
-		if q.borrowing != nil {
-			b := q.borrowing.Value()
-			borrowing = &b
-		}
-		return kueueapi.EvaluateQuotaCapacity(q.nominal.Value(), borrowing, hasCohort).CanAdmit(requiredGPUs)
-	}
-	return slices.Contains(groupCovered, resourceName)
 }
 
 var knownAzureGPUVMGPUs = map[string]int64{
@@ -951,6 +887,421 @@ var knownAzureGPUVMGPUs = map[string]int64{
 	"Standard_ND128isrG5_GB300_v6":   4,
 }
 
+var vmSizeLabelKeys = []string{
+	azureVMSizeLabel,
+	"beta.kubernetes.io/instance-type",
+	"aks.azure.com/instance-type",
+}
+
+func selectorVMSize(labelMap map[string]string) string {
+	for _, key := range vmSizeLabelKeys {
+		if vmSize := strings.TrimSpace(labelMap[key]); vmSize != "" {
+			return vmSize
+		}
+	}
+	return ""
+}
+
+func isVMSizeLabelKey(key string) bool {
+	return slices.Contains(vmSizeLabelKeys, key)
+}
+
+func isKnownGPUVMSize(vmSize string) bool {
+	_, ok := knownAzureGPUVMGPUs[strings.TrimSpace(vmSize)]
+	return ok
+}
+
+func isGPUNode(node *corev1.Node, draNodes map[string]int64) bool {
+	if draNodes[node.Name] > 0 {
+		return true
+	}
+	for resName, qty := range node.Status.Allocatable {
+		if isObservedGPUResource(string(resName)) && qty.Sign() > 0 {
+			return true
+		}
+	}
+	for resName, qty := range node.Status.Capacity {
+		if isObservedGPUResource(string(resName)) && qty.Sign() > 0 {
+			return true
+		}
+	}
+	if strings.TrimSpace(node.Labels[labelkeys.LabelGPUClass]) != "" {
+		return true
+	}
+	return isKnownGPUVMSize(selectorVMSize(node.Labels))
+}
+
+func nodeResourceGPUs(node *corev1.Node, resourceName string, draNodes map[string]int64) int64 {
+	if resourceName == draGPUResourceName {
+		return draNodes[node.Name]
+	}
+	qty := node.Status.Allocatable[corev1.ResourceName(resourceName)]
+	return qty.Value()
+}
+
+func nodeMaxGPUs(node *corev1.Node, resourceName string, draNodes map[string]int64) int64 {
+	if resourceName == draGPUResourceName {
+		return draNodes[node.Name]
+	}
+	alloc := node.Status.Allocatable[corev1.ResourceName(resourceName)]
+	cap := node.Status.Capacity[corev1.ResourceName(resourceName)]
+	if cap.Cmp(alloc) > 0 {
+		return cap.Value()
+	}
+	return alloc.Value()
+}
+
+type ruleCombination struct {
+	match          map[string]string
+	assigned       map[string]string
+	usesVMSizeRule bool
+}
+
+type configuredNodePool struct {
+	vmSize         string
+	matchLabels    map[string]string
+	assignedLabels map[string]string
+	gpuCapacity    int64
+	capacityKnown  bool
+}
+
+type conditionalRuleCandidate struct {
+	rule       tauv1alpha1.TauNodeLabelRule
+	vmSpecific bool
+}
+
+func rulesCompatible(a, b tauv1alpha1.TauNodeLabelRule) bool {
+	return labelMapsCompatible(a.Match.Labels, b.Match.Labels) &&
+		labelMapsCompatible(a.Labels, b.Labels) &&
+		labelMapsCompatible(a.Match.Labels, b.Labels) &&
+		labelMapsCompatible(b.Match.Labels, a.Labels)
+}
+
+func ruleTouchesRelevantKey(rule tauv1alpha1.TauNodeLabelRule, combined map[string]string) bool {
+	for k := range rule.Labels {
+		if _, ok := combined[k]; ok || k == labelkeys.LabelGPUClass || k == workloadmeta.LabelGPUCount {
+			return true
+		}
+	}
+	for k := range rule.Match.Labels {
+		if _, ok := combined[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func compatibleRuleCombinations(
+	baseAssigned map[string]string,
+	baseHasRules bool,
+	baseHasVMSizeRule bool,
+	condRules []conditionalRuleCandidate,
+) ([]ruleCombination, bool) {
+	if len(condRules) == 0 {
+		if !baseHasRules {
+			return nil, true
+		}
+		return []ruleCombination{{
+			assigned:       mergeLabelMaps(baseAssigned, nil),
+			usesVMSizeRule: baseHasVMSizeRule,
+		}}, true
+	}
+
+	allCompatible := true
+	adj := make([][]bool, len(condRules))
+	for i := range condRules {
+		adj[i] = make([]bool, len(condRules))
+		for j := range condRules {
+			if i == j {
+				continue
+			}
+			if rulesCompatible(condRules[i].rule, condRules[j].rule) {
+				adj[i][j] = true
+			} else {
+				allCompatible = false
+			}
+		}
+	}
+
+	if allCompatible {
+		// If any single conditional rule alone covers its own distinct match
+		// labels (e.g. pool-a vs pool-b on the same VM size), keep the merged
+		// combination for multi-rule coverage as well as individual pools when
+		// their match labels differ.
+		merged := ruleCombination{
+			match:          map[string]string{},
+			assigned:       mergeLabelMaps(baseAssigned, nil),
+			usesVMSizeRule: baseHasVMSizeRule,
+		}
+		distinctMatch := false
+		for i, c := range condRules {
+			merged.match = mergeLabelMaps(merged.match, c.rule.Match.Labels)
+			merged.assigned = mergeLabelMaps(merged.assigned, c.rule.Labels)
+			merged.usesVMSizeRule = merged.usesVMSizeRule || c.vmSpecific
+			if i > 0 && !equalLabelMaps(condRules[0].rule.Match.Labels, c.rule.Match.Labels) {
+				distinctMatch = true
+			}
+		}
+		if !distinctMatch {
+			return []ruleCombination{merged}, true
+		}
+		combos := make([]ruleCombination, 0, len(condRules)+1)
+		singleCoversMergedAssigned := false
+		for _, c := range condRules {
+			single := ruleCombination{
+				match:          mergeLabelMaps(c.rule.Match.Labels, nil),
+				assigned:       mergeLabelMaps(baseAssigned, c.rule.Labels),
+				usesVMSizeRule: baseHasVMSizeRule || c.vmSpecific,
+			}
+			if equalLabelMaps(single.assigned, merged.assigned) {
+				singleCoversMergedAssigned = true
+			}
+			combos = append(combos, single)
+		}
+		if !singleCoversMergedAssigned {
+			combos = append(combos, merged)
+		}
+		return combos, true
+	}
+
+	const maxRuleCombinations = 64
+	var combos []ruleCombination
+	conclusive := true
+
+	var bronKerbosch func(r, p, x []int)
+	bronKerbosch = func(r, p, x []int) {
+		if !conclusive {
+			return
+		}
+		if len(p) == 0 && len(x) == 0 {
+			if len(combos) >= maxRuleCombinations {
+				conclusive = false
+				return
+			}
+			combo := ruleCombination{
+				match:          map[string]string{},
+				assigned:       mergeLabelMaps(baseAssigned, nil),
+				usesVMSizeRule: baseHasVMSizeRule,
+			}
+			for _, idx := range r {
+				c := condRules[idx]
+				combo.match = mergeLabelMaps(combo.match, c.rule.Match.Labels)
+				combo.assigned = mergeLabelMaps(combo.assigned, c.rule.Labels)
+				combo.usesVMSizeRule = combo.usesVMSizeRule || c.vmSpecific
+			}
+			combos = append(combos, combo)
+			return
+		}
+		candidates := append([]int(nil), p...)
+		for _, v := range candidates {
+			var nextP, nextX []int
+			for _, u := range p {
+				if adj[v][u] {
+					nextP = append(nextP, u)
+				}
+			}
+			for _, u := range x {
+				if adj[v][u] {
+					nextX = append(nextX, u)
+				}
+			}
+			bronKerbosch(append(r, v), nextP, nextX)
+			if !conclusive {
+				return
+			}
+			p = slices.DeleteFunc(p, func(u int) bool { return u == v })
+			x = append(x, v)
+		}
+	}
+
+	allIdx := make([]int, len(condRules))
+	for i := range condRules {
+		allIdx[i] = i
+	}
+	bronKerbosch(nil, allIdx, nil)
+	if !conclusive {
+		return nil, false
+	}
+	return combos, true
+}
+
+func configuredCombinationsForVMSize(
+	vmSize string,
+	rules []tauv1alpha1.TauNodeLabelRule,
+	combined map[string]string,
+) ([]ruleCombination, map[string]struct{}, bool) {
+	managedKeys := make(map[string]struct{})
+	baseAssigned := make(map[string]string)
+	baseHasRules := false
+	baseHasVMSizeRule := false
+	var rawCond []conditionalRuleCandidate
+
+	for _, rule := range rules {
+		vmSpecific := false
+		if vmSize == "" {
+			if len(rule.Match.VMSizes) > 0 {
+				continue
+			}
+		} else if len(rule.Match.VMSizes) > 0 {
+			matchedVM := false
+			for _, candidate := range rule.Match.VMSizes {
+				if strings.TrimSpace(candidate) == vmSize {
+					matchedVM = true
+					break
+				}
+			}
+			if !matchedVM {
+				continue
+			}
+			vmSpecific = true
+		}
+
+		for k := range rule.Labels {
+			if _, ok := combined[k]; ok {
+				managedKeys[k] = struct{}{}
+			}
+		}
+
+		if len(rule.Match.Labels) == 0 {
+			baseHasRules = true
+			baseHasVMSizeRule = baseHasVMSizeRule || vmSpecific
+			for k, v := range rule.Labels {
+				if prev, exists := baseAssigned[k]; exists && prev != v {
+					return nil, managedKeys, true
+				}
+				baseAssigned[k] = v
+			}
+			continue
+		}
+		rawCond = append(rawCond, conditionalRuleCandidate{rule: rule, vmSpecific: vmSpecific})
+	}
+
+	if !labelMapsCompatible(baseAssigned, combined) {
+		return nil, managedKeys, true
+	}
+
+	condRules := make([]conditionalRuleCandidate, 0, len(rawCond))
+	for _, c := range rawCond {
+		if !labelMapsCompatible(c.rule.Match.Labels, combined) ||
+			!labelMapsCompatible(c.rule.Labels, combined) ||
+			!labelMapsCompatible(c.rule.Match.Labels, baseAssigned) ||
+			!labelMapsCompatible(c.rule.Labels, baseAssigned) ||
+			!ruleTouchesRelevantKey(c.rule, combined) {
+			continue
+		}
+		condRules = append(condRules, c)
+	}
+
+	combos, conclusive := compatibleRuleCombinations(baseAssigned, baseHasRules, baseHasVMSizeRule, condRules)
+	if !conclusive {
+		return nil, managedKeys, false
+	}
+	if len(condRules) > 0 && baseHasRules && (vmSize == "" || baseHasVMSizeRule) {
+		combos = append(combos, ruleCombination{
+			assigned:       mergeLabelMaps(baseAssigned, nil),
+			usesVMSizeRule: baseHasVMSizeRule,
+		})
+	}
+	if vmSize == "" {
+		return combos, managedKeys, true
+	}
+	filtered := make([]ruleCombination, 0, len(combos))
+	for _, combo := range combos {
+		if combo.usesVMSizeRule {
+			filtered = append(filtered, combo)
+		}
+	}
+	return filtered, managedKeys, true
+}
+
+func sortedRuleVMSizes(rules []tauv1alpha1.TauNodeLabelRule) []string {
+	seen := make(map[string]struct{})
+	for _, rule := range rules {
+		for _, raw := range rule.Match.VMSizes {
+			if vmSize := strings.TrimSpace(raw); vmSize != "" {
+				seen[vmSize] = struct{}{}
+			}
+		}
+	}
+	return sortedSet(seen)
+}
+
+func combinedRuleAssignedKeys(combined map[string]string, rules []tauv1alpha1.TauNodeLabelRule) map[string]struct{} {
+	keys := make(map[string]struct{})
+	for _, rule := range rules {
+		for k := range rule.Labels {
+			if _, ok := combined[k]; ok {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+	return keys
+}
+
+func combinedRuleReferencedKeys(combined map[string]string, rules []tauv1alpha1.TauNodeLabelRule) map[string]struct{} {
+	keys := combinedRuleAssignedKeys(combined, rules)
+	for _, rule := range rules {
+		for k := range rule.Match.Labels {
+			if _, ok := combined[k]; ok {
+				keys[k] = struct{}{}
+			}
+		}
+	}
+	return keys
+}
+
+func comboCoversKeys(combo ruleCombination, combined map[string]string, keys map[string]struct{}) bool {
+	for k := range keys {
+		want := combined[k]
+		if v, ok := combo.assigned[k]; ok && v == want {
+			continue
+		}
+		if mv, ok := combo.match[k]; ok && mv == want {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func comboMatchesAnyKey(combo ruleCombination, combined map[string]string, keys map[string]struct{}) bool {
+	for k := range keys {
+		want := combined[k]
+		if v, ok := combo.assigned[k]; ok && v == want {
+			return true
+		}
+		if mv, ok := combo.match[k]; ok && mv == want {
+			return true
+		}
+	}
+	return false
+}
+
+func poolGPUCapacity(vmSize string, assigned map[string]string, resourceName string) (int64, bool) {
+	if resourceName != nvidiaGPUResourceName && resourceName != draGPUResourceName {
+		return 0, false
+	}
+	if rawCount, ok := assigned[workloadmeta.LabelGPUCount]; ok {
+		if count, err := strconv.ParseInt(strings.TrimSpace(rawCount), 10, 64); err == nil && count > 0 {
+			return count, true
+		}
+	}
+	if vmSize == "" {
+		return 0, false
+	}
+	count, ok := knownAzureGPUVMGPUs[vmSize]
+	return count, ok
+}
+
+func selectorOnlyTopologyOrVMSize(combined map[string]string) bool {
+	for k := range combined {
+		if !isDerivedTopologyLabel(k) && !isVMSizeLabelKey(k) {
+			return false
+		}
+	}
+	return true
+}
+
 func configuredNodeGPUCapacity(
 	combined map[string]string,
 	labelRules []tauv1alpha1.TauNodeLabelRule,
@@ -964,68 +1315,189 @@ func configuredNodeGPUCapacity(
 			return count, true
 		}
 	}
-	for _, key := range []string{azureVMSizeLabel, "beta.kubernetes.io/instance-type", "aks.azure.com/instance-type"} {
-		if vmSize := strings.TrimSpace(combined[key]); vmSize != "" {
-			count, ok := knownAzureGPUVMGPUs[vmSize]
-			return count, ok
-		}
+	if vmSize := selectorVMSize(combined); vmSize != "" {
+		count, ok := knownAzureGPUVMGPUs[vmSize]
+		return count, ok
 	}
 	if len(labelRules) == 0 || len(combined) == 0 {
 		return 0, false
 	}
-	ruleKeys := make(map[string]struct{})
-	for _, rule := range labelRules {
-		for k := range rule.Labels {
-			if _, ok := combined[k]; ok {
-				ruleKeys[k] = struct{}{}
-			}
-		}
-	}
+	ruleKeys := combinedRuleAssignedKeys(combined, labelRules)
 	if len(ruleKeys) == 0 {
 		return 0, false
 	}
-	var maxGPUs int64
-	matchedRule := false
-	for _, rule := range labelRules {
-		if !labelMapsCompatible(rule.Match.Labels, combined) || !labelMapsCompatible(rule.Labels, combined) {
-			continue
-		}
-		coversAllKeys := true
-		for k := range ruleKeys {
-			if v, ok := rule.Labels[k]; !ok || v != combined[k] {
-				if mv, mok := rule.Match.Labels[k]; !mok || mv != combined[k] {
-					coversAllKeys = false
-					break
-				}
-			}
-		}
-		if !coversAllKeys {
-			continue
-		}
-		if len(rule.Match.VMSizes) == 0 {
+
+	// If VM-size-agnostic rules alone can satisfy all rule-managed selector keys
+	// (or cannot be bounded conclusively), an unlisted VM size could match.
+	agnosticCombos, _, conclusive := configuredCombinationsForVMSize("", labelRules, combined)
+	if !conclusive {
+		return 0, false
+	}
+	for _, combo := range agnosticCombos {
+		if comboCoversKeys(combo, combined, ruleKeys) {
 			return 0, false
 		}
-		matchedRule = true
-		for _, vmSize := range rule.Match.VMSizes {
-			count, ok := knownAzureGPUVMGPUs[strings.TrimSpace(vmSize)]
+	}
+
+	var maxGPUs int64
+	matchedAny := false
+	for _, vmSize := range sortedRuleVMSizes(labelRules) {
+		combos, vmManagedKeys, conclusive := configuredCombinationsForVMSize(vmSize, labelRules, combined)
+		if !conclusive {
+			return 0, false
+		}
+		for _, combo := range combos {
+			coversAll := comboCoversKeys(combo, combined, ruleKeys)
+			coversManagedGPU := !coversAll &&
+				len(vmManagedKeys) > 0 &&
+				comboCoversKeys(combo, combined, vmManagedKeys) &&
+				comboMatchesAnyKey(combo, combined, ruleKeys) &&
+				(isKnownGPUVMSize(vmSize) || combo.assigned[labelkeys.LabelGPUClass] != "")
+			if !coversAll && !coversManagedGPU {
+				continue
+			}
+			count, ok := poolGPUCapacity(vmSize, combo.assigned, resourceName)
 			if !ok {
 				return 0, false
 			}
+			matchedAny = true
 			if count > maxGPUs {
 				maxGPUs = count
 			}
 		}
 	}
-	if !matchedRule {
+	if !matchedAny {
 		return 0, false
 	}
 	return maxGPUs, true
+}
+
+func compatibleConfiguredGPUPools(
+	combined map[string]string,
+	labelRules []tauv1alpha1.TauNodeLabelRule,
+	resourceName string,
+) []configuredNodePool {
+	if resourceName != nvidiaGPUResourceName && resourceName != draGPUResourceName {
+		return nil
+	}
+	if len(labelRules) == 0 {
+		return nil
+	}
+	explicitVMSize := selectorVMSize(combined)
+	ruleKeys := combinedRuleReferencedKeys(combined, labelRules)
+	if len(ruleKeys) == 0 && !selectorOnlyTopologyOrVMSize(combined) {
+		return nil
+	}
+
+	var pools []configuredNodePool
+	addPool := func(vmSize string, combo ruleCombination) {
+		if vmSize == "" && len(combo.match) == 0 {
+			return
+		}
+		capGPUs, capKnown := poolGPUCapacity(vmSize, combo.assigned, resourceName)
+		if !capKnown && combo.assigned[labelkeys.LabelGPUClass] == "" && combined[labelkeys.LabelGPUClass] == "" {
+			return
+		}
+		pools = append(pools, configuredNodePool{
+			vmSize:         vmSize,
+			matchLabels:    combo.match,
+			assignedLabels: combo.assigned,
+			gpuCapacity:    capGPUs,
+			capacityKnown:  capKnown,
+		})
+	}
+
+	for _, vmSize := range sortedRuleVMSizes(labelRules) {
+		if explicitVMSize != "" && vmSize != explicitVMSize {
+			continue
+		}
+		combos, vmManagedKeys, conclusive := configuredCombinationsForVMSize(vmSize, labelRules, combined)
+		if !conclusive {
+			continue
+		}
+		for _, combo := range combos {
+			if len(ruleKeys) > 0 {
+				coversAll := comboCoversKeys(combo, combined, ruleKeys)
+				coversManagedGPU := !coversAll &&
+					len(vmManagedKeys) > 0 &&
+					comboCoversKeys(combo, combined, vmManagedKeys) &&
+					comboMatchesAnyKey(combo, combined, ruleKeys) &&
+					(isKnownGPUVMSize(vmSize) || combo.assigned[labelkeys.LabelGPUClass] != "")
+				if !coversAll && !coversManagedGPU {
+					continue
+				}
+			}
+			addPool(vmSize, combo)
+		}
+	}
+
+	if explicitVMSize == "" {
+		if agnosticCombos, _, conclusive := configuredCombinationsForVMSize("", labelRules, combined); conclusive {
+			for _, combo := range agnosticCombos {
+				if len(ruleKeys) > 0 && !comboCoversKeys(combo, combined, ruleKeys) {
+					continue
+				}
+				addPool("", combo)
+			}
+		}
+	}
+
+	return pools
+}
+
+func configuredPoolHasMatchingNode(
+	pool configuredNodePool,
+	combined map[string]string,
+	nodes []corev1.Node,
+	resourceName string,
+	draNodes map[string]int64,
+) bool {
+	for i := range nodes {
+		node := &nodes[i]
+		if !nodeMatchesExactLabels(node.Labels, combined) || !isGPUNode(node, draNodes) {
+			continue
+		}
+		if !nodeMatchesExactLabels(node.Labels, pool.matchLabels) {
+			continue
+		}
+		if pool.vmSize != "" {
+			if vm := selectorVMSize(node.Labels); vm != "" {
+				if vm != pool.vmSize {
+					continue
+				}
+				return true
+			}
+			if !nodeMatchesExactLabels(node.Labels, pool.assignedLabels) {
+				continue
+			}
+			if pool.capacityKnown && nodeMaxGPUs(node, resourceName, draNodes) != pool.gpuCapacity {
+				continue
+			}
+			return true
+		}
+		if nodeMatchesExactLabels(node.Labels, pool.assignedLabels) {
+			return true
+		}
+	}
+	return false
 }
 
 func nodeMatchesExactLabels(nodeLabels, required map[string]string) bool {
 	for k, want := range required {
 		got, exists := nodeLabels[k]
 		if !exists || got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func equalLabelMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
 			return false
 		}
 	}
@@ -1052,36 +1524,29 @@ func mergeLabelMaps(a, b map[string]string) map[string]string {
 	return merged
 }
 
-func resourceGroupCoversRequestedResource(group clusterQueueResourceGroup, requestedResources []string) bool {
-	for _, resourceName := range group.coveredResources {
-		if slices.Contains(requestedResources, resourceName) {
+func resourceGroupCoversRequestedResource(group kueueapi.ClusterQueueResourceGroup, requestedResources []string) bool {
+	for _, resourceName := range requestedResources {
+		if group.CoversResource(resourceName) {
 			return true
-		}
-	}
-	for _, flavor := range group.flavors {
-		for resourceName := range flavor.resources {
-			if slices.Contains(requestedResources, resourceName) {
-				return true
-			}
 		}
 	}
 	return false
 }
 
 func matchesRequiredOtherResourceGroups(
-	groups []clusterQueueResourceGroup,
+	groups []kueueapi.ClusterQueueResourceGroup,
 	skipIndex int,
 	requestedResources []string,
 	flavorNodeLabels map[string]map[string]string,
 	matchesFlavor func(map[string]string) bool,
 ) bool {
 	for idx, group := range groups {
-		if idx == skipIndex || !resourceGroupCoversRequestedResource(group, requestedResources) || len(group.flavors) == 0 {
+		if idx == skipIndex || !resourceGroupCoversRequestedResource(group, requestedResources) || len(group.Flavors) == 0 {
 			continue
 		}
 		matched := false
-		for _, flavor := range group.flavors {
-			if matchesFlavor(flavorNodeLabels[flavor.name]) {
+		for _, flavor := range group.Flavors {
+			if matchesFlavor(flavorNodeLabels[flavor.Name]) {
 				matched = true
 				break
 			}
@@ -1148,15 +1613,13 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 	ctx context.Context,
 	workloadProfile profile.WorkloadProfile,
 	labelRules []tauv1alpha1.TauNodeLabelRule,
-	clusterQueueGroups map[string][]clusterQueueResourceGroup,
-	clusterQueueCohorts map[string]bool,
+	clusterQueues map[string]kueueapi.ClusterQueue,
 	flavorNodeLabels map[string]map[string]string,
 	inventory *profileObservationInventory,
 ) ([]profile.ResolvedGPUClassCapability, error) {
 	requiredGPUs := int64(workloadProfile.GPUsPerWorker)
-	requiredQty := *resource.NewQuantity(requiredGPUs, resource.DecimalSI)
-	cqNames := make([]string, 0, len(clusterQueueGroups))
-	for cqName := range clusterQueueGroups {
+	cqNames := make([]string, 0, len(clusterQueues))
+	for cqName := range clusterQueues {
 		cqNames = append(cqNames, cqName)
 	}
 	sort.Strings(cqNames)
@@ -1167,22 +1630,22 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 	needDRA := false
 	for _, cqName := range cqNames {
 		resSet := make(map[string]struct{})
-		for _, group := range clusterQueueGroups[cqName] {
-			if len(group.coveredResources) > 0 {
+		for _, group := range clusterQueues[cqName].Spec.ResourceGroups {
+			if len(group.CoveredResources) > 0 {
 				cqDeclaresResources[cqName] = true
 			}
-			for _, res := range group.coveredResources {
+			for _, res := range group.CoveredResources {
 				if isObservedGPUResource(res) {
 					resSet[res] = struct{}{}
 				}
 			}
-			for _, fq := range group.flavors {
-				if len(fq.resources) > 0 {
+			for _, fq := range group.Flavors {
+				if len(fq.Resources) > 0 {
 					cqDeclaresResources[cqName] = true
 				}
-				for res := range fq.resources {
-					if isObservedGPUResource(res) {
-						resSet[res] = struct{}{}
+				for _, res := range fq.Resources {
+					if isObservedGPUResource(res.Name) {
+						resSet[res.Name] = struct{}{}
 					}
 				}
 			}
@@ -1226,8 +1689,8 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 			}
 			continue
 		}
-		groups := clusterQueueGroups[cqName]
-		hasCohort := clusterQueueCohorts[cqName]
+		cq := clusterQueues[cqName]
+		groups := cq.Spec.ResourceGroups
 		for _, resourceName := range gpuResources {
 			requestedResources := []string{resourceName}
 			available := make(map[string]struct{})
@@ -1245,21 +1708,25 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 				return state
 			}
 			for groupIdx, group := range groups {
-				for _, fq := range group.flavors {
-					if !flavorCoversGPUResource(fq, group.coveredResources, resourceName, hasCohort, requiredGPUs) {
+				for _, fq := range group.Flavors {
+					if !cq.FlavorCanAdmitResource(group, fq, resourceName, requiredGPUs) {
 						continue
 					}
-					fLabels := flavorNodeLabels[fq.name]
+					fLabels := flavorNodeLabels[fq.Name]
 					if !labelMapsCompatible(fLabels, workloadProfile.NodeSelector) {
 						continue
 					}
-					flavorHasNode := false
+					combined := mergeLabelMaps(fLabels, workloadProfile.NodeSelector)
+					flavorHasGPUNode := false
 					for i := range nodes.Items {
 						node := &nodes.Items[i]
-						if !nodeMatchesExactLabels(node.Labels, fLabels) || !nodeMatchesExactLabels(node.Labels, workloadProfile.NodeSelector) {
+						if !nodeMatchesExactLabels(node.Labels, combined) {
 							continue
 						}
-						flavorHasNode = true
+						if !isGPUNode(node, draNodes) {
+							continue
+						}
+						flavorHasGPUNode = true
 						if !capacityNodeEligible(node) {
 							continue
 						}
@@ -1268,23 +1735,15 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 						}) {
 							continue
 						}
-						if resourceName == draGPUResourceName {
-							if draNodes[node.Name] < requiredGPUs {
-								continue
-							}
-						} else {
-							qty := node.Status.Allocatable[corev1.ResourceName(resourceName)]
-							if qty.Cmp(requiredQty) < 0 {
-								continue
-							}
+						if nodeResourceGPUs(node, resourceName, draNodes) < requiredGPUs {
+							continue
 						}
 						if gpuClass, ok := node.Labels[labelkeys.LabelGPUClass]; ok && gpuClass != "" {
 							available[gpuClass] = struct{}{}
-							ensureFlavorCap(fq.name).classes[gpuClass] = struct{}{}
+							ensureFlavorCap(fq.Name).classes[gpuClass] = struct{}{}
 						}
 					}
-					if !flavorHasNode {
-						combined := mergeLabelMaps(fLabels, workloadProfile.NodeSelector)
+					if !flavorHasGPUNode {
 						if shapeGPUs, known := configuredNodeGPUCapacity(combined, labelRules, resourceName); known && shapeGPUs < requiredGPUs {
 							continue
 						}
@@ -1294,11 +1753,34 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 							if gpuClass, ok := combined[labelkeys.LabelGPUClass]; ok {
 								if gpuClass != "" {
 									available[gpuClass] = struct{}{}
-									ensureFlavorCap(fq.name).classes[gpuClass] = struct{}{}
+									ensureFlavorCap(fq.Name).classes[gpuClass] = struct{}{}
 								}
 							} else {
-								ensureFlavorCap(fq.name).unobserved = true
+								ensureFlavorCap(fq.Name).unobserved = true
 							}
+						}
+						continue
+					}
+					for _, pool := range compatibleConfiguredGPUPools(combined, labelRules, resourceName) {
+						if pool.capacityKnown && pool.gpuCapacity < requiredGPUs {
+							continue
+						}
+						if configuredPoolHasMatchingNode(pool, combined, nodes.Items, resourceName, draNodes) {
+							continue
+						}
+						poolLabels := mergeLabelMaps(combined, mergeLabelMaps(pool.matchLabels, pool.assignedLabels))
+						if !matchesRequiredOtherResourceGroups(groups, groupIdx, requestedResources, flavorNodeLabels, func(otherFlavorLabels map[string]string) bool {
+							return labelMapsCompatible(poolLabels, otherFlavorLabels)
+						}) {
+							continue
+						}
+						if gpuClass, ok := poolLabels[labelkeys.LabelGPUClass]; ok {
+							if gpuClass != "" {
+								available[gpuClass] = struct{}{}
+								ensureFlavorCap(fq.Name).classes[gpuClass] = struct{}{}
+							}
+						} else {
+							ensureFlavorCap(fq.Name).unobserved = true
 						}
 					}
 				}
@@ -1332,82 +1814,6 @@ func (r *TauClusterReconciler) observeGPUClassCapabilities(
 		return nil, nil
 	}
 	return capabilities, nil
-}
-
-func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clusterQueueResourceGroup, error) {
-	resourceGroups, found, err := unstructured.NestedSlice(clusterQueue.Object, "spec", "resourceGroups")
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, nil
-	}
-	groups := make([]clusterQueueResourceGroup, 0, len(resourceGroups))
-	for groupIndex, rawGroup := range resourceGroups {
-		group, ok := rawGroup.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("spec.resourceGroups[%d] must be an object", groupIndex)
-		}
-		coveredResources, _, err := unstructured.NestedStringSlice(group, "coveredResources")
-		if err != nil {
-			return nil, err
-		}
-		parsed := clusterQueueResourceGroup{coveredResources: coveredResources}
-		rawFlavors, found, err := unstructured.NestedSlice(group, "flavors")
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			groups = append(groups, parsed)
-			continue
-		}
-		for flavorIndex, rawFlavor := range rawFlavors {
-			flavor, ok := rawFlavor.(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d] must be an object", groupIndex, flavorIndex)
-			}
-			name, found, err := unstructured.NestedString(flavor, "name")
-			if err != nil {
-				return nil, err
-			}
-			if !found || strings.TrimSpace(name) == "" {
-				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d].name is required", groupIndex, flavorIndex)
-			}
-			fq := clusterQueueFlavorQuota{name: strings.TrimSpace(name)}
-			if rawResources, found, err := unstructured.NestedSlice(flavor, "resources"); err == nil && found && len(rawResources) > 0 {
-				fq.resources = make(map[string]flavorResourceQuota, len(rawResources))
-				for _, rawRes := range rawResources {
-					resMap, ok := rawRes.(map[string]any)
-					if !ok {
-						continue
-					}
-					resName, _, _ := unstructured.NestedString(resMap, "name")
-					resName = strings.TrimSpace(resName)
-					if resName == "" {
-						continue
-					}
-					var rq flavorResourceQuota
-					if rawNominal, ok := resMap["nominalQuota"]; ok {
-						if q, ok := parseUnstructuredQuantity(rawNominal); ok {
-							rq.nominal = q
-						}
-					}
-					if rawBorrowing, ok := resMap["borrowingLimit"]; ok && rawBorrowing != nil {
-						if q, ok := parseUnstructuredQuantity(rawBorrowing); ok {
-							rq.borrowing = &q
-						} else if s, isStr := rawBorrowing.(string); !isStr || strings.TrimSpace(s) != "" {
-							zero := resource.Quantity{}
-							rq.borrowing = &zero
-						}
-					}
-					fq.resources[resName] = rq
-				}
-			}
-			parsed.flavors = append(parsed.flavors, fq)
-		}
-		groups = append(groups, parsed)
-	}
-	return groups, nil
 }
 
 func clusterQueueAdmissionCheckNames(clusterQueue *unstructured.Unstructured) ([]string, error) {
