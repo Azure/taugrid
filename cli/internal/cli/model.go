@@ -786,16 +786,18 @@ func rebuildModelRegistryRecordWithDeps(
 	}
 	artifactsRaw, artifactsPath, err := fetchArtifacts(ctx, run, pvcName)
 	if err != nil {
-		if modelOverride == "" && !strings.Contains(run, "/") && isArtifactIndexNotFound(err) {
+		if modelOverride == "" && canFallbackToLegacyModelRecord(run, artifactsPath, err) {
 			raw, modelErr := readFile(ctx, run, pvcName, storage.DurableFinetuneModelFile(run))
 			if modelErr == nil {
 				record, parseErr := parseModelRegistryRecord(raw)
 				if parseErr != nil {
 					return modelRegistryRecord{}, fmt.Errorf("existing model.json for %s is corrupt: %w", run, parseErr)
 				}
-				return record, nil
-			}
-			if !isPVCNotFound(modelErr) {
+				if modelRecordMatchesArtifacts(record, run, storage.DurableFinetuneArtifactsFile(run)) {
+					return record, nil
+				}
+				return modelRegistryRecord{}, err
+			} else if !isPVCNotFound(modelErr) {
 				return modelRegistryRecord{}, modelErr
 			}
 		}
@@ -817,16 +819,16 @@ func rebuildModelRegistryRecordWithDeps(
 	}
 	artifactsDir := path.Dir(artifactsPath)
 	if modelOverride == "" {
-		modelFilePath := path.Join(artifactsDir, storage.FinetuneModelFile)
-		raw, modelErr := readFile(ctx, recordRun, pvcName, modelFilePath)
+		raw, modelErr := readFile(ctx, recordRun, pvcName, storage.DurableFinetuneModelFile(recordRun))
 		if modelErr == nil {
 			record, parseErr := parseModelRegistryRecord(raw)
 			if parseErr != nil {
 				return modelRegistryRecord{}, fmt.Errorf("existing model.json for %s is corrupt: %w", run, parseErr)
 			}
-			return record, nil
-		}
-		if !isPVCNotFound(modelErr) {
+			if modelRecordMatchesArtifacts(record, recordRun, artifactsPath) {
+				return record, nil
+			}
+		} else if !isPVCNotFound(modelErr) {
 			return modelRegistryRecord{}, modelErr
 		}
 	}
@@ -874,16 +876,54 @@ func rebuildModelRegistryRecordWithDeps(
 	return record, nil
 }
 
+func canFallbackToLegacyModelRecord(run, artifactsPath string, err error) bool {
+	if strings.Contains(run, "/") || !isArtifactIndexNotFound(err) {
+		return false
+	}
+	artifactsPath = strings.TrimSpace(artifactsPath)
+	if artifactsPath == "" {
+		return true
+	}
+	return path.Clean(artifactsPath) == path.Clean(storage.DurableFinetuneArtifactsFile(run))
+}
+
+func modelRecordMatchesArtifacts(record modelRegistryRecord, recordRun, artifactsPath string) bool {
+	if record.Run != recordRun {
+		return false
+	}
+	indexPath := strings.TrimSpace(record.ArtifactsIndex)
+	if indexPath != "" {
+		return path.Clean(indexPath) == path.Clean(artifactsPath)
+	}
+	return path.Clean(artifactsPath) == path.Clean(storage.DurableFinetuneArtifactsFile(recordRun))
+}
+
 func writeModelRegistryRecord(ctx context.Context, kubeContext, namespace, pvcName string, record modelRegistryRecord) error {
+	return writeModelRegistryRecordWithDeps(
+		ctx,
+		pvcName,
+		record,
+		func(ctx context.Context, runName, pvc, filePath string, data []byte) error {
+			return writePVCFile(ctx, kubeContext, namespace, runName, pvc, filePath, data)
+		},
+	)
+}
+
+func writeModelRegistryRecordWithDeps(
+	ctx context.Context,
+	pvcName string,
+	record modelRegistryRecord,
+	writeFile func(context.Context, string, string, string, []byte) error,
+) error {
 	raw, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-	if err := writePVCFile(ctx, kubeContext, namespace, record.Run, pvcName, storage.DurableFinetuneModelFile(record.Run), raw); err != nil {
+	if err := writeFile(ctx, record.Run, pvcName, storage.DurableFinetuneModelFile(record.Run), raw); err != nil {
 		return err
 	}
-	return writePVCFile(ctx, kubeContext, namespace, record.Model+"-"+record.Run, pvcName, storage.ModelRegistryRunFile(record.Model, record.Run), raw)
+	return writeFile(ctx, record.Model+"-"+record.Run, pvcName, storage.ModelRegistryRunFile(record.Model, record.Run), raw)
 }
 
 func numericMetricsFromJSON(raw []byte) map[string]float64 {
