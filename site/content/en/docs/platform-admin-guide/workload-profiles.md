@@ -130,8 +130,17 @@ A profile can declare a node-local NVMe scratch volume with `hotVolume`:
 `local_nvme_enabled = true` to install one on the GPU pool as `local`; see the
 [Terraform README](https://github.com/Azure/taugrid/tree/main/terraform/aks#local-nvme-for-hot-volumes).
 Because the StorageClass uses
-`volumeBindingMode: WaitForFirstConsumer`, kube-scheduler places each pod on a
-node with enough free local capacity. Kueue doesn't account for hot storage.
+`volumeBindingMode: WaitForFirstConsumer`, kube-scheduler binds each claim on
+the node it picks for the pod, and it picks only a node with enough free local
+capacity. Kueue doesn't account for hot storage. With Topology Aware
+Scheduling, Kueue pins each pod to one node through a `kubernetes.io/hostname`
+node selector, so kube-scheduler can't move the pod to another node. If the
+pinned node doesn't have room, the pod stays Pending with
+`did not have enough free storage`, even when another node in the flavor has
+room. `tau run status` reports that case under Pod scheduling. To avoid it,
+map each hot flavor to nodes with the same disk size, and keep a run's
+`hot_size` small enough to fit on every node in the flavor next to the other
+hot claims that node holds.
 Both sizes are Kubernetes quantities, and `defaultSize` can't exceed `maxSize`.
 The controller publishes sizes in canonical form, so `1024Gi` appears as `1Ti`.
 Choose `maxSize` so it fits: it must not exceed a node's usable NVMe divided

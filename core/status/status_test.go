@@ -1996,3 +1996,51 @@ func TestRender_AdmittedWorkloadOmitsMessageLine(t *testing.T) {
 		t.Errorf("admitted workload should not render a message line, got:\n%s", out)
 	}
 }
+
+func TestPodSchedulingPhaseExplainsInsufficientNodeStorage(t *testing.T) {
+	message := "0/4 nodes are available: 1 node(s) did not have enough free storage, 3 node(s) didn't match Pod's node affinity/selector."
+	tests := []struct {
+		name string
+		snap Snapshot
+	}{
+		{
+			name: "pod condition",
+			snap: Snapshot{Pods: []Pod{{
+				Name:  "train-0",
+				Phase: "Pending",
+				Conditions: []Condition{{
+					Type: "PodScheduled", Status: "False", Reason: "Unschedulable", Message: message,
+				}},
+			}}},
+		},
+		{
+			name: "scheduling event",
+			snap: Snapshot{
+				Pods:   []Pod{{Name: "train-0", Phase: "Pending"}},
+				Events: []Event{{InvolvedKind: "Pod", InvolvedName: "train-0", Reason: "FailedScheduling", Message: message}},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			phase := podSchedulingPhase(test.snap)
+			if phase.Status != PhaseWarning ||
+				!strings.Contains(phase.Detail, "doesn't fit the free storage") ||
+				!strings.Contains(phase.Hint, "storage.hot_size") {
+				t.Fatalf("podSchedulingPhase() = %#v, want a storage warning", phase)
+			}
+		})
+	}
+
+	phase := podSchedulingPhase(Snapshot{Pods: []Pod{{
+		Name:  "train-0",
+		Phase: "Pending",
+		Conditions: []Condition{{
+			Type: "PodScheduled", Status: "False", Reason: "Unschedulable",
+			Message: "0/4 nodes are available: 4 Insufficient nvidia.com/gpu.",
+		}},
+	}}})
+	if strings.Contains(phase.Detail, "free storage") || strings.Contains(phase.Hint, "hot_size") {
+		t.Fatalf("podSchedulingPhase() = %#v, want no storage warning", phase)
+	}
+}
