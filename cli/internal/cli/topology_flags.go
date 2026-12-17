@@ -489,13 +489,23 @@ func collectRenderedPodConstraints(value any, out *renderedPodConstraints) {
 }
 
 func renderedCPUPodSet(template map[string]any, replicas int) (queueresolve.CPUPodSet, bool) {
+	return renderedCPUPodSetWithEmpty(template, replicas, false)
+}
+
+func renderedCPUPodSetWithEmpty(template map[string]any, replicas int, allowEmptyRequests bool) (queueresolve.CPUPodSet, bool) {
 	spec, ok := template["spec"].(map[string]any)
 	if !ok {
 		return queueresolve.CPUPodSet{}, false
 	}
+	if replicas <= 0 {
+		replicas = 1
+	}
 	requests := collectRenderedDirectPodRequests(spec)
 	if len(requests) == 0 {
-		return queueresolve.CPUPodSet{}, false
+		if !allowEmptyRequests || len(renderedContainerList(spec["containers"])) == 0 {
+			return queueresolve.CPUPodSet{}, false
+		}
+		requests = nil
 	}
 	if replicas > 1 {
 		for name, q := range requests {
@@ -504,6 +514,7 @@ func renderedCPUPodSet(template map[string]any, replicas int) (queueresolve.CPUP
 	}
 	return queueresolve.CPUPodSet{
 		Requests:        requests,
+		PodCount:        replicas,
 		NodeSelector:    renderedNodeSelector(spec["nodeSelector"]),
 		Tolerations:     renderedTolerations(spec["tolerations"]),
 		TopologyRequest: renderedMetadataRequestsTopology(template),
@@ -679,11 +690,18 @@ func collectRenderedRayJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSe
 	spec, _ := obj["spec"].(map[string]any)
 	cluster, _ := spec["rayClusterSpec"].(map[string]any)
 	var out []queueresolve.CPUPodSet
+	hasRequests := false
+	appendTemplate := func(template map[string]any, replicas int) {
+		if podSet, ok := renderedCPUPodSetWithEmpty(template, replicas, true); ok {
+			if len(podSet.Requests) > 0 {
+				hasRequests = true
+			}
+			out = append(out, podSet)
+		}
+	}
 	if head, ok := cluster["headGroupSpec"].(map[string]any); ok {
 		if template, ok := head["template"].(map[string]any); ok {
-			if podSet, ok := renderedCPUPodSet(template, 1); ok {
-				out = append(out, podSet)
-			}
+			appendTemplate(template, 1)
 		}
 	}
 	if groups, ok := cluster["workerGroupSpecs"].([]any); ok {
@@ -694,16 +712,15 @@ func collectRenderedRayJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSe
 				replicas = 1
 			}
 			if template, ok := group["template"].(map[string]any); ok {
-				if podSet, ok := renderedCPUPodSet(template, replicas); ok {
-					out = append(out, podSet)
-				}
+				appendTemplate(template, replicas)
 			}
 		}
 	}
 	if submitter, ok := spec["submitterPodTemplate"].(map[string]any); ok {
-		if podSet, ok := renderedCPUPodSet(submitter, 1); ok {
-			out = append(out, podSet)
-		}
+		appendTemplate(submitter, 1)
+	}
+	if !hasRequests {
+		return nil
 	}
 	return out
 }
