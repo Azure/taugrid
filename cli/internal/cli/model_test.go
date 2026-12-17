@@ -5,6 +5,8 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -189,5 +191,96 @@ func TestHelperPodPayloadArgSizeGuard(t *testing.T) {
 	}
 	if _, err := helperPodPayloadArg(make([]byte, maxHelperPodScriptArgPayload)); err == nil {
 		t.Fatal("expected oversized helper pod payload to fail")
+	}
+}
+
+func TestRebuildModelRegistryRecordGeneratedRuns(t *testing.T) {
+	const (
+		run  = "puffer5-breakout-a1b2c3"
+		gen1 = "20261217t100000z-0123456789abcdef01234567"
+		gen2 = "20261217t110000z-fedcba9876543210fedcba98"
+	)
+	indexPayload := func(gen string) []byte {
+		return []byte(fmt.Sprintf(`{"schema_version":1,"run":%q,"namespace":"research","resource_name":%q,"created_at":"2026-12-17T12:00:00Z","artifacts":[{"name":"checkpoint","manifest_path":"last.safetensors","durable_path":"/data/checkpoints/finetunes/%s/%s/artifacts/last.safetensors","status":"ready","file_count":1}]}`, run, run, run, gen))
+	}
+	notFound := func(p string) error { return fmt.Errorf("result artifact not found at %s on PVC blob-training", p) }
+
+	for _, tc := range []struct {
+		name          string
+		runRef        string
+		modelOverride string
+		entries       []string
+		files         map[string][]byte
+		wantIndex     string
+		wantDurable   string
+		wantEvalLoss  float64
+		wantErr       string
+	}{
+		{
+			name: "single generated run uses generation-scoped metrics", runRef: run, modelOverride: "my-model",
+			entries: []string{gen1 + "/artifacts.json"},
+			files: map[string][]byte{
+				"/data/checkpoints/finetunes/" + run + "/" + gen1 + "/artifacts.json": indexPayload(gen1),
+				"/data/checkpoints/finetunes/" + run + "/" + gen1 + "/metrics.json":   []byte(`{"eval":{"loss":0.25}}`),
+				"/data/checkpoints/finetunes/" + run + "/metrics.json":                []byte(`{"eval":{"loss":9.99}}`),
+			},
+			wantIndex:    "/data/checkpoints/finetunes/" + run + "/" + gen1 + "/artifacts.json",
+			wantDurable:  "/data/checkpoints/finetunes/" + run + "/" + gen1 + "/artifacts/last.safetensors",
+			wantEvalLoss: 0.25,
+		},
+		{
+			name: "multiple generations rejected even with stale model.json", runRef: run,
+			entries: []string{gen1 + "/artifacts.json", gen2 + "/artifacts.json"},
+			files:   map[string][]byte{"/data/checkpoints/finetunes/" + run + "/model.json": []byte(`{"schema_version":1,"model":"stale","run":"` + run + `"}`)},
+			wantErr: "ambiguous",
+		},
+		{
+			name: "explicit run/generation preserves canonical run name", runRef: run + "/" + gen2, modelOverride: "my-model",
+			files:     map[string][]byte{"/data/checkpoints/finetunes/" + run + "/" + gen2 + "/artifacts.json": indexPayload(gen2)},
+			wantIndex: "/data/checkpoints/finetunes/" + run + "/" + gen2 + "/artifacts.json",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readPVC := func(_ context.Context, p string) ([]byte, error) {
+				if raw, ok := tc.files[p]; ok {
+					return raw, nil
+				}
+				return nil, notFound(p)
+			}
+			rec, err := rebuildModelRegistryRecordWithDeps(
+				context.Background(), "blob-training", tc.runRef, tc.modelOverride,
+				func(ctx context.Context, rn, pvc string) ([]byte, string, error) {
+					return resolveManagedWorkflowArtifactsWithDeps(ctx, rn, pvc, nil,
+						func(context.Context, string) ([]string, error) { return tc.entries, nil }, readPVC)
+				},
+				func(ctx context.Context, _, _, p string) ([]byte, error) { return readPVC(ctx, p) },
+				func(_ context.Context, _, _ string, candidates []string) ([]byte, string, error) {
+					for _, c := range candidates {
+						if raw, ok := tc.files[c]; ok {
+							return raw, c, nil
+						}
+					}
+					return nil, "", notFound(strings.Join(candidates, ", "))
+				},
+			)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if rec.Run != run || rec.ArtifactsIndex != tc.wantIndex {
+				t.Fatalf("record = (run=%q, index=%q), want (%q, %q)", rec.Run, rec.ArtifactsIndex, run, tc.wantIndex)
+			}
+			if tc.wantDurable != "" && (len(rec.Artifacts) != 1 || rec.Artifacts[0].DurablePath != tc.wantDurable) {
+				t.Fatalf("Artifacts = %+v, want %q", rec.Artifacts, tc.wantDurable)
+			}
+			if tc.wantEvalLoss != 0 && rec.Metrics["eval.loss"] != tc.wantEvalLoss {
+				t.Fatalf("Metrics = %+v, want eval.loss=%v", rec.Metrics, tc.wantEvalLoss)
+			}
+		})
 	}
 }

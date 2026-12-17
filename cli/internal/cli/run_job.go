@@ -6,6 +6,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -830,12 +831,89 @@ func buildRunJobProfileAnnotations(outputDir, pvc string, profileOptions jobrend
 	return annotations
 }
 
-func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
-	type mountedPVC struct {
-		path     string
-		pvc      string
-		readOnly bool
+type mountedPVC struct {
+	path     string
+	pvc      string
+	readOnly bool
+}
+
+func parseRecordedMountedPVCs(raw string) ([]mountedPVC, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
 	}
+	var recorded []experiment.StorageMount
+	if err := json.Unmarshal([]byte(raw), &recorded); err != nil {
+		return nil, err
+	}
+	mounted := make([]mountedPVC, 0, len(recorded))
+	for _, m := range recorded {
+		if !strings.EqualFold(strings.TrimSpace(m.Source), "pvc") {
+			continue
+		}
+		pvc := strings.TrimSpace(m.SourceRef)
+		mountPath := strings.TrimSpace(m.Path)
+		if pvc == "" || mountPath == "" {
+			continue
+		}
+		mounted = append(mounted, mountedPVC{
+			path:     mountPath,
+			pvc:      pvc,
+			readOnly: m.ReadOnly,
+		})
+	}
+	return mounted, nil
+}
+
+func relativePathUnderMount(targetPath, mountPath string) (string, bool) {
+	cleanTarget := path.Clean(targetPath)
+	cleanMount := path.Clean(mountPath)
+	if !path.IsAbs(cleanTarget) || !path.IsAbs(cleanMount) {
+		return "", false
+	}
+	if cleanTarget == cleanMount {
+		return ".", true
+	}
+	if cleanMount == "/" {
+		return strings.TrimPrefix(cleanTarget, "/"), true
+	}
+	if strings.HasPrefix(cleanTarget, cleanMount+"/") {
+		return strings.TrimPrefix(cleanTarget, cleanMount+"/"), true
+	}
+	return "", false
+}
+
+func translatePathToHelperMount(targetPath, mountPath string) (string, bool) {
+	rel, ok := relativePathUnderMount(targetPath, mountPath)
+	if !ok {
+		return "", false
+	}
+	if rel == "." {
+		return storage.DurableRoot, true
+	}
+	return path.Join(storage.DurableRoot, rel), true
+}
+
+func matchLongestPVCMount(targetPath string, mounted []mountedPVC) (mountedPVC, bool) {
+	cleanTarget := path.Clean(targetPath)
+	bestIdx := -1
+	bestLen := -1
+	for i, mount := range mounted {
+		base := path.Clean(mount.path)
+		if _, ok := relativePathUnderMount(cleanTarget, base); ok {
+			if len(base) > bestLen {
+				bestIdx = i
+				bestLen = len(base)
+			}
+		}
+	}
+	if bestIdx < 0 {
+		return mountedPVC{}, false
+	}
+	return mounted[bestIdx], true
+}
+
+func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
 	var mounted []mountedPVC
 	if pvcMount != "" {
 		mounted = append(mounted, mountedPVC{path: storage.DurableRoot, pvc: pvcMount})

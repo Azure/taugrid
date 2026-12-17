@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactindex"
 	"github.com/Azure/taugrid/cli/internal/resume"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
@@ -603,6 +604,23 @@ func runResumeCommand(
 		return fmt.Errorf("resolving run target: %w", err)
 	}
 	return hooks.execute(cmd, target, captureCommand, targetOptions.experiment)
+}
+
+func recordedCheckpointRunDir(annotations map[string]string) string {
+	recorded := strings.TrimSpace(annotations[workloadmeta.AnnotationCheckpointDir])
+	if recorded == "" {
+		return ""
+	}
+	clean := path.Clean(recorded)
+	prefix := storage.DurableCheckpointsDir + "/finetunes/"
+	if !strings.HasPrefix(clean, prefix) {
+		return ""
+	}
+	rel := strings.TrimPrefix(clean, prefix)
+	if err := artifactindex.ValidateRunDir(rel); err != nil {
+		return ""
+	}
+	return rel
 }
 
 func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unresolvedRunOptions, name string) error {
