@@ -53,24 +53,64 @@ readonly MODULE_FILES=(
   "tests/e2e/go.mod"
 )
 
+check_go_mod() {
+  local mod_file="$1"
+  local relative_path="$2"
+  local raw_line line
+  local go_count=0
+  local tc_count=0
+  local mod_spec mod_version tc_value tc_version
+
+  while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+    line="${raw_line%$'\r'}"
+    line="${line%%//*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "${line}" ]] || continue
+
+    if [[ "${line}" =~ ^go([[:space:]]|$) ]]; then
+      go_count=$((go_count + 1))
+      if ((go_count > 1)); then
+        fail "${relative_path} contains multiple 'go' directives"
+      fi
+      if [[ "${line}" =~ ^go[[:space:]]+(([0-9]+\.[0-9]+(\.[0-9]+)?)((alpha|beta|rc)[0-9]+)?)$ ]]; then
+        mod_spec="${BASH_REMATCH[1]}"
+        mod_version="${BASH_REMATCH[2]}"
+        version_lte "${mod_version}" "${TOOLCHAIN_VERSION}" ||
+          fail "${relative_path} requires Go ${mod_spec}, which exceeds .go-version (${TOOLCHAIN_VERSION})"
+      else
+        fail "${relative_path} has an invalid 'go' directive: '${line}'"
+      fi
+    elif [[ "${line}" =~ ^toolchain([[:space:]]|$) ]]; then
+      tc_count=$((tc_count + 1))
+      if ((tc_count > 1)); then
+        fail "${relative_path} contains multiple 'toolchain' directives"
+      fi
+      if [[ "${line}" =~ ^toolchain[[:space:]]+([^[:space:]]+)$ ]]; then
+        tc_value="${BASH_REMATCH[1]}"
+        if [[ "${tc_value}" == "default" ]]; then
+          continue
+        fi
+        if [[ "${tc_value}" =~ ^go([0-9]+\.[0-9]+(\.[0-9]+)?)((alpha|beta|rc)[0-9]+)?(-[^[:space:]]+)?$ ]]; then
+          tc_version="${BASH_REMATCH[1]}"
+          version_lte "${tc_version}" "${TOOLCHAIN_VERSION}" ||
+            fail "${relative_path} pins toolchain ${tc_value}, which exceeds .go-version (${TOOLCHAIN_VERSION})"
+        else
+          fail "${relative_path} has an invalid 'toolchain' directive: '${line}'"
+        fi
+      else
+        fail "${relative_path} has an invalid 'toolchain' directive: '${line}'"
+      fi
+    fi
+  done <"${mod_file}"
+
+  ((go_count == 1)) || fail "${relative_path} is missing a valid 'go X.Y[.Z]' directive"
+}
+
 for relative_path in "${MODULE_FILES[@]}"; do
   mod_file="${REPO_ROOT}/${relative_path}"
   [[ -f "${mod_file}" ]] || fail "missing ${relative_path}"
-
-  mod_line="$(grep -E '^go[[:space:]]+[0-9]+\.[0-9]+(\.[0-9]+)?[[:space:]]*$' "${mod_file}" | head -n 1 || true)"
-  [[ -n "${mod_line}" ]] || fail "${relative_path} is missing a valid 'go X.Y[.Z]' directive"
-
-  mod_version="$(awk '{print $2}' <<<"${mod_line}" | tr -d '\r')"
-  version_lte "${mod_version}" "${TOOLCHAIN_VERSION}" ||
-    fail "${relative_path} requires Go ${mod_version}, which exceeds .go-version (${TOOLCHAIN_VERSION})"
-
-  tc_line="$(grep -E '^toolchain[[:space:]]+go[0-9]+\.[0-9]+(\.[0-9]+)?[[:space:]]*$' "${mod_file}" | head -n 1 || true)"
-  if [[ -n "${tc_line}" ]]; then
-    tc_version="$(awk '{print $2}' <<<"${tc_line}" | tr -d '\r')"
-    tc_version="${tc_version#go}"
-    version_lte "${tc_version}" "${TOOLCHAIN_VERSION}" ||
-      fail "${relative_path} pins toolchain go${tc_version}, which exceeds .go-version (${TOOLCHAIN_VERSION})"
-  fi
+  check_go_mod "${mod_file}" "${relative_path}"
 done
 
 readonly TOOLCHAIN_PIN_FILES=(

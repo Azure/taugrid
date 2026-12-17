@@ -72,42 +72,114 @@ make_fixture() {
   done
 }
 
+assert_fails() {
+  local dir="$1"
+  local expected_msg="$2"
+  local desc="$3"
+  local output
+  if output="$(bash "${SCRIPT}" "${dir}" 2>&1)"; then
+    echo "expected failure (${desc}), but script succeeded" >&2
+    exit 1
+  fi
+  if [[ "${output}" != *"${expected_msg}"* ]]; then
+    echo "expected failure output for '${desc}' to contain '${expected_msg}', got: ${output}" >&2
+    exit 1
+  fi
+}
+
 # 1. Real repository passes.
 bash "${SCRIPT}" "${REPO_ROOT}" >/dev/null
 
-# 2. Mixed module versions <= .go-version pass (including 2-part and 1.27.4 / 1.27.5).
+# 2. Mixed module versions <= .go-version pass (including 2-part, trailing comments, custom suffixes, and toolchain default).
 fx="${TMP_DIR}/mixed-ok"
 make_fixture "${fx}" "1.27.5" "1.27.2"
-printf 'module example.com/test\n\ngo 1.27.4\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
-printf 'module example.com/test\n\ngo 1.27.5\n' >"${fx}/cli/go.mod"
-printf 'module example.com/test\n\ngo 1.27\n' >"${fx}/site/go.mod"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain default\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+printf 'module example.com/test\n\ngo 1.27.5 // matches repo toolchain\ntoolchain go1.27.5 // compiler selection\n' >"${fx}/cli/go.mod"
+printf 'module example.com/test\n\ngo 1.27\ntoolchain go1.27.5-custom\n' >"${fx}/site/go.mod"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain default // use local toolchain\n' >"${fx}/portal/go.mod"
+printf 'module example.com/test\n\ngo 1.27.4\n// toolchain go1.27.6\n' >"${fx}/core/go.mod"
 bash "${SCRIPT}" "${fx}" >/dev/null
 
 # 3. Module go directive exceeding .go-version fails.
 fx="${TMP_DIR}/mod-too-high"
 make_fixture "${fx}" "1.27.5" "1.27.2"
 printf 'module example.com/test\n\ngo 1.27.6\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
-if bash "${SCRIPT}" "${fx}" >/dev/null 2>&1; then
-  echo "expected failure when module go version exceeds .go-version" >&2
-  exit 1
-fi
+assert_fails "${fx}" "requires Go 1.27.6, which exceeds .go-version (1.27.5)" \
+  "module go version exceeds .go-version"
 
-# 4. Module toolchain directive exceeding .go-version fails.
+# 4. Module go directive with trailing comment exceeding .go-version fails.
+fx="${TMP_DIR}/mod-too-high-comment"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.6 // trailing comment\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "requires Go 1.27.6, which exceeds .go-version (1.27.5)" \
+  "module go version with trailing comment exceeds .go-version"
+
+# 5. Module toolchain directive exceeding .go-version fails.
 fx="${TMP_DIR}/tc-too-high"
 make_fixture "${fx}" "1.27.5" "1.27.2"
 printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.6\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
-if bash "${SCRIPT}" "${fx}" >/dev/null 2>&1; then
-  echo "expected failure when module toolchain directive exceeds .go-version" >&2
-  exit 1
-fi
+assert_fails "${fx}" "pins toolchain go1.27.6, which exceeds .go-version (1.27.5)" \
+  "module toolchain directive exceeds .go-version"
 
-# 5. Drifted Dockerfile fails.
+# 6. Module toolchain directive with trailing comment exceeding .go-version fails.
+fx="${TMP_DIR}/tc-too-high-comment"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.6 // compiler selection\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "pins toolchain go1.27.6, which exceeds .go-version (1.27.5)" \
+  "module toolchain directive with trailing comment exceeds .go-version"
+
+# 7. Module toolchain directive with no-space trailing comment exceeding .go-version fails.
+fx="${TMP_DIR}/tc-too-high-nospace-comment"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.6//compiler selection\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "pins toolchain go1.27.6, which exceeds .go-version (1.27.5)" \
+  "module toolchain directive with no-space trailing comment exceeds .go-version"
+
+# 8. Module toolchain directive with custom suffix exceeding .go-version fails.
+fx="${TMP_DIR}/tc-too-high-suffix"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.6-custom\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "pins toolchain go1.27.6-custom, which exceeds .go-version (1.27.5)" \
+  "module toolchain directive with custom suffix exceeds .go-version"
+
+# 9. Module toolchain directive with custom suffix and trailing comment exceeding .go-version fails.
+fx="${TMP_DIR}/tc-too-high-suffix-comment"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.6-custom // compiler selection\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "pins toolchain go1.27.6-custom, which exceeds .go-version (1.27.5)" \
+  "module toolchain directive with custom suffix and comment exceeds .go-version"
+
+# 10. Invalid toolchain directives fail rather than being ignored.
+fx="${TMP_DIR}/tc-invalid-name"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain local\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "invalid 'toolchain' directive" \
+  "invalid toolchain directive value"
+
+fx="${TMP_DIR}/tc-invalid-extra-arg"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain go1.27.5 extra\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "invalid 'toolchain' directive" \
+  "toolchain directive with extra argument"
+
+fx="${TMP_DIR}/tc-invalid-empty"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.4\ntoolchain\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "invalid 'toolchain' directive" \
+  "empty toolchain directive"
+
+# 11. Invalid go directive fails.
+fx="${TMP_DIR}/mod-invalid-extra-arg"
+make_fixture "${fx}" "1.27.5" "1.27.2"
+printf 'module example.com/test\n\ngo 1.27.5 extra\n' >"${fx}/monitoring/gpu-health-checker/go.mod"
+assert_fails "${fx}" "invalid 'go' directive" \
+  "go directive with extra argument"
+
+# 12. Drifted Dockerfile fails.
 fx="${TMP_DIR}/dockerfile-drift"
 make_fixture "${fx}" "1.27.5" "1.27.2"
 printf 'FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1-azurelinux3.0\n' >"${fx}/images/tau/Dockerfile"
-if bash "${SCRIPT}" "${fx}" >/dev/null 2>&1; then
-  echo "expected failure when Dockerfile drifts from .go-version" >&2
-  exit 1
-fi
+assert_fails "${fx}" "images/tau/Dockerfile does not pin Go 1.27.5" \
+  "Dockerfile drifts from .go-version"
 
 echo "check-go-toolchain-pins tests passed"
