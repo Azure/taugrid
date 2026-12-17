@@ -353,6 +353,9 @@ jobs:
             while IFS= read -r target; do
               name="$(jq -r '.name' <<<"${target}")"
               queue="matrix-${name}"
+              if [[ -n "${FLEX_NIGHTLY_MATRIX_QUEUE:-}" && "${FLEX_NIGHTLY_MATRIX_QUEUE}" != '$('*')' ]]; then
+                queue="${FLEX_NIGHTLY_MATRIX_QUEUE}"
+              fi
               cluster_queue="$(jq -r '.cluster_queue' <<<"${target}")"
               kubectl get localqueue "${queue}" -n "${namespace}" -o json |
                 jq -e --arg queue "${cluster_queue}" '.spec.clusterQueue == $queue' >/dev/null
@@ -384,6 +387,9 @@ jobs:
               selector="$(jq -r '.selector' <<<"${target_json}")"
               site="$(jq -r '.expected_site' <<<"${target_json}")"
               queue="matrix-${target}"
+              if [[ -n "${FLEX_NIGHTLY_MATRIX_QUEUE:-}" && "${FLEX_NIGHTLY_MATRIX_QUEUE}" != '$('*')' ]]; then
+                queue="${FLEX_NIGHTLY_MATRIX_QUEUE}"
+              fi
               status="$(jq -r '.status' <<<"${target_json}")"
 
               shape_available=false
@@ -518,6 +524,7 @@ jobs:
         env:
           PROFILE: ${{ parameters.profile }}
           FLEX_NIGHTLY_RDMA_NAMESPACE: ${{ parameters.rdmaNamespace }}
+          FLEX_NIGHTLY_MATRIX_QUEUE: $(FLEX_NIGHTLY_MATRIX_QUEUE)
           FLEX_NIGHTLY_WORKSPACE: ${{ parameters.workspace }}
           FLEX_NIGHTLY_A100_FLAVOR: ${{ parameters.a100Flavor }}
           FLEX_NIGHTLY_H200_FLAVOR: ${{ parameters.h200Flavor }}

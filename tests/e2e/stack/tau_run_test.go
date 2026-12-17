@@ -33,7 +33,7 @@ func submitFineWebTauRun(t *testing.T, tc *e2e.TestContext, name string, workers
 }
 
 func fineWebTauConfig(name string, workers, steps int, pvc string) map[string]any {
-	checkpoint := "/data/checkpoints/nightly/" + name
+	checkpoint := "/data/runs/nightly/" + name
 	interval := os.Getenv("FINEWEB_CHECKPOINT_INTERVAL")
 	if interval == "" {
 		interval = "1"
@@ -80,7 +80,7 @@ func TestFineWebTauConfig(t *testing.T) {
 	require.Equal(t, "Never", cfg["policy"].(map[string]any)["pod_preemption_policy"])
 	env := cfg["runtime"].(map[string]any)["env"].(map[string]string)
 	require.Equal(t, "1", env["FINEWEB_CHECKPOINT_INTERVAL"])
-	require.Equal(t, "/data/checkpoints/nightly/nightly-ib-42", env["FINEWEB_CHECKPOINT_DIR"])
+	require.Equal(t, "/data/runs/nightly/nightly-ib-42", env["FINEWEB_CHECKPOINT_DIR"])
 	require.NotContains(t, env, "NCCL_IB_DISABLE")
 	require.Equal(t, "checkpoint", cfg["storage"].(map[string]any)["data_pvc"])
 	t.Setenv("FINEWEB_CHECKPOINT_INTERVAL", "2")
@@ -117,7 +117,7 @@ func TestNativeTauFineWebRendering(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(rendered), "inject-ib-libs")
 	require.Contains(t, string(rendered), "claimName: checkpoint")
-	require.Contains(t, string(rendered), "/data/checkpoints/nightly/nightly-ib")
+	require.Contains(t, string(rendered), "/data/runs/nightly/nightly-ib")
 	require.Contains(t, string(rendered), "IPC_LOCK")
 	require.NotContains(t, string(rendered), "NCCL_IB_DISABLE")
 }
