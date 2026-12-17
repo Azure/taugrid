@@ -864,15 +864,20 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	if runtime.GOOS == "windows" {
 		t.Skip("test executes a POSIX shell script")
 	}
-	cmd := exec.Command(
-		"sh",
+	args := []string{
 		"-c",
 		pvcListHelperScript(recursive),
 		"helper",
 		dir,
 		"test-complete",
 		strconv.Itoa(settleSeconds),
-	)
+	}
+	var lockDir string
+	if recursive {
+		lockDir = t.TempDir()
+		args = append(args, filepath.Join(lockDir, "list.active"))
+	}
+	cmd := exec.Command("sh", args...)
 	if env != nil {
 		cmd.Env = env
 	}
@@ -880,7 +885,50 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if lockDir != "" {
+		entries, readErr := os.ReadDir(lockDir)
+		if readErr != nil {
+			t.Fatalf("read lock dir: %v", readErr)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("recursive list helper left files in lock dir: %v", entries)
+		}
+	}
 	return stdout.String(), stderr.String(), err
+}
+
+func TestPVCListHelperShallowRemainsLockFree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "model-a"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockDir := t.TempDir()
+	lockFile := filepath.Join(lockDir, "should-not-exist.active")
+
+	// Even if a 4th argument is passed, shallow listing must remain lock-free.
+	cmd := exec.Command(
+		"sh", "-c", pvcListHelperScript(false), "helper",
+		root, "test-complete", "0", lockFile,
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("shallow list helper failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	entries, err := decodePVCListLogs(root, "test-pvc", "test-complete", stdout.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(entries, "\n") != "model-a" {
+		t.Fatalf("entries = %q, want model-a", entries)
+	}
+	if lockEntries, err := os.ReadDir(lockDir); err != nil || len(lockEntries) != 0 {
+		t.Fatalf("shallow list helper touched lock dir: entries=%v err=%v", lockEntries, err)
+	}
 }
 
 type tarTestEntry struct {
@@ -1494,58 +1542,8 @@ func TestPVCStreamWatchdogKeepsActiveTransferAliveAndCleansUpIdle(t *testing.T) 
 	}
 }
 
-func TestStreamProgressHeartbeatUpdatesHelperLockFile(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test executes a POSIX shell script")
-	}
-	lockDir := t.TempDir()
-	lockFile := filepath.Join(lockDir, "stream.active")
-	observedPath := filepath.Join(lockDir, "observed-tokens")
-	srcFile := filepath.Join(lockDir, "checkpoint")
-	if err := os.WriteFile(srcFile, []byte("aaabbbccc"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wrap cat so the real pvcFileStreamHelperScript streams in delayed chunks while snapshotting lockFile.
-	realCat, err := exec.LookPath("cat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	binDir := t.TempDir()
-	fakeCat := filepath.Join(binDir, "cat")
-	catWrapper := `#!/bin/sh
-printf 'aaa'
-sleep 0.08 </dev/null
-"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
-printf 'bbb'
-sleep 0.08 </dev/null
-"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
-printf 'ccc'
-sleep 0.08 </dev/null
-"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
-`
-	if err := os.WriteFile(fakeCat, []byte(catWrapper), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	execCtx, cancelExec := context.WithCancel(context.Background())
-	defer cancelExec()
-	cmd := exec.CommandContext(execCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", srcFile, lockFile)
-	cmd.Env = append(
-		os.Environ(),
-		"PATH="+binDir+":"+os.Getenv("PATH"),
-		"TAU_TEST_REAL_CAT="+realCat,
-		"TAU_TEST_LOCK_FILE="+lockFile,
-		"TAU_TEST_OBSERVED="+observedPath,
-	)
-	var out bytes.Buffer
-	n, err := streamPVCFileCommandWithHeartbeat(cancelExec, cmd, srcFile, "test-pvc", &out, 20*time.Millisecond)
-	if err != nil {
-		t.Fatalf("streamPVCFileCommandWithHeartbeat: %v", err)
-	}
-	if n != 9 || out.String() != "aaabbbccc" {
-		t.Fatalf("streamed = (%d, %q), want (9, aaabbbccc)", n, out.String())
-	}
+func assertObservedHeartbeatAdvanced(t *testing.T, observedPath, lockDir string) {
+	t.Helper()
 	rawObserved, err := os.ReadFile(observedPath)
 	if err != nil {
 		t.Fatalf("read observed tokens: %v", err)
@@ -1571,9 +1569,202 @@ sleep 0.08 </dev/null
 	if maxSeq < 2 {
 		t.Fatalf("expected client progress heartbeat to advance sequence beyond 1, observed:\n%s", string(rawObserved))
 	}
-	if _, err := os.Lstat(lockFile); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("lock file was not cleaned up: err=%v", err)
+	entries, err := os.ReadDir(lockDir)
+	if err != nil {
+		t.Fatalf("read lock dir: %v", err)
 	}
+	if len(entries) != 0 {
+		t.Fatalf("helper left files in lock dir after exit: %v", entries)
+	}
+}
+
+func TestStreamProgressHeartbeatUpdatesHelperLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test executes a POSIX shell script")
+	}
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("file stream", func(t *testing.T) {
+		workDir := t.TempDir()
+		lockDir := t.TempDir()
+		lockFile := filepath.Join(lockDir, "stream.active")
+		observedPath := filepath.Join(workDir, "observed-tokens")
+		srcFile := filepath.Join(workDir, "checkpoint")
+		if err := os.WriteFile(srcFile, []byte("aaabbbccc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wrap cat so the real pvcFileStreamHelperScript streams in delayed chunks while snapshotting lockFile.
+		binDir := t.TempDir()
+		fakeCat := filepath.Join(binDir, "cat")
+		catWrapper := `#!/bin/sh
+printf 'aaa'
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+printf 'bbb'
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+printf 'ccc'
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+`
+		if err := os.WriteFile(fakeCat, []byte(catWrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		execCtx, cancelExec := context.WithCancel(context.Background())
+		defer cancelExec()
+		cmd := exec.CommandContext(execCtx, "sh", "-c", pvcFileStreamHelperScript(), "helper", srcFile, lockFile)
+		cmd.Env = append(
+			os.Environ(),
+			"PATH="+binDir+":"+os.Getenv("PATH"),
+			"TAU_TEST_REAL_CAT="+realCat,
+			"TAU_TEST_LOCK_FILE="+lockFile,
+			"TAU_TEST_OBSERVED="+observedPath,
+		)
+		var out bytes.Buffer
+		n, err := streamPVCFileCommandWithHeartbeat(cancelExec, cmd, srcFile, "test-pvc", &out, 20*time.Millisecond)
+		if err != nil {
+			t.Fatalf("streamPVCFileCommandWithHeartbeat: %v", err)
+		}
+		if n != 9 || out.String() != "aaabbbccc" {
+			t.Fatalf("streamed = (%d, %q), want (9, aaabbbccc)", n, out.String())
+		}
+		assertObservedHeartbeatAdvanced(t, observedPath, lockDir)
+	})
+
+	t.Run("tar directory stream", func(t *testing.T) {
+		workDir := t.TempDir()
+		srcDir := filepath.Join(workDir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "weights.bin"), []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		archive := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "weights.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("payload")},
+		})
+		part1 := filepath.Join(workDir, "part1.tar")
+		part2 := filepath.Join(workDir, "part2.tar")
+		part3 := filepath.Join(workDir, "part3.tar")
+		cut1 := len(archive) / 3
+		cut2 := (2 * len(archive)) / 3
+		for p, b := range map[string][]byte{
+			part1: archive[:cut1],
+			part2: archive[cut1:cut2],
+			part3: archive[cut2:],
+		} {
+			if err := os.WriteFile(p, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		lockDir := t.TempDir()
+		lockFile := filepath.Join(lockDir, "tar.active")
+		observedPath := filepath.Join(workDir, "observed-tokens")
+		binDir := t.TempDir()
+		fakeTar := filepath.Join(binDir, "tar")
+		tarWrapper := `#!/bin/sh
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_PART1"
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_PART2"
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_PART3"
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+`
+		if err := os.WriteFile(fakeTar, []byte(tarWrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		dest := filepath.Join(workDir, "dest")
+		execCtx, cancelExec := context.WithCancel(context.Background())
+		defer cancelExec()
+		cmd := exec.CommandContext(execCtx, "sh", "-c", pvcStreamHelperScript(), "helper", srcDir, "0", lockFile)
+		cmd.Env = append(
+			os.Environ(),
+			"PATH="+binDir+":"+os.Getenv("PATH"),
+			"TAU_TEST_REAL_CAT="+realCat,
+			"TAU_TEST_LOCK_FILE="+lockFile,
+			"TAU_TEST_OBSERVED="+observedPath,
+			"TAU_TEST_PART1="+part1,
+			"TAU_TEST_PART2="+part2,
+			"TAU_TEST_PART3="+part3,
+		)
+		files, total, err := streamTarCommandToDestWithHeartbeat(cancelExec, cmd, srcDir, "test-pvc", dest, 20*time.Millisecond)
+		if err != nil {
+			t.Fatalf("streamTarCommandToDestWithHeartbeat: %v", err)
+		}
+		if files != 1 || total != int64(len("payload")) {
+			t.Fatalf("streamed = (%d, %d), want (1, %d)", files, total, len("payload"))
+		}
+		got, err := os.ReadFile(filepath.Join(dest, "weights.bin"))
+		if err != nil || string(got) != "payload" {
+			t.Fatalf("weights.bin = %q, err=%v", got, err)
+		}
+		assertObservedHeartbeatAdvanced(t, observedPath, lockDir)
+	})
+
+	t.Run("recursive listing", func(t *testing.T) {
+		workDir := t.TempDir()
+		srcDir := filepath.Join(workDir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a.bin", "b.bin", "c.bin"} {
+			if err := os.WriteFile(filepath.Join(srcDir, name), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		realBase64, err := exec.LookPath("base64")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lockDir := t.TempDir()
+		lockFile := filepath.Join(lockDir, "list.active")
+		observedPath := filepath.Join(workDir, "observed-tokens")
+		binDir := t.TempDir()
+		fakeBase64 := filepath.Join(binDir, "base64")
+		base64Wrapper := `#!/bin/sh
+out=$("$TAU_TEST_REAL_BASE64" "$@")
+status=$?
+printf '%s\n' "$out"
+sleep 0.08 </dev/null
+"$TAU_TEST_REAL_CAT" "$TAU_TEST_LOCK_FILE" >>"$TAU_TEST_OBSERVED"
+exit "$status"
+`
+		if err := os.WriteFile(fakeBase64, []byte(base64Wrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		execCtx, cancelExec := context.WithCancel(context.Background())
+		defer cancelExec()
+		cmd := exec.CommandContext(execCtx, "sh", "-c", pvcListHelperScript(true), "helper", srcDir, "test-complete", "0", lockFile)
+		cmd.Env = append(
+			os.Environ(),
+			"PATH="+binDir+":"+os.Getenv("PATH"),
+			"TAU_TEST_REAL_CAT="+realCat,
+			"TAU_TEST_REAL_BASE64="+realBase64,
+			"TAU_TEST_LOCK_FILE="+lockFile,
+			"TAU_TEST_OBSERVED="+observedPath,
+		)
+		entries, err := runPVCListCommandWithHeartbeat(cancelExec, cmd, srcDir, "test-pvc", "test-complete", 20*time.Millisecond)
+		if err != nil {
+			t.Fatalf("runPVCListCommandWithHeartbeat: %v", err)
+		}
+		want := []string{"a.bin", "b.bin", "c.bin"}
+		if !reflect.DeepEqual(entries, want) {
+			t.Fatalf("entries = %v, want %v", entries, want)
+		}
+		assertObservedHeartbeatAdvanced(t, observedPath, lockDir)
+	})
 }
 
 func TestPVCStreamHelperRetriesAfterDelayedBlobFuseVisibility(t *testing.T) {
@@ -2158,6 +2349,299 @@ func TestExtractTarStreamRetainsPrivateBackupWhenRollbackRestoreFails(t *testing
 		if err != nil || string(gotBackup) != "last-good-cur" {
 			t.Fatalf("retained backup = %q, err=%v", gotBackup, err)
 		}
+	})
+}
+
+func TestExtractTarStreamRecoversInterruptedRefreshOnRestart(t *testing.T) {
+	type simulatedCrash struct{}
+
+	assertNoStageDirs := func(t *testing.T, dest string) {
+		t.Helper()
+		entries, err := os.ReadDir(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), tarStageDirPrefix) {
+				t.Fatalf("leftover stage dir after recovery: %s", entry.Name())
+			}
+		}
+	}
+
+	setupTwoShardDest := func(t *testing.T) (dest, shard0, shard1, rootUnrelated, nestedUnrelated string) {
+		t.Helper()
+		dest = t.TempDir()
+		shard0 = filepath.Join(dest, "checkpoint", "shard-0.bin")
+		shard1 = filepath.Join(dest, "checkpoint", "shard-1.bin")
+		rootUnrelated = filepath.Join(dest, "unrelated.txt")
+		nestedUnrelated = filepath.Join(dest, "checkpoint", "notes.txt")
+		if err := os.MkdirAll(filepath.Dir(shard0), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(shard0, []byte("old-shard-0"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(shard1, []byte("old-shard-1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rootUnrelated, []byte("keep-root"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(nestedUnrelated, []byte("keep-nested"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dest, shard0, shard1, rootUnrelated, nestedUnrelated
+	}
+
+	crashCommitAfterRename := func(t *testing.T, dest string, archive []byte, crashAfter func(stageName, oldname, newname string) bool) string {
+		t.Helper()
+		staged, err := stageTarStream(bytes.NewReader(archive), dest)
+		if err != nil {
+			t.Fatalf("stageTarStream: %v", err)
+		}
+		stageName := staged.stageName
+		staged.renameFn = func(oldname, newname string) error {
+			if err := staged.destRoot.Rename(oldname, newname); err != nil {
+				return err
+			}
+			if crashAfter(stageName, oldname, newname) {
+				panic(simulatedCrash{})
+			}
+			return nil
+		}
+		crashed := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(simulatedCrash); ok {
+						crashed = true
+						return
+					}
+					panic(r)
+				}
+			}()
+			_ = staged.commit()
+		}()
+		// Simulate abrupt CLI termination: close only the root fd without rollback or cleanup.
+		_ = staged.destRoot.Close()
+		if !crashed {
+			t.Fatal("commit did not hit simulated crash point")
+		}
+		return stageName
+	}
+
+	t.Run("crash after moving first shard to backup recovers missing shard on restart", func(t *testing.T) {
+		dest, shard0, shard1, rootUnrelated, nestedUnrelated := setupTwoShardDest(t)
+		archive := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-1")},
+			{hdr: tar.Header{Name: "newdir/extra.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-extra")},
+		})
+
+		crashCommitAfterRename(t, dest, archive, func(stageName, oldname, newname string) bool {
+			return oldname == filepath.Join("checkpoint", "shard-0.bin") &&
+				newname == filepath.Join(stageName, "backup", "checkpoint", "shard-0.bin")
+		})
+
+		// Verify the exact broken intermediate state feiskyer described: first shard is missing.
+		if _, err := os.Lstat(shard0); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected shard-0 to be missing right after crash, err=%v", err)
+		}
+
+		// Restarting with a failing download must still recover the complete prior generation.
+		if _, _, err := extractTarStream(bytes.NewReader([]byte("truncated-stream")), dest); err == nil {
+			t.Fatal("expected error for truncated restart stream")
+		}
+
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "old-shard-0" {
+			t.Fatalf("shard-0 after recovery = %q, err=%v, want old-shard-0", got, err)
+		}
+		if runtime.GOOS != "windows" {
+			if fi, err := os.Stat(shard0); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Fatalf("shard-0 mode after recovery = %v, err=%v, want 0600", fi, err)
+			}
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "old-shard-1" {
+			t.Fatalf("shard-1 after recovery = %q, err=%v, want old-shard-1", got, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dest, "newdir")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("newdir should be removed on recovery, err=%v", err)
+		}
+		if got, err := os.ReadFile(rootUnrelated); err != nil || string(got) != "keep-root" {
+			t.Fatalf("root unrelated file = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(nestedUnrelated); err != nil || string(got) != "keep-nested" {
+			t.Fatalf("nested unrelated file = %q, err=%v", got, err)
+		}
+		assertNoStageDirs(t, dest)
+	})
+
+	t.Run("crash after replacing first shard recovers mixed generation without removing unrelated files", func(t *testing.T) {
+		dest, shard0, shard1, rootUnrelated, nestedUnrelated := setupTwoShardDest(t)
+		archive := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "newdir/extra.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-extra")},
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("new-shard-1")},
+		})
+
+		crashCommitAfterRename(t, dest, archive, func(stageName, oldname, newname string) bool {
+			return oldname == filepath.Join(stageName, "payload", "checkpoint", "shard-0.bin") &&
+				newname == filepath.Join("checkpoint", "shard-0.bin")
+		})
+
+		// Verify mixed generation right after crash: shard-0 is new while shard-1 is still old.
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "new-shard-0" {
+			t.Fatalf("expected mixed generation shard-0=new-shard-0, got %q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "old-shard-1" {
+			t.Fatalf("expected mixed generation shard-1=old-shard-1, got %q err=%v", got, err)
+		}
+
+		// Place an unrelated file inside the newly created directory before restart.
+		userFileInNewDir := filepath.Join(dest, "newdir", "user-added.txt")
+		if err := os.WriteFile(userFileInNewDir, []byte("keep-user-file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Restart with a failing download: recovery restores old shard-0, removes extra.bin, keeps unrelated files.
+		if _, _, err := extractTarStream(bytes.NewReader([]byte("truncated-stream")), dest); err == nil {
+			t.Fatal("expected error for truncated restart stream")
+		}
+
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "old-shard-0" {
+			t.Fatalf("shard-0 after recovery = %q, err=%v, want old-shard-0", got, err)
+		}
+		if runtime.GOOS != "windows" {
+			if fi, err := os.Stat(shard0); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Fatalf("shard-0 mode after recovery = %v, err=%v, want 0600", fi, err)
+			}
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "old-shard-1" {
+			t.Fatalf("shard-1 after recovery = %q, err=%v, want old-shard-1", got, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dest, "newdir", "extra.bin")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partially published newdir/extra.bin should be removed, err=%v", err)
+		}
+		if got, err := os.ReadFile(userFileInNewDir); err != nil || string(got) != "keep-user-file" {
+			t.Fatalf("unrelated file in newdir was modified: %q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(rootUnrelated); err != nil || string(got) != "keep-root" {
+			t.Fatalf("root unrelated file = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(nestedUnrelated); err != nil || string(got) != "keep-nested" {
+			t.Fatalf("nested unrelated file = %q, err=%v", got, err)
+		}
+		assertNoStageDirs(t, dest)
+	})
+
+	t.Run("restart with valid generation recovers first and preserves original permissions", func(t *testing.T) {
+		dest, shard0, shard1, rootUnrelated, _ := setupTwoShardDest(t)
+		v2 := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-1")},
+		})
+
+		crashCommitAfterRename(t, dest, v2, func(stageName, oldname, newname string) bool {
+			return oldname == filepath.Join("checkpoint", "shard-0.bin")
+		})
+
+		v3 := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v3-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v3-shard-1")},
+		})
+		files, _, err := extractTarStream(bytes.NewReader(v3), dest)
+		if err != nil || files != 2 {
+			t.Fatalf("restart extractTarStream = (%d, %v), want (2, nil)", files, err)
+		}
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "v3-shard-0" {
+			t.Fatalf("shard-0 = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "v3-shard-1" {
+			t.Fatalf("shard-1 = %q, err=%v", got, err)
+		}
+		if runtime.GOOS != "windows" {
+			if fi, err := os.Stat(shard0); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Fatalf("shard-0 mode = %v, err=%v, want original 0600 preserved via recovery", fi, err)
+			}
+		}
+		if got, err := os.ReadFile(rootUnrelated); err != nil || string(got) != "keep-root" {
+			t.Fatalf("root unrelated file = %q, err=%v", got, err)
+		}
+		assertNoStageDirs(t, dest)
+	})
+
+	t.Run("leftover stage dir without commit journal does not roll back committed generation", func(t *testing.T) {
+		dest, shard0, shard1, _, _ := setupTwoShardDest(t)
+		v2 := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-1")},
+		})
+		if _, _, err := extractTarStream(bytes.NewReader(v2), dest); err != nil {
+			t.Fatalf("extractTarStream(v2): %v", err)
+		}
+		// Simulate crash after journal removal while old backup directory still lingered.
+		staleBackup := filepath.Join(dest, tarStageDirPrefix+"stale", "backup", "checkpoint", "shard-0.bin")
+		if err := os.MkdirAll(filepath.Dir(staleBackup), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleBackup, []byte("old-shard-0"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := extractTarStream(bytes.NewReader([]byte("truncated")), dest); err == nil {
+			t.Fatal("expected error for truncated stream")
+		}
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "v2-shard-0" {
+			t.Fatalf("committed shard-0 was overwritten: %q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "v2-shard-1" {
+			t.Fatalf("committed shard-1 was overwritten: %q err=%v", got, err)
+		}
+	})
+
+	t.Run("retained backup from failed in-memory rollback recovers on subsequent restart", func(t *testing.T) {
+		dest, shard0, shard1, rootUnrelated, _ := setupTwoShardDest(t)
+		v2 := makeTarArchive(t, []tarTestEntry{
+			{hdr: tar.Header{Name: "checkpoint/shard-0.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-0")},
+			{hdr: tar.Header{Name: "checkpoint/shard-1.bin", Typeflag: tar.TypeReg, Mode: 0o644}, body: []byte("v2-shard-1")},
+		})
+		staged, err := stageTarStream(bytes.NewReader(v2), dest)
+		if err != nil {
+			t.Fatalf("stageTarStream: %v", err)
+		}
+		stageName := staged.stageName
+		shard0BackupRel := filepath.Join(stageName, "backup", "checkpoint", "shard-0.bin")
+		shard1StageRel := filepath.Join(stageName, "payload", "checkpoint", "shard-1.bin")
+		staged.renameFn = func(oldname, newname string) error {
+			if oldname == shard1StageRel {
+				return errors.New("simulated publish failure")
+			}
+			if oldname == shard0BackupRel {
+				return errors.New("simulated rollback restore failure")
+			}
+			return staged.destRoot.Rename(oldname, newname)
+		}
+		if err := staged.commit(); err == nil {
+			t.Fatal("expected commit error")
+		}
+		if err := staged.cleanup(); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+
+		// Now restart (even with a failing stream): recovery restores the retained shard-0 backup.
+		if _, _, err := extractTarStream(bytes.NewReader([]byte("truncated")), dest); err == nil {
+			t.Fatal("expected error for truncated restart stream")
+		}
+		if got, err := os.ReadFile(shard0); err != nil || string(got) != "old-shard-0" {
+			t.Fatalf("shard-0 after retained-backup recovery = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(shard1); err != nil || string(got) != "old-shard-1" {
+			t.Fatalf("shard-1 = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(rootUnrelated); err != nil || string(got) != "keep-root" {
+			t.Fatalf("unrelated file = %q, err=%v", got, err)
+		}
+		assertNoStageDirs(t, dest)
 	})
 }
 
