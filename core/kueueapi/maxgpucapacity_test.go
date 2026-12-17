@@ -125,6 +125,123 @@ func TestGPUCapacityDistinguishesOmittedCohortBorrowingLimitFromExplicitZero(t *
 	}
 }
 
+func TestLegacyIntegerCapacityMethodsPreserveCohortAdmissionSemantics(t *testing.T) {
+	cq := clusterQueueFrom(t, `{"spec":{"cohortName":"shared-cohort","resourceGroups":[{"flavors":[
+      {"name":"unbounded-zero","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]},
+      {"name":"unbounded-small","resources":[{"name":"nvidia.com/gpu","nominalQuota":"1"}]},
+      {"name":"bounded-large","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8","borrowingLimit":"0"}]},
+      {"name":"b-unbounded-eight","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8"}]},
+      {"name":"a-bounded-eight","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8","borrowingLimit":"0"}]},
+      {"name":"bounded-borrow","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4","borrowingLimit":"6"}]}
+    ]}]}}`)
+
+	for _, tc := range []struct {
+		name           string
+		allowed        map[string]bool
+		wantLegacyName string
+		wantLegacyCap  int64
+		wantLegacyOK   bool
+		wantCapName    string
+		wantCap        ResourceCapacity
+		wantCapOK      bool
+	}{
+		{
+			name:           "bounded larger limit beats smaller unbounded for legacy callers",
+			allowed:        map[string]bool{"unbounded-small": true, "bounded-large": true},
+			wantLegacyName: "bounded-large",
+			wantLegacyCap:  8,
+			wantLegacyOK:   true,
+			wantCapName:    "unbounded-small",
+			wantCap:        ResourceCapacity{Limit: 1, Unbounded: true},
+			wantCapOK:      true,
+		},
+		{
+			name:           "zero-nominal omitted borrowing skipped by legacy caller",
+			allowed:        map[string]bool{"unbounded-zero": true},
+			wantLegacyName: "",
+			wantLegacyCap:  0,
+			wantLegacyOK:   false,
+			wantCapName:    "unbounded-zero",
+			wantCap:        ResourceCapacity{Limit: 0, Unbounded: true},
+			wantCapOK:      true,
+		},
+		{
+			name:           "equal limit tie-breaks alphabetically for legacy and prefers unbounded for ResourceCapacity",
+			allowed:        map[string]bool{"b-unbounded-eight": true, "a-bounded-eight": true},
+			wantLegacyName: "a-bounded-eight",
+			wantLegacyCap:  8,
+			wantLegacyOK:   true,
+			wantCapName:    "b-unbounded-eight",
+			wantCap:        ResourceCapacity{Limit: 8, Unbounded: true},
+			wantCapOK:      true,
+		},
+		{
+			name:           "explicit borrowingLimit included in legacy ranking",
+			allowed:        nil,
+			wantLegacyName: "bounded-borrow",
+			wantLegacyCap:  10,
+			wantLegacyOK:   true,
+			wantCapName:    "b-unbounded-eight",
+			wantCap:        ResourceCapacity{Limit: 8, Unbounded: true},
+			wantCapOK:      true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotName, gotCap, gotOK := cq.BestGPUFlavorFor(tc.allowed, GPUResourceDevicePlugin)
+			if gotName != tc.wantLegacyName || gotCap != tc.wantLegacyCap || gotOK != tc.wantLegacyOK {
+				t.Errorf("BestGPUFlavorFor = (%q, %d, %v), want (%q, %d, %v)",
+					gotName, gotCap, gotOK, tc.wantLegacyName, tc.wantLegacyCap, tc.wantLegacyOK)
+			}
+			capName, capVal, capOK := cq.BestGPUFlavor(tc.allowed, GPUResourceDevicePlugin)
+			if capName != tc.wantCapName || capVal != tc.wantCap || capOK != tc.wantCapOK {
+				t.Errorf("BestGPUFlavor = (%q, %+v, %v), want (%q, %+v, %v)",
+					capName, capVal, capOK, tc.wantCapName, tc.wantCap, tc.wantCapOK)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		wantMax   int64
+		wantMaxOK bool
+		wantCap   ResourceCapacity
+		wantCapOK bool
+	}{
+		{
+			name: "unpinned MaxGPUCapacity returns largest integer limit despite smaller unbounded flavor",
+			raw: `{"spec":{"cohortName":"shared-cohort","resourceGroups":[{"flavors":[
+              {"name":"unbounded-small","resources":[{"name":"nvidia.com/gpu","nominalQuota":"1"}]},
+              {"name":"bounded-large","resources":[{"name":"nvidia.com/gpu","nominalQuota":"8","borrowingLimit":"0"}]}
+            ]}]}}`,
+			wantMax:   8,
+			wantMaxOK: true,
+			wantCap:   ResourceCapacity{Limit: 1, Unbounded: true},
+			wantCapOK: true,
+		},
+		{
+			name: "unpinned MaxGPUCapacity reports zero when only zero-nominal unbounded flavor exists",
+			raw: `{"spec":{"cohortName":"shared-cohort","resourceGroups":[{"flavors":[
+              {"name":"unbounded-zero","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]}
+            ]}]}}`,
+			wantMax:   0,
+			wantMaxOK: true,
+			wantCap:   ResourceCapacity{Limit: 0, Unbounded: true},
+			wantCapOK: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := clusterQueueFrom(t, tc.raw)
+			if got, ok := q.MaxGPUCapacity("", GPUResourceDevicePlugin); got != tc.wantMax || ok != tc.wantMaxOK {
+				t.Errorf("MaxGPUCapacity(\"\") = (%d, %v), want (%d, %v)", got, ok, tc.wantMax, tc.wantMaxOK)
+			}
+			if got, ok := q.GPUCapacity("", GPUResourceDevicePlugin); got != tc.wantCap || ok != tc.wantCapOK {
+				t.Errorf("GPUCapacity(\"\") = (%+v, %v), want (%+v, %v)", got, ok, tc.wantCap, tc.wantCapOK)
+			}
+		})
+	}
+}
+
 func TestClusterQueueFromUnstructuredSharesQuotaAndValidationContract(t *testing.T) {
 	flavor := func(name string, quota map[string]any) map[string]any {
 		if quota == nil {

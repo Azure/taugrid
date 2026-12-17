@@ -372,7 +372,22 @@ func capacityGreater(a, b ResourceCapacity) bool {
 }
 
 func (cq ClusterQueue) GPUCapacity(flavor, resourceName string) (ResourceCapacity, bool) {
-	hasCohort := cq.Cohort() != ""
+	return cq.gpuCapacity(flavor, resourceName, cq.Cohort() != "")
+}
+
+// MaxGPUCapacity returns the largest bounded integer GPU capacity (nominalQuota
+// plus any explicit borrowingLimit) for callers that interpret the returned
+// int64 as a hard upper bound. Use GPUCapacity to distinguish unbounded cohort
+// borrowing.
+func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool) {
+	cap, ok := cq.gpuCapacity(flavor, resourceName, false)
+	if !ok {
+		return 0, false
+	}
+	return cap.Limit, true
+}
+
+func (cq ClusterQueue) gpuCapacity(flavor, resourceName string, hasCohort bool) (ResourceCapacity, bool) {
 	if flavor == "" {
 		var best ResourceCapacity
 		var found bool
@@ -403,16 +418,22 @@ func (cq ClusterQueue) GPUCapacity(flavor, resourceName string) (ResourceCapacit
 	return ResourceCapacity{}, false
 }
 
-func (cq ClusterQueue) MaxGPUCapacity(flavor, resourceName string) (int64, bool) {
-	cap, ok := cq.GPUCapacity(flavor, resourceName)
-	if !ok {
-		return 0, false
-	}
-	return cap.Limit, true
+func (cq ClusterQueue) BestGPUFlavor(allowedFlavors map[string]bool, resourceName string) (string, ResourceCapacity, bool) {
+	return cq.bestGPUFlavor(allowedFlavors, resourceName, cq.Cohort() != "")
 }
 
-func (cq ClusterQueue) BestGPUFlavor(allowedFlavors map[string]bool, resourceName string) (string, ResourceCapacity, bool) {
-	hasCohort := cq.Cohort() != ""
+// BestGPUFlavorFor preserves bounded integer selection (nominalQuota plus any
+// explicit borrowingLimit) for callers that treat the returned int64 as a hard
+// maximum. Use BestGPUFlavor for ResourceCapacity-aware selection.
+func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resourceName string) (string, int64, bool) {
+	name, cap, ok := cq.bestGPUFlavor(allowedFlavors, resourceName, false)
+	if !ok {
+		return "", 0, false
+	}
+	return name, cap.Limit, true
+}
+
+func (cq ClusterQueue) bestGPUFlavor(allowedFlavors map[string]bool, resourceName string, hasCohort bool) (string, ResourceCapacity, bool) {
 	type candidate struct {
 		name string
 		cap  ResourceCapacity
@@ -440,14 +461,6 @@ func (cq ClusterQueue) BestGPUFlavor(allowedFlavors map[string]bool, resourceNam
 		return candidates[i].name < candidates[j].name
 	})
 	return candidates[0].name, candidates[0].cap, true
-}
-
-func (cq ClusterQueue) BestGPUFlavorFor(allowedFlavors map[string]bool, resourceName string) (string, int64, bool) {
-	name, cap, ok := cq.BestGPUFlavor(allowedFlavors, resourceName)
-	if !ok {
-		return "", 0, false
-	}
-	return name, cap.Limit, true
 }
 
 func gpuCapacityForFlavor(f ClusterQueueFlavorQuota, resourceName string, hasCohort bool) (ResourceCapacity, bool) {
