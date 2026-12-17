@@ -236,12 +236,9 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 		return fmt.Errorf("run.entrypoint: %w", err)
 	}
 
-	gpuResourceMode, err := manifest.NormalizeGPUResourceMode(firstNonEmpty(o.gpuResourceMode, defaultGPUResourceMode()))
+	gpuResourceMode, err := resolveManagedWorkflowGPUResourceMode(o.gpuResourceMode, o.migProfile)
 	if err != nil {
-		return fmt.Errorf("compute.gpu_resource_mode: %w", err)
-	}
-	if o.migProfile != "" && gpuResourceMode != manifest.GPUResourceModeMIG {
-		gpuResourceMode = manifest.GPUResourceModeMIG
+		return err
 	}
 	nodeSelector, err := parseNodeSelectors(o.nodeSelectors)
 	if err != nil {
@@ -451,7 +448,7 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 			namespace,
 			rendered,
 			&topologyHolder,
-			queueValidationPolicy{ClusterQueue: selected.ClusterQueue},
+			selectedWorkloadProfileQueueValidationPolicy(selected, ""),
 			renderManagedWorkflow,
 		)
 		if err != nil {

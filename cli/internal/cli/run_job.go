@@ -374,7 +374,7 @@ func executeRunJob(ctx context.Context, stdout, stderr io.Writer, request *runJo
 			ns,
 			manifest,
 			&opts,
-			queueValidationPolicy{ClusterQueue: expectedClusterQueue},
+			selectedWorkloadProfileQueueValidationPolicy(selected, expectedClusterQueue),
 			renderJob,
 		)
 		if err != nil {
