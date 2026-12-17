@@ -75,7 +75,7 @@ func TestHelperPodYAML_RoundTrip(t *testing.T) {
 	if len(got.Spec.Containers) != 1 || got.Spec.Containers[0].Image != "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662" {
 		t.Errorf("container: %+v", got.Spec.Containers)
 	}
-	if len(got.Spec.Volumes) != 1 || got.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "blob-training" {
+	if len(got.Spec.Volumes) != 2 || got.Spec.Volumes[0].PersistentVolumeClaim == nil || got.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "blob-training" || got.Spec.Volumes[1].EmptyDir == nil {
 		t.Errorf("volumes: %+v", got.Spec.Volumes)
 	}
 	if got.Spec.NodeSelector["pool"] != "storage" || got.Spec.Affinity == nil || len(got.Spec.Affinity.NodeAffinity) == 0 || len(got.Spec.Tolerations) != 1 {
@@ -181,8 +181,8 @@ func TestHelperPodYAMLForPVCUsesSchedulerFallbackWhenPVCReadForbidden(t *testing
 	if pod.Spec.NodeSelector != nil || pod.Spec.Affinity != nil || pod.Spec.Tolerations != nil {
 		t.Fatalf("PVC-read-denied placement = %#v, want scheduler-managed placement", pod.Spec)
 	}
-	if len(pod.Spec.Volumes) != 1 || pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "artifacts" {
-		t.Fatalf("helper PVC reference = %#v, want artifacts", pod.Spec.Volumes)
+	if len(pod.Spec.Volumes) != 2 || pod.Spec.Volumes[0].PersistentVolumeClaim == nil || pod.Spec.Volumes[0].PersistentVolumeClaim.ClaimName != "artifacts" || pod.Spec.Volumes[1].EmptyDir == nil {
+		t.Fatalf("helper PVC reference = %#v, want artifacts + tmp emptyDir", pod.Spec.Volumes)
 	}
 }
 
@@ -863,15 +863,13 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	if runtime.GOOS == "windows" {
 		t.Skip("test executes a POSIX shell script")
 	}
-	cmd := exec.Command(
-		"sh",
-		"-c",
-		pvcListHelperScript(recursive),
-		"helper",
-		dir,
-		"test-complete",
-		strconv.Itoa(settleSeconds),
-	)
+	args := []string{"-c", pvcListHelperScript(recursive), "helper", dir, "test-complete", strconv.Itoa(settleSeconds)}
+	var lockDir string
+	if recursive {
+		lockDir = t.TempDir()
+		args = append(args, filepath.Join(lockDir, "list.active"))
+	}
+	cmd := exec.Command("sh", args...)
 	if env != nil {
 		cmd.Env = env
 	}
@@ -879,5 +877,386 @@ func runPVCListHelper(t *testing.T, dir string, settleSeconds int, env []string,
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
+	if lockDir != "" {
+		if entries, readErr := os.ReadDir(lockDir); readErr != nil || len(entries) != 0 {
+			t.Fatalf("recursive list helper left files in lock dir: entries=%v err=%v", entries, readErr)
+		}
+	}
 	return stdout.String(), stderr.String(), err
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustWriteFile(t *testing.T, p string, data []byte, mode os.FileMode) {
+	t.Helper()
+	must(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	must(t, os.WriteFile(p, data, mode))
+	if runtime.GOOS != "windows" {
+		must(t, os.Chmod(p, mode))
+	}
+}
+
+func assertAbsent(t *testing.T, p string) {
+	t.Helper()
+	if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s should not exist: err=%v", p, err)
+	}
+}
+
+func assertEmptyDir(t *testing.T, dir string) {
+	t.Helper()
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("%s not empty: entries=%v err=%v", dir, entries, err)
+	}
+}
+
+func TestPVCListHelperShallowRemainsLockFree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	root, lockDir := t.TempDir(), t.TempDir()
+	mustWriteFile(t, filepath.Join(root, "model-a"), []byte("ok"), 0o600)
+	out, err := exec.Command("sh", "-c", pvcListHelperScript(false), "helper", root, "test-complete", "0", filepath.Join(lockDir, "unused.active")).Output()
+	must(t, err)
+	if entries, err := decodePVCListLogs(root, "test-pvc", "test-complete", string(out)); err != nil || strings.Join(entries, "\n") != "model-a" {
+		t.Fatalf("entries = %q err=%v", entries, err)
+	}
+	assertEmptyDir(t, lockDir)
+}
+
+func TestHelperPodAndJobSecurityAndStartupSpec(t *testing.T) {
+	spec := helperPodSpec{
+		Name: "tau-dl-run-123", Namespace: "restricted-ws", LabelApp: "tau-pvc-stream",
+		Image: pvcHelperImage, PVCName: "blob-training", Script: pvcStreamWatchdogScript(),
+		ScriptArgs: []string{pvcStreamLockFile, strconv.Itoa(int(pvcStreamIdleTimeout.Seconds()))},
+	}
+	var pod helperPodObject
+	podRaw, err := helperPodYAML(spec)
+	must(t, err)
+	must(t, yaml.Unmarshal(podRaw, &pod))
+	var job helperJobObject
+	jobRaw, err := helperJobYAML(spec, int(pvcStreamStartupDeadline.Seconds()), int(pvcStreamJobTTLAfterFinished.Seconds()))
+	must(t, err)
+	must(t, yaml.Unmarshal(jobRaw, &job))
+	if job.APIVersion != "batch/v1" || job.Kind != "Job" || job.Spec.BackoffLimit != 0 ||
+		job.Spec.TTLSecondsAfterFinished != int(pvcStreamJobTTLAfterFinished.Seconds()) ||
+		job.Spec.ActiveDeadlineSeconds != int(pvcStreamStartupDeadline.Seconds()) ||
+		job.Spec.Template.Spec.ActiveDeadlineSeconds != 0 || job.Spec.Template.Spec.RestartPolicy != "Never" {
+		t.Fatalf("job spec = %+v", job.Spec)
+	}
+	uid := pvcHelperRestrictedID
+	wantPodSC := &helperPodSecurityContext{
+		RunAsNonRoot: boolPtr(true), RunAsUser: &uid, RunAsGroup: &uid, FSGroup: &uid,
+		FSGroupChangePolicy: "OnRootMismatch", SeccompProfile: &k8sSeccompProfile{Type: "RuntimeDefault"},
+	}
+	wantCtrSC := &helperPodContainerSecurityContext{
+		AllowPrivilegeEscalation: boolPtr(false), ReadOnlyRootFilesystem: boolPtr(true),
+		RunAsNonRoot: boolPtr(true), RunAsUser: &uid, RunAsGroup: &uid,
+		Capabilities: &k8sCapabilities{Drop: []string{"ALL"}}, SeccompProfile: &k8sSeccompProfile{Type: "RuntimeDefault"},
+	}
+	wantMounts := []helperPodVolumeMount{{Name: "data", MountPath: "/data"}, {Name: "tmp", MountPath: "/tmp"}}
+	wantVols := []helperPodVolume{{Name: "data", PersistentVolumeClaim: &helperPodPVCSource{ClaimName: "blob-training"}}, {Name: "tmp", EmptyDir: &k8sEmptyDir{}}}
+	for label, ps := range map[string]helperPodPodSpec{"Pod": pod.Spec, "Job": job.Spec.Template.Spec} {
+		if !reflect.DeepEqual(ps.SecurityContext, wantPodSC) || len(ps.Containers) != 1 || ps.Containers[0].Name != "helper" ||
+			!reflect.DeepEqual(ps.Containers[0].SecurityContext, wantCtrSC) ||
+			!reflect.DeepEqual(ps.Containers[0].VolumeMounts, wantMounts) || !reflect.DeepEqual(ps.Volumes, wantVols) {
+			t.Fatalf("%s: restricted PSA spec mismatch:\n%+v", label, ps)
+		}
+	}
+}
+
+func testPodListJSON(name, phase string) string {
+	if name == "" {
+		return `{"items":[]}`
+	}
+	return `{"items":[{"metadata":{"name":"` + name + `"},"status":{"phase":"` + phase + `"}}]}`
+}
+
+func TestWaitForHelperPodAndJobPod(t *testing.T) {
+	reads := 0
+	if phase, err := waitForHelperPodPhase(context.Background(), rawRunnerFunc(func(context.Context, []string, []byte) (string, error) {
+		reads++
+		return []string{"Pending", "Running"}[min(reads-1, 1)], nil
+	}), "team-a", "tau-dl-run", 3*time.Second, "Running"); err != nil || phase != "Running" {
+		t.Fatalf("pod phase = (%q, %v)", phase, err)
+	}
+	if _, err := waitForHelperPodPhase(context.Background(), rawRunnerFunc(func(context.Context, []string, []byte) (string, error) { return "Succeeded", nil }), "team-a", "tau-dl-run", 3*time.Second, "Running"); err == nil {
+		t.Fatal("expected error for early Succeeded")
+	}
+	for _, tc := range []struct {
+		name, events, wantPod, wantErr string
+		timeout                        time.Duration
+		pods                           []string
+	}{
+		{"pending->running", "", "tau-dl-run-abcde", "", 2 * time.Second, []string{testPodListJSON("", ""), testPodListJSON("tau-dl-run-abcde", "Pending"), testPodListJSON("tau-dl-run-abcde", "Running")}},
+		{"failed pod events", `{"items":[{"type":"Warning","reason":"FailedMount","message":"mount error"}]}`, "", "FailedMount", 2 * time.Second, []string{testPodListJSON("tau-dl-run-fail", "Failed")}},
+		{"early succeeded", "", "", "phase=Succeeded", 2 * time.Second, []string{testPodListJSON("tau-dl-run-done", "Succeeded")}},
+		{"timeout job events", `{"items":[{"type":"Warning","reason":"FailedCreate","message":"quota exceeded"}]}`, "", "quota exceeded", 25 * time.Millisecond, []string{testPodListJSON("", "")}},
+	} {
+		idx := 0
+		r := rawRunnerFunc(func(_ context.Context, args []string, _ []byte) (string, error) {
+			if len(args) > 1 && args[1] == "events" {
+				return tc.events, nil
+			}
+			if strings.Join(args, " ") != "get pods -n team-a -l job-name=tau-dl-run -o json" {
+				t.Fatalf("unexpected args: %v", args)
+			}
+			resp := tc.pods[min(idx, len(tc.pods)-1)]
+			idx++
+			return resp, nil
+		})
+		pod, err := waitForHelperJobPodRunningWithInterval(context.Background(), r, "team-a", "tau-dl-run", tc.timeout, 5*time.Millisecond)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+		} else if err != nil || pod != tc.wantPod {
+			t.Fatalf("%s: got (%q, %v)", tc.name, pod, err)
+		}
+	}
+}
+
+func TestRunWithPVCStreamHelperJobLifecycleAndCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		pods               []string
+		timeout            time.Duration
+		deleteErr          error
+		wantRun, wantPatch bool
+		wantErrs           []string
+	}{
+		{"happy path", []string{testPodListJSON("helper-pod-1", "Pending"), testPodListJSON("helper-pod-1", "Running")}, 2 * time.Second, nil, true, true, nil},
+		{"startup timeout + cleanup err", []string{testPodListJSON("helper-pod-pending", "Pending")}, 25 * time.Millisecond, errors.New("delete forbidden"), false, false, []string{"context deadline exceeded", "delete forbidden"}},
+		{"cleanup err after transfer", []string{testPodListJSON("helper-pod-1", "Running")}, 2 * time.Second, errors.New("apiserver unavailable"), true, true, []string{"apiserver unavailable"}},
+	} {
+		var calls []string
+		var appliedJob helperJobObject
+		podIdx := 0
+		r := rawRunnerFunc(func(_ context.Context, args []string, stdin []byte) (string, error) {
+			calls = append(calls, strings.Join(args, " "))
+			switch {
+			case len(args) >= 4 && args[2] == "get" && args[3] == "pvc":
+				return `{"spec":{"storageClassName":"portable"},"status":{"phase":"Pending"}}`, nil
+			case args[0] == "apply":
+				return "job.batch/created\n", yaml.Unmarshal(stdin, &appliedJob)
+			case args[0] == "get" && args[1] == "pods":
+				resp := tc.pods[min(podIdx, len(tc.pods)-1)]
+				podIdx++
+				return resp, nil
+			case args[0] == "get" && args[1] == "events":
+				return `{"items":[]}`, nil
+			case args[0] == "patch" && args[1] == "job":
+				return "job.batch/patched\n", nil
+			case args[0] == "delete" && args[1] == "job":
+				return "", tc.deleteErr
+			default:
+				t.Fatalf("unexpected args: %v", args)
+				return "", nil
+			}
+		})
+		ranPod := ""
+		err := runWithPVCStreamHelperJob(context.Background(), r, "team-a", "tau-get", "demo", "blob-training", "tau-pvc-get", tc.timeout, 5*time.Millisecond, func(podName string) error {
+			ranPod = podName
+			if !strings.Contains(calls[len(calls)-1], "patch job -n team-a") {
+				t.Fatalf("deadline not cleared before runFn: %v", calls)
+			}
+			return nil
+		})
+		if len(tc.wantErrs) == 0 {
+			must(t, err)
+		}
+		for _, sub := range tc.wantErrs {
+			if err == nil || !strings.Contains(err.Error(), sub) {
+				t.Fatalf("%s: err=%v, want %q", tc.name, err, sub)
+			}
+		}
+		joined, delCall := strings.Join(calls, "\n"), calls[len(calls)-1]
+		sawPatch := strings.Contains(joined, `patch job`) && strings.Contains(joined, `{"spec":{"activeDeadlineSeconds":null}}`)
+		if tc.wantRun != (ranPod == "helper-pod-1") || appliedJob.Kind != "Job" ||
+			appliedJob.Spec.ActiveDeadlineSeconds != int(pvcStreamStartupDeadline.Seconds()) ||
+			appliedJob.Spec.Template.Spec.ActiveDeadlineSeconds != 0 ||
+			sawPatch != tc.wantPatch || !strings.Contains(delCall, "--cascade=background") || strings.Contains(delCall, "--propagation-policy") {
+			t.Fatalf("%s: ranPod=%q sawPatch=%v delCall=%q job=%+v", tc.name, ranPod, sawPatch, delCall, appliedJob.Spec)
+		}
+	}
+}
+
+func TestPVCFileStreamHelperScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	srcDir, lockDir := t.TempDir(), t.TempDir()
+	lockFile := filepath.Join(lockDir, "file-stream.active")
+	binPayload := append([]byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'T', 'A', 'U'}, []byte("\n"+pvcHelperGetEndMarker+"\n")...)
+	for _, tc := range []struct {
+		file    string
+		content []byte
+		missing bool
+	}{{"weights.bin", binPayload, false}, {"empty.bin", nil, false}, {"missing.bin", nil, true}} {
+		p := filepath.Join(srcDir, tc.file)
+		if !tc.missing {
+			mustWriteFile(t, p, tc.content, 0o600)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var buf bytes.Buffer
+		n, err := streamPVCFileCommand(cancel, exec.CommandContext(ctx, "sh", "-c", pvcFileStreamHelperScript(), "helper", p, lockFile), p, "test-pvc", &buf)
+		cancel()
+		if tc.missing {
+			if err == nil || !strings.Contains(err.Error(), "result artifact not found at ") {
+				t.Fatalf("missing err = %v", err)
+			}
+			continue
+		}
+		if err != nil || n != int64(len(tc.content)) || !bytes.Equal(buf.Bytes(), tc.content) {
+			t.Fatalf("%s: got (%d, %v, %v)", tc.file, n, buf.Bytes(), err)
+		}
+		assertAbsent(t, lockFile)
+	}
+}
+
+func TestPVCStreamWatchdogKeepsActiveTransferAliveAndCleansUpIdle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	realSleep, err := exec.LookPath("sleep")
+	must(t, err)
+	binDir, lockDir := t.TempDir(), t.TempDir()
+	mustWriteFile(t, filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\nexec \"$TAU_TEST_REAL_SLEEP\" 0.05\n"), 0o700)
+	env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "TAU_TEST_REAL_SLEEP="+realSleep)
+	lockFile := filepath.Join(lockDir, "tau-stream.active")
+
+	holder := exec.Command(realSleep, "30")
+	must(t, holder.Start())
+	defer func() { _ = holder.Process.Kill(); _ = holder.Wait() }()
+	mustWriteFile(t, lockFile, []byte(strconv.Itoa(holder.Process.Pid)+" 1\n"), 0o600)
+
+	watchdog := exec.Command("sh", "-c", pvcStreamWatchdogScript(), "helper", lockFile, "3")
+	watchdog.Env = env
+	must(t, watchdog.Start())
+	done := make(chan error, 1)
+	go func() { done <- watchdog.Wait() }()
+
+	// Advancing tokens keep watchdog alive past idle_seconds (3 * 50ms); stalling exits cleanly.
+	for seq := 2; seq <= 7; seq++ {
+		select {
+		case err := <-done:
+			t.Fatalf("exited early at seq=%d: %v", seq, err)
+		case <-time.After(60 * time.Millisecond):
+			mustWriteFile(t, lockFile+".tmp", []byte(strconv.Itoa(holder.Process.Pid)+" "+strconv.Itoa(seq)+"\n"), 0o600)
+			must(t, os.Rename(lockFile+".tmp", lockFile))
+		}
+	}
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(3 * time.Second):
+		_ = watchdog.Process.Kill()
+		t.Fatal("watchdog did not exit when progress stalled")
+	}
+	// Dead holder cleans stale lock; missing lock exits cleanly.
+	_ = holder.Process.Kill()
+	_ = holder.Wait()
+	for _, lf := range []string{lockFile, filepath.Join(lockDir, "abandoned.active")} {
+		cmd := exec.Command("sh", "-c", pvcStreamWatchdogScript(), "helper", lf, "2")
+		cmd.Env = env
+		must(t, cmd.Run())
+	}
+	assertAbsent(t, lockFile)
+}
+
+func TestStreamProgressHeartbeatUpdatesHelperLockFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	realCat, err := exec.LookPath("cat")
+	must(t, err)
+	realBase64, err := exec.LookPath("base64")
+	must(t, err)
+	for _, tc := range []struct {
+		name, tool, wrapper string
+		run                 func(t *testing.T, workDir, lockFile string, env []string)
+	}{
+		{"file stream", "cat",
+			"#!/bin/sh\nfor c in aaa bbb ccc; do printf '%s' \"$c\"; sleep 0.08 </dev/null; \"$TAU_TEST_REAL_CAT\" \"$TAU_TEST_LOCK_FILE\" >>\"$TAU_TEST_OBSERVED\"; done\n",
+			func(t *testing.T, workDir, lockFile string, env []string) {
+				src := filepath.Join(workDir, "checkpoint")
+				mustWriteFile(t, src, []byte("aaabbbccc"), 0o600)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "sh", "-c", pvcFileStreamHelperScript(), "helper", src, lockFile)
+				cmd.Env = env
+				var out bytes.Buffer
+				if n, err := streamPVCFileCommandWithHeartbeat(cancel, cmd, src, "test-pvc", &out, 20*time.Millisecond); err != nil || n != 9 || out.String() != "aaabbbccc" {
+					t.Fatalf("got (%d, %q, %v)", n, out.String(), err)
+				}
+			}},
+		{"recursive listing", "base64",
+			"#!/bin/sh\nout=$(\"$TAU_TEST_REAL_BASE64\" \"$@\")\nstatus=$?\nprintf '%s\\n' \"$out\"\nsleep 0.08 </dev/null\n\"$TAU_TEST_REAL_CAT\" \"$TAU_TEST_LOCK_FILE\" >>\"$TAU_TEST_OBSERVED\"\nexit \"$status\"\n",
+			func(t *testing.T, workDir, lockFile string, env []string) {
+				srcDir := filepath.Join(workDir, "src")
+				for _, name := range []string{"a.bin", "b.bin", "c.bin"} {
+					mustWriteFile(t, filepath.Join(srcDir, name), []byte("x"), 0o600)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cmd := exec.CommandContext(ctx, "sh", "-c", pvcListHelperScript(true), "helper", srcDir, "test-complete", "0", lockFile)
+				cmd.Env = env
+				if entries, err := runPVCListCommandWithHeartbeat(cancel, cmd, srcDir, "test-pvc", "test-complete", 20*time.Millisecond); err != nil || !reflect.DeepEqual(entries, []string{"a.bin", "b.bin", "c.bin"}) {
+					t.Fatalf("entries = %v err=%v", entries, err)
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir, lockDir, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+			lockFile, observed := filepath.Join(lockDir, "stream.active"), filepath.Join(workDir, "observed")
+			mustWriteFile(t, filepath.Join(binDir, tc.tool), []byte(tc.wrapper), 0o700)
+			env := append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"), "TAU_TEST_REAL_CAT="+realCat, "TAU_TEST_REAL_BASE64="+realBase64, "TAU_TEST_LOCK_FILE="+lockFile, "TAU_TEST_OBSERVED="+observed)
+			tc.run(t, workDir, lockFile, env)
+			raw, err := os.ReadFile(observed)
+			must(t, err)
+			lines, maxSeq := strings.Split(strings.TrimSpace(string(raw)), "\n"), 0
+			for _, line := range lines {
+				if fields := strings.Fields(line); len(fields) == 2 {
+					if seq, err := strconv.Atoi(fields[1]); err == nil {
+						maxSeq = max(maxSeq, seq)
+					}
+				}
+			}
+			if len(lines) < 2 || maxSeq < 2 {
+				t.Fatalf("heartbeat did not advance beyond 1:\n%s", string(raw))
+			}
+			assertEmptyDir(t, lockDir)
+		})
+	}
+}
+
+func TestPVCObjectTypeProbeScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	root := t.TempDir()
+	extlessFile, dottedDir := filepath.Join(root, "checkpoint"), filepath.Join(root, "results.v2")
+	nestedFile := filepath.Join(dottedDir, "metrics.json")
+	mustWriteFile(t, extlessFile, []byte("weights"), 0o600)
+	mustWriteFile(t, nestedFile, []byte("{}"), 0o600)
+	for _, tc := range []struct {
+		path string
+		want pvcObjectType
+	}{{extlessFile, pvcObjectTypeFile}, {dottedDir, pvcObjectTypeDir}, {nestedFile, pvcObjectTypeFile}, {filepath.Join(root, "missing"), pvcObjectTypeMissing}} {
+		out, err := exec.Command("sh", "-c", pvcObjectTypeProbeScript(), "helper", tc.path).Output()
+		must(t, err)
+		if got, err := parsePVCObjectType(string(out)); err != nil || got != tc.want {
+			t.Fatalf("parse(%q) = (%q, %v), want %q", string(out), got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"garbage", pvcObjectTypePrefix + "weird"} {
+		if _, err := parsePVCObjectType(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
 }
