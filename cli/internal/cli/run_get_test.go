@@ -6,8 +6,12 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,25 +41,31 @@ func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
 	genDir := "/data/run/results.v2/" + artifactpublish.GenerationsDir + "/gen-1"
 	marker := genDir + "/" + artifactpublish.CompletionMarker
 	for _, tc := range []struct {
-		name, artifact, output, wantCall, wantOut, wantErr string
-		ref                                                runResultRef
-		types                                              map[string]pvcObjectType
-		files                                              map[string][]byte
-		listings                                           map[string][]string
+		name, artifact, dest, output, wantCall, wantOut, wantErr string
+		ref                                                      runResultRef
+		types                                                    map[string]pvcObjectType
+		files                                                    map[string][]byte
+		listings                                                 map[string][]string
 	}{
-		{"extensionless file", "", "raw", "probe:/data/run/checkpoint,fetchFile:/data/run/checkpoint", "weights", "",
+		{"extensionless file --dest", "", "./out", "table", "probe:/data/run/checkpoint,streamFile:/data/run/checkpoint->./out", "(7 bytes)", "",
 			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, map[string][]byte{"/data/run/checkpoint": []byte("weights")}, nil},
-		{"dotted dir listing", "", "table", "probe:/data/run/results.v2,listDir:/data/run/results.v2", "metrics.json", "",
+		{"extensionless file", "", "", "raw", "probe:/data/run/checkpoint,fetchFile:/data/run/checkpoint", "weights", "",
+			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, map[string][]byte{"/data/run/checkpoint": []byte("weights")}, nil},
+		{"dotted dir --dest", "", "./out", "table", "probe:/data/run/results.v2,streamDir:/data/run/results.v2->./out", "(2 files, 128 bytes)", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir}, nil, map[string][]string{"/data/run/results.v2": {"metrics.json", "checkpoint"}}},
+		{"dotted dir listing", "", "", "table", "probe:/data/run/results.v2,listDir:/data/run/results.v2", "metrics.json", "",
 			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir}, nil, map[string][]string{"/data/run/results.v2": {"metrics.json"}}},
-		{"dotted dir --artifact file", "metrics.json", "raw", "probe:/data/run/results.v2,probe:/data/run/results.v2/metrics.json,fetchFile:/data/run/results.v2/metrics.json", `{"ok":true}`, "",
+		{"dotted dir --artifact file --dest", "metrics.json", "./out", "table", "probe:/data/run/results.v2,probe:/data/run/results.v2/metrics.json,streamFile:/data/run/results.v2/metrics.json->./out", "(11 bytes)", "",
 			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir, "/data/run/results.v2/metrics.json": pvcObjectTypeFile}, map[string][]byte{"/data/run/results.v2/metrics.json": []byte(`{"ok":true}`)}, nil},
-		{"--artifact on file", "sub", "table", "", "", "requires a directory result path",
+		{"dotted subdir --artifact --dest", "ckpt.step1", "./out", "table", "probe:/data/run/results.v2,probe:/data/run/results.v2/ckpt.step1,streamDir:/data/run/results.v2/ckpt.step1->./out", "(1 files, 128 bytes)", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir, "/data/run/results.v2/ckpt.step1": pvcObjectTypeDir}, nil, map[string][]string{"/data/run/results.v2/ckpt.step1": {"shard-0"}}},
+		{"--artifact on file", "sub", "", "table", "", "", "requires a directory result path",
 			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, nil, nil},
-		{"missing path", "", "table", "", "", "result artifact not found at ",
+		{"missing path", "", "", "table", "", "", "result artifact not found at ",
 			runResultRef{Path: "/data/run/missing", PVC: "blob-training"}, nil, nil, nil},
-		{"non-regular remote", "", "table", "", "", "neither a regular file nor a directory",
+		{"non-regular remote", "", "", "table", "", "", "neither a regular file nor a directory",
 			runResultRef{Path: "/data/run/special", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/special": pvcObjectTypeOther}, nil, nil},
-		{"staged publication", "", "table", "fetchFile:" + marker + ",probe:" + genDir + ",listDir:" + genDir, "checkpoint", "",
+		{"staged publication --dest", "", "./out", "table", "fetchFile:" + marker + ",probe:" + genDir + ",streamDir:" + genDir + "->./out", "(1 files, 128 bytes)", "",
 			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training", Publication: artifactpublish.ModeStaged, PublicationID: "gen-1"},
 			map[string]pvcObjectType{genDir: pvcObjectTypeDir}, map[string][]byte{marker: []byte("complete gen-1\n")}, map[string][]string{genDir: {"checkpoint"}}},
 	} {
@@ -75,15 +85,23 @@ func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
 				}
 				return nil, errors.New("result artifact not found at " + p)
 			},
+			streamFile: func(_ context.Context, p, dest string) (string, int64, error) {
+				calls = append(calls, "streamFile:"+p+"->"+dest)
+				return filepath.Join(dest, filepath.Base(p)), int64(len(tc.files[p])), nil
+			},
 			listDir: func(_ context.Context, p string) ([]string, error) {
 				calls = append(calls, "listDir:"+p)
 				return tc.listings[p], nil
+			},
+			streamDir: func(_ context.Context, p, dest string) (int, int64, error) {
+				calls = append(calls, "streamDir:"+p+"->"+dest)
+				return len(tc.listings[p]), 128, nil
 			},
 		}
 		cmd := &cobra.Command{}
 		var out bytes.Buffer
 		cmd.SetOut(&out)
-		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, tc.artifact, client)
+		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, tc.artifact, tc.dest, client)
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
@@ -322,5 +340,96 @@ func TestRunGetStaysQuietWhenArtifactsPresent(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "storage.checkpoint") {
 		t.Errorf("missing-checkpoint diagnostic shown for a run with artifacts:\n%s", got)
+	}
+}
+
+func TestRunGetDestSaveAndStagedWriteSafety(t *testing.T) {
+	rawCmd := newRunGetCmd()
+	rawCmd.SetArgs([]string{"demo-run", "--dest", t.TempDir(), "--output", "raw"})
+	assertErr(t, rawCmd.Execute(), "--dest cannot be combined with --output raw")
+
+	runOut := func(fn func(*cobra.Command) error) string {
+		c := &cobra.Command{}
+		var buf bytes.Buffer
+		c.SetOut(&buf)
+		must(t, fn(c))
+		return buf.String()
+	}
+	discard := &cobra.Command{}
+	discard.SetOut(io.Discard)
+
+	// File dest (table), dir dest (json), symlink rejection, and dir summaries (table + json).
+	payload := []byte{0x00, 0x01, 'a', 'b'}
+	fileDest, dirDest := filepath.Join(t.TempDir(), "nested", "out.bin"), t.TempDir()
+	wantPath := filepath.Join(dirDest, "metrics.bin")
+	if out := runOut(func(c *cobra.Command) error {
+		return saveRunGetFile(c, "table", fileDest, "/data/runs/demo/metrics.bin", "blob-training", payload)
+	}); out != "SAVED: "+fileDest+" (4 bytes)\n" {
+		t.Fatalf("file table = %q", out)
+	}
+	if out := runOut(func(c *cobra.Command) error {
+		return writeRunGetSaved(c, "table", "/data/runs/demo", "blob-training", "./results", 3, 42, true)
+	}); out != "SAVED: ./results (3 files, 42 bytes)\n" {
+		t.Fatalf("dir table = %q", out)
+	}
+	checkJSON := func(raw string, want map[string]any) {
+		var got map[string]any
+		must(t, json.Unmarshal([]byte(raw), &got))
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("json[%q] = %#v, want %#v", k, got[k], v)
+			}
+		}
+	}
+	checkJSON(runOut(func(c *cobra.Command) error {
+		return saveRunGetFile(c, "json", dirDest, "/data/runs/demo/metrics.bin", "blob-training", payload)
+	}), map[string]any{"dest": wantPath, "bytes": float64(4), "pvc": "blob-training"})
+	checkJSON(runOut(func(c *cobra.Command) error {
+		return writeRunGetSaved(c, "json", "/data/runs/demo", "blob-training", "./results", 3, 42, true)
+	}), map[string]any{"dest": "./results", "files": float64(3), "bytes": float64(42)})
+	assertFiles(t, map[string]string{fileDest: string(payload), wantPath: string(payload)})
+	if runtime.GOOS != "windows" {
+		symDest := filepath.Join(t.TempDir(), "link.bin")
+		must(t, os.Symlink(fileDest, symDest))
+		assertErr(t, saveRunGetFile(discard, "table", symDest, "/data/runs/demo/metrics.bin", "blob-training", payload), "")
+	}
+
+	// Write failure preserves existing file and leaves no temp files; unsafe basenames rejected.
+	failDir, parent := t.TempDir(), t.TempDir()
+	target, outDir := filepath.Join(failDir, "checkpoint.bin"), filepath.Join(parent, "out")
+	mustWriteFile(t, target, []byte("last-good"), 0o644)
+	assertErr(t, writeStagedFile(target, 0o644, func(w io.Writer) error { _, _ = w.Write([]byte("corrupt")); return errors.New("disk full") }), "disk full")
+	assertFiles(t, map[string]string{target: "last-good"})
+	if entries, err := os.ReadDir(failDir); err != nil || len(entries) != 1 {
+		t.Fatalf("leftover files: %v err=%v", entries, err)
+	}
+	must(t, os.MkdirAll(outDir, 0o755))
+	unsafe := []string{`/data/runs/..\..\escape.bin`, `/data/runs/sub\file.bin`, `/data/runs/..`, `/data/runs/.`, `/`, ``, "/data/runs/bad\x00name.bin"}
+	if runtime.GOOS == "windows" {
+		unsafe = append(unsafe, `/data/runs/C:escape.bin`, `/data/runs/CON`, `/data/runs/NUL.txt`)
+	}
+	for _, rp := range unsafe {
+		assertErr(t, saveRunGetFile(discard, "table", outDir, rp, "blob-training", []byte("x")), "")
+	}
+	assertAbsent(t, filepath.Join(parent, "escape.bin"))
+	assertEmptyDir(t, outDir)
+
+	// Umask & existing private permissions preserved on POSIX.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	setTestUmask(t, 0o077)
+	uDir := t.TempDir()
+	must(t, saveRunGetFile(discard, "table", uDir, "/data/runs/demo/secret.bin", "blob-training", []byte("s")))
+	assertModes(t, map[string]os.FileMode{filepath.Join(uDir, "secret.bin"): 0o600})
+	setTestUmask(t, 0o022)
+	rDir := t.TempDir()
+	must(t, os.Chmod(rDir, 0o755))
+	for name, mode := range map[string]os.FileMode{"private.bin": 0o600, "group.bin": 0o640, "readonly.bin": 0o400} {
+		p := filepath.Join(rDir, name)
+		mustWriteFile(t, p, []byte("old"), mode)
+		must(t, saveRunGetFile(discard, "table", rDir, "/data/runs/demo/"+name, "blob-training", []byte("refreshed")))
+		assertFiles(t, map[string]string{p: "refreshed"})
+		assertModes(t, map[string]os.FileMode{p: mode})
 	}
 }

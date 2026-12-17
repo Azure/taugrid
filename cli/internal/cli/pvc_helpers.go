@@ -4,6 +4,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bufio"
 	"bytes"
 	"context"
@@ -14,7 +15,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,6 +52,9 @@ const (
 	pvcHelperListCompleteMarker        = "TAU_PVC_LIST_COMPLETE"
 	pvcHelperListFailedMarker          = "TAU_PVC_LIST_FAILED"
 	pvcHelperListSettleDelay           = 12 * time.Second
+	tarStageDirPrefix                  = ".tau-stage-"
+	tarCommitJournalFilename           = "commit-journal.json"
+	tarCommitJournalVersion            = 1
 )
 
 type managedWorkflowArtifactIndex struct {
@@ -157,6 +166,24 @@ func pvcHelperPodName(prefix, runName string) (string, error) {
 		base = "run"
 	}
 	return prefix + "-" + base + suffix, nil
+}
+
+func createTempFileInRoot(root *os.Root, prefix string, perm os.FileMode) (*os.File, string, error) {
+	for range 100 {
+		var entropy [6]byte
+		if _, err := rand.Read(entropy[:]); err != nil {
+			return nil, "", err
+		}
+		tmpName := fmt.Sprintf("%s%s.tmp", prefix, hex.EncodeToString(entropy[:]))
+		f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if err == nil {
+			return f, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", fmt.Errorf("create temporary file in %s: too many collisions", root.Name())
 }
 
 func deleteHelperJob(ctx context.Context, r kubeRawRunner, namespace, jobName string) error {
@@ -505,6 +532,27 @@ func streamPVCFileCommandWithHeartbeat(
 	return copied, nil
 }
 
+func streamPVCFileCommandToDest(
+	cancelExec context.CancelFunc,
+	cmd *exec.Cmd,
+	filePath, pvcName, dest string,
+) (string, int64, error) {
+	dir, name, displayPath, err := resolveRunGetFileTarget(dest, filePath)
+	if err != nil {
+		return "", 0, err
+	}
+	var copied int64
+	err = writeStagedFileInDir(dir, name, displayPath, 0o644, func(w io.Writer) error {
+		n, streamErr := streamPVCFileCommand(cancelExec, cmd, filePath, pvcName, w)
+		copied = n
+		return streamErr
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	return displayPath, copied, nil
+}
+
 func execFetchPVCFile(ctx context.Context, kubeContext, namespace, podName, pvcName, filePath string) ([]byte, error) {
 	var buf bytes.Buffer
 	execCtx, cancelExec := context.WithCancel(ctx)
@@ -514,6 +562,13 @@ func execFetchPVCFile(ctx context.Context, kubeContext, namespace, podName, pvcN
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func execStreamPVCFileToDest(ctx context.Context, kubeContext, namespace, podName, pvcName, filePath, dest string) (string, int64, error) {
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := kubectlExecFileStreamCommand(execCtx, kubeContext, namespace, podName, filePath)
+	return streamPVCFileCommandToDest(cancelExec, cmd, filePath, pvcName, dest)
 }
 
 func fetchPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName, filePath string) ([]byte, error) {
@@ -577,6 +632,54 @@ done
 `
 }
 
+func pvcStreamHelperScript() string {
+	return "dir=$1\nsettle_seconds=$2\nlock_file=${3:-}\nprobe=\"\"\n" +
+		pvcStreamHeartbeatScript(`if [ -n "$probe" ]; then rm -f "$probe"; fi`) +
+		fmt.Sprintf(`if [ -n "$lock_file" ]; then
+  probe="${lock_file}.probe.${main_pid}"
+else
+  probe="/tmp/tau-pvc-stream-probe.${main_pid}"
+fi
+root=$dir
+while [ "$root" != "/" ] && [ "${root%%/}" != "$root" ]; do
+  root=${root%%/}
+done
+if [ ! -d "$root" ]; then
+  echo "%s" >&2
+  exit 2
+fi
+if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit </dev/null >"$probe"; then
+  echo "%s: initial directory probe" >&2
+  exit 3
+fi
+if [ ! -s "$probe" ] && [ "$settle_seconds" -gt 0 ]; then
+  sleep "$settle_seconds" </dev/null
+  if ! find "$root" -mindepth 1 -maxdepth 1 -print -quit </dev/null >"$probe"; then
+    echo "%s: post-settle directory probe" >&2
+    exit 3
+  fi
+fi
+tar -cf - -C "$root" . </dev/null
+`, pvcHelperNotFoundMarker, pvcHelperListFailedMarker, pvcHelperListFailedMarker)
+}
+
+func execStreamPVCDirectoryToDest(ctx context.Context, kubeContext, namespace, podName, pvcName, dirPath, dest string) (int, int64, error) {
+	args := []string{
+		"exec", "-i", "-n", namespace, podName, "-c", "helper", "--",
+		"sh", "-c", pvcStreamHelperScript(), "helper",
+		dirPath,
+		strconv.Itoa(int(pvcHelperListSettleDelay.Seconds())),
+		pvcStreamLockFile,
+	}
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	cmd := exec.CommandContext(execCtx, "kubectl", args...)
+	return streamTarCommandToDest(cancelExec, cmd, dirPath, pvcName, dest)
+}
+
 func execListPVCDirectory(ctx context.Context, kubeContext, namespace, podName, pvcName, dirPath string, recursive bool) ([]string, error) {
 	completionMarker := pvcHelperListCompleteMarker + ":" + podName
 	args := []string{
@@ -632,6 +735,823 @@ func runPVCListCommandWithHeartbeat(cancelExec context.CancelFunc, cmd *exec.Cmd
 		return nil, fmt.Errorf("list %s on PVC %s: %w (%s)", dirPath, pvcName, waitErr, errText)
 	}
 	return decodePVCListLogs(dirPath, pvcName, completionMarker, string(rawOut))
+}
+
+func streamTarCommandToDest(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, dest string) (files int, total int64, err error) {
+	return streamTarCommandToDestWithHeartbeat(cancelExec, cmd, dirPath, pvcName, dest, pvcStreamHeartbeatInterval)
+}
+
+func streamTarCommandToDestWithHeartbeat(cancelExec context.CancelFunc, cmd *exec.Cmd, dirPath, pvcName, dest string, heartbeatInterval time.Duration) (files int, total int64, err error) {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, 0, err
+	}
+	streamReader, stopHeartbeat := startStreamProgressHeartbeat(cmd, stdout, heartbeatInterval)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		stopHeartbeat()
+		return 0, 0, fmt.Errorf("start kubectl exec tar: %w", err)
+	}
+	staged, extractErr := stageTarStream(streamReader, dest)
+	stopHeartbeat()
+	if staged != nil {
+		defer func() {
+			err = errors.Join(err, staged.cleanup())
+		}()
+	}
+	if extractErr != nil && cancelExec != nil {
+		cancelExec()
+	}
+	waitErr := cmd.Wait()
+	errText := strings.TrimSpace(stderr.String())
+	if extractErr != nil || waitErr != nil {
+		if strings.Contains(errText, pvcHelperNotFoundMarker) {
+			return 0, 0, fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", dirPath, pvcName)
+		}
+		if strings.Contains(errText, pvcHelperListFailedMarker) {
+			return 0, 0, fmt.Errorf("enumerate result directory %s on PVC %s: storage listing failed (stderr: %s)", dirPath, pvcName, errText)
+		}
+		if extractErr != nil {
+			return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, extractErr, errText)
+		}
+		return 0, 0, fmt.Errorf("stream %s from PVC %s: %w (%s)", dirPath, pvcName, waitErr, errText)
+	}
+	if err := staged.commit(); err != nil {
+		return 0, 0, fmt.Errorf("commit streamed %s from PVC %s: %w", dirPath, pvcName, err)
+	}
+	return staged.files, staged.total, nil
+}
+
+type stagedTarDownload struct {
+	cleanDest     string
+	destExisted   bool
+	stageName     string
+	destRoot      *os.Root
+	dirs          []string
+	filePaths     []string
+	files         int
+	total         int64
+	cleaned       bool
+	retainBackups bool
+	renameFn      func(oldname, newname string) error
+}
+
+func (s *stagedTarDownload) rename(oldname, newname string) error {
+	if s.renameFn != nil {
+		return s.renameFn(oldname, newname)
+	}
+	return s.destRoot.Rename(oldname, newname)
+}
+
+type publishedTarFile struct {
+	rel         string
+	backupRel   string
+	hadExisting bool
+}
+
+type tarCommitJournal struct {
+	Version     int                    `json:"version"`
+	StageName   string                 `json:"stage_name"`
+	CreatedDirs []string               `json:"created_dirs,omitempty"`
+	Files       []tarCommitJournalFile `json:"files"`
+}
+
+type tarCommitJournalFile struct {
+	Rel         string `json:"rel"`
+	HadExisting bool   `json:"had_existing"`
+}
+
+func isSafeJournalRelPath(p, stageName string) bool {
+	if p == "" || p == "." || !filepath.IsLocal(p) || filepath.Clean(p) != p {
+		return false
+	}
+	first := p
+	if idx := strings.IndexRune(p, os.PathSeparator); idx >= 0 {
+		first = p[:idx]
+	}
+	return first != stageName
+}
+
+func syncDirInRoot(root *os.Root, rel string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
+}
+
+func isDirEmptyInRoot(root *os.Root, dir string) (bool, error) {
+	f, err := root.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	entries, err := f.ReadDir(1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return len(entries) == 0, nil
+}
+
+func writeTarCommitJournal(root *os.Root, stageName string, journal tarCommitJournal) error {
+	raw, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	stageRoot, err := root.OpenRoot(stageName)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stageRoot.Close() }()
+	tmpFile, tmpName, err := createTempFileInRoot(stageRoot, ".commit-journal-", 0o600)
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = stageRoot.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := stageRoot.Rename(tmpName, tarCommitJournalFilename); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	syncDirInRoot(stageRoot, ".")
+	return nil
+}
+
+func recoverInterruptedTarCommits(destRoot *os.Root, cleanDest string) error {
+	dir, err := destRoot.Open(".")
+	if err != nil {
+		return err
+	}
+	entries, readErr := dir.ReadDir(-1)
+	closeErr := dir.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	type pendingStage struct {
+		name    string
+		modTime time.Time
+	}
+	var pending []pendingStage
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, tarStageDirPrefix) {
+			continue
+		}
+		sfi, err := destRoot.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if sfi.Mode()&os.ModeSymlink != 0 || !sfi.IsDir() {
+			continue
+		}
+		journalRel := filepath.Join(name, tarCommitJournalFilename)
+		jfi, err := destRoot.Lstat(journalRel)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !jfi.Mode().IsRegular() {
+			return fmt.Errorf("unsafe recovery journal %s", filepath.Join(cleanDest, journalRel))
+		}
+		pending = append(pending, pendingStage{name: name, modTime: jfi.ModTime()})
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].modTime.Equal(pending[j].modTime) {
+			return pending[i].modTime.After(pending[j].modTime)
+		}
+		return pending[i].name > pending[j].name
+	})
+	for _, stage := range pending {
+		if err := recoverTarCommitJournal(destRoot, cleanDest, stage.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recoverTarCommitJournal(destRoot *os.Root, cleanDest, stageName string) error {
+	journalRel := filepath.Join(stageName, tarCommitJournalFilename)
+	raw, err := destRoot.ReadFile(journalRel)
+	if err != nil {
+		return fmt.Errorf("read recovery journal %s: %w", filepath.Join(cleanDest, journalRel), err)
+	}
+	var journal tarCommitJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return fmt.Errorf("parse recovery journal %s: %w", filepath.Join(cleanDest, journalRel), err)
+	}
+	if journal.Version != tarCommitJournalVersion || journal.StageName != stageName {
+		return fmt.Errorf("invalid recovery journal %s", filepath.Join(cleanDest, journalRel))
+	}
+	for _, dir := range journal.CreatedDirs {
+		if !isSafeJournalRelPath(dir, stageName) {
+			return fmt.Errorf("unsafe recovery journal directory %q", dir)
+		}
+	}
+	for _, entry := range journal.Files {
+		if !isSafeJournalRelPath(entry.Rel, stageName) {
+			return fmt.Errorf("unsafe recovery journal path %q", entry.Rel)
+		}
+	}
+
+	payloadDir := filepath.Join(stageName, "payload")
+	hasPayloadDir := false
+	if pfi, err := destRoot.Lstat(payloadDir); err == nil {
+		hasPayloadDir = pfi.Mode()&os.ModeSymlink == 0 && pfi.IsDir()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	var errs []error
+	var unrestored []tarCommitJournalFile
+	retainBackups := false
+	hadNewFileErr := false
+
+	for i := len(journal.Files) - 1; i >= 0; i-- {
+		entry := journal.Files[i]
+		if entry.HadExisting {
+			backupRel := filepath.Join(stageName, "backup", entry.Rel)
+			bfi, err := destRoot.Lstat(backupRel)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				retainBackups = true
+				unrestored = append(unrestored, entry)
+				errs = append(errs, fmt.Errorf("recover %s: stat backup: %w (backup retained at %s)", entry.Rel, err, filepath.Join(cleanDest, backupRel)))
+				continue
+			}
+			if !bfi.Mode().IsRegular() {
+				retainBackups = true
+				unrestored = append(unrestored, entry)
+				errs = append(errs, fmt.Errorf("recover %s: unsafe backup path %s", entry.Rel, filepath.Join(cleanDest, backupRel)))
+				continue
+			}
+			if tfi, err := destRoot.Lstat(entry.Rel); err == nil && !tfi.Mode().IsRegular() {
+				retainBackups = true
+				unrestored = append(unrestored, entry)
+				errs = append(errs, fmt.Errorf("recover %s: unsafe destination path %s (backup retained at %s)", entry.Rel, filepath.Join(cleanDest, entry.Rel), filepath.Join(cleanDest, backupRel)))
+				continue
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				retainBackups = true
+				unrestored = append(unrestored, entry)
+				errs = append(errs, fmt.Errorf("recover %s: %w (backup retained at %s)", entry.Rel, err, filepath.Join(cleanDest, backupRel)))
+				continue
+			}
+			if err := destRoot.Rename(backupRel, entry.Rel); err != nil {
+				retainBackups = true
+				unrestored = append(unrestored, entry)
+				errs = append(errs, fmt.Errorf("restore %s: %w (backup retained at %s)", entry.Rel, err, filepath.Join(cleanDest, backupRel)))
+			}
+			continue
+		}
+		if !hasPayloadDir {
+			continue
+		}
+		stageRel := filepath.Join(payloadDir, entry.Rel)
+		if _, err := destRoot.Lstat(stageRel); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			hadNewFileErr = true
+			errs = append(errs, fmt.Errorf("recover %s: %w", entry.Rel, err))
+			continue
+		}
+		tfi, err := destRoot.Lstat(entry.Rel)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			hadNewFileErr = true
+			errs = append(errs, fmt.Errorf("recover %s: %w", entry.Rel, err))
+			continue
+		}
+		if !tfi.Mode().IsRegular() {
+			hadNewFileErr = true
+			errs = append(errs, fmt.Errorf("recover %s: unsafe destination path %s", entry.Rel, filepath.Join(cleanDest, entry.Rel)))
+			continue
+		}
+		if err := destRoot.Remove(entry.Rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+			hadNewFileErr = true
+			errs = append(errs, fmt.Errorf("recover remove %s: %w", entry.Rel, err))
+		}
+	}
+
+	for i := len(journal.CreatedDirs) - 1; i >= 0; i-- {
+		dir := journal.CreatedDirs[i]
+		dfi, err := destRoot.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("recover dir %s: %w", dir, err))
+			continue
+		}
+		if dfi.Mode()&os.ModeSymlink != 0 || !dfi.IsDir() {
+			continue
+		}
+		if err := destRoot.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			empty, emptyErr := isDirEmptyInRoot(destRoot, dir)
+			if emptyErr == nil && !empty {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("recover remove dir %s: %w", dir, err))
+		}
+	}
+
+	if len(errs) > 0 {
+		if retainBackups {
+			if runtime.GOOS != "windows" {
+				_ = destRoot.Chmod(stageName, 0o700)
+				_ = destRoot.Chmod(filepath.Join(stageName, "backup"), 0o700)
+			}
+			if !hadNewFileErr {
+				slices.Reverse(unrestored)
+				_ = writeTarCommitJournal(destRoot, stageName, tarCommitJournal{
+					Version:   tarCommitJournalVersion,
+					StageName: stageName,
+					Files:     unrestored,
+				})
+				_ = destRoot.RemoveAll(payloadDir)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	if err := destRoot.Remove(journalRel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	syncDirInRoot(destRoot, stageName)
+	return destRoot.RemoveAll(stageName)
+}
+
+func (s *stagedTarDownload) commit() error {
+	var dirsToCreate []string
+	for _, dir := range s.dirs {
+		if fi, err := s.destRoot.Lstat(dir); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, dir))
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			dirsToCreate = append(dirsToCreate, dir)
+		} else {
+			return err
+		}
+	}
+	existingPerms := make(map[string]os.FileMode, len(s.filePaths))
+	journalFiles := make([]tarCommitJournalFile, 0, len(s.filePaths))
+	for _, rel := range s.filePaths {
+		hadExisting := false
+		if fi, err := s.destRoot.Lstat(rel); err == nil {
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, rel))
+			}
+			existingPerms[rel] = fi.Mode().Perm()
+			hadExisting = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		journalFiles = append(journalFiles, tarCommitJournalFile{
+			Rel:         rel,
+			HadExisting: hadExisting,
+		})
+	}
+	if runtime.GOOS != "windows" {
+		for _, rel := range s.filePaths {
+			existingPerm, ok := existingPerms[rel]
+			if !ok {
+				continue
+			}
+			stageRel := filepath.Join(s.stageName, "payload", rel)
+			stagedInfo, err := s.destRoot.Lstat(stageRel)
+			if err != nil {
+				return err
+			}
+			stagedPerm := stagedInfo.Mode().Perm()
+			finalPerm := stagedPerm & existingPerm
+			if finalPerm != stagedPerm {
+				if err := s.destRoot.Chmod(stageRel, finalPerm); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	journal := tarCommitJournal{
+		Version:     tarCommitJournalVersion,
+		StageName:   s.stageName,
+		CreatedDirs: dirsToCreate,
+		Files:       journalFiles,
+	}
+	journalRel := filepath.Join(s.stageName, tarCommitJournalFilename)
+	if err := writeTarCommitJournal(s.destRoot, s.stageName, journal); err != nil {
+		return fmt.Errorf("record commit recovery state: %w", err)
+	}
+
+	var createdDirs []string
+	var published []publishedTarFile
+	rollback := func(extraUnrestored ...tarCommitJournalFile) error {
+		var rbErrs []error
+		unrestored := append([]tarCommitJournalFile(nil), extraUnrestored...)
+		for i := len(published) - 1; i >= 0; i-- {
+			entry := published[i]
+			if entry.hadExisting {
+				if err := s.rename(entry.backupRel, entry.rel); err != nil {
+					s.retainBackups = true
+					unrestored = append(unrestored, tarCommitJournalFile{
+						Rel:         entry.rel,
+						HadExisting: true,
+					})
+					rbErrs = append(rbErrs, fmt.Errorf("restore %s: %w (backup retained at %s)", entry.rel, err, filepath.Join(s.cleanDest, entry.backupRel)))
+				}
+			} else {
+				if err := s.destRoot.Remove(entry.rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+					rbErrs = append(rbErrs, fmt.Errorf("remove %s: %w", entry.rel, err))
+				}
+			}
+		}
+		for i := len(createdDirs) - 1; i >= 0; i-- {
+			if err := s.destRoot.Remove(createdDirs[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Errorf("remove dir %s: %w", createdDirs[i], err))
+			}
+		}
+		if s.retainBackups {
+			slices.Reverse(unrestored)
+			_ = writeTarCommitJournal(s.destRoot, s.stageName, tarCommitJournal{
+				Version:   tarCommitJournalVersion,
+				StageName: s.stageName,
+				Files:     unrestored,
+			})
+		} else {
+			_ = s.destRoot.Remove(journalRel)
+			syncDirInRoot(s.destRoot, s.stageName)
+		}
+		return errors.Join(rbErrs...)
+	}
+
+	for _, dir := range s.dirs {
+		if _, err := s.destRoot.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+			if !slices.Contains(journal.CreatedDirs, dir) {
+				journal.CreatedDirs = append(journal.CreatedDirs, dir)
+				if err := writeTarCommitJournal(s.destRoot, s.stageName, journal); err != nil {
+					return errors.Join(err, rollback())
+				}
+			}
+			if err := s.destRoot.Mkdir(dir, 0o755); err != nil {
+				return errors.Join(err, rollback())
+			}
+			createdDirs = append(createdDirs, dir)
+		} else if err != nil {
+			return errors.Join(err, rollback())
+		}
+	}
+	for i, rel := range s.filePaths {
+		stageRel := filepath.Join(s.stageName, "payload", rel)
+		backupRel := filepath.Join(s.stageName, "backup", rel)
+		hadExisting := false
+		if fi, err := s.destRoot.Lstat(rel); err == nil {
+			if !fi.Mode().IsRegular() {
+				return errors.Join(fmt.Errorf("unsafe destination path %s", filepath.Join(s.cleanDest, rel)), rollback())
+			}
+			if !journal.Files[i].HadExisting {
+				journal.Files[i].HadExisting = true
+				if err := writeTarCommitJournal(s.destRoot, s.stageName, journal); err != nil {
+					return errors.Join(err, rollback())
+				}
+			}
+			if err := s.destRoot.MkdirAll(filepath.Dir(backupRel), 0o700); err != nil {
+				return errors.Join(err, rollback())
+			}
+			if err := s.rename(rel, backupRel); err != nil {
+				return errors.Join(err, rollback())
+			}
+			hadExisting = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(err, rollback())
+		}
+		if err := s.rename(stageRel, rel); err != nil {
+			var restoreCurErr error
+			var curUnrestored []tarCommitJournalFile
+			if hadExisting {
+				if rbErr := s.rename(backupRel, rel); rbErr != nil {
+					s.retainBackups = true
+					curUnrestored = append(curUnrestored, tarCommitJournalFile{
+						Rel:         rel,
+						HadExisting: true,
+					})
+					restoreCurErr = fmt.Errorf("restore %s: %w (backup retained at %s)", rel, rbErr, filepath.Join(s.cleanDest, backupRel))
+				}
+			}
+			return errors.Join(err, restoreCurErr, rollback(curUnrestored...))
+		}
+		published = append(published, publishedTarFile{
+			rel:         rel,
+			backupRel:   backupRel,
+			hadExisting: hadExisting,
+		})
+	}
+	if err := s.destRoot.Remove(journalRel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	syncDirInRoot(s.destRoot, s.stageName)
+	if err := s.destRoot.RemoveAll(s.stageName); err != nil {
+		return err
+	}
+	s.stageName = ""
+	s.destExisted = true
+	return nil
+}
+
+func (s *stagedTarDownload) cleanup() error {
+	if s == nil || s.cleaned {
+		return nil
+	}
+	s.cleaned = true
+	var errs []error
+	if s.destRoot != nil {
+		if s.stageName != "" {
+			if s.retainBackups {
+				if runtime.GOOS != "windows" {
+					_ = s.destRoot.Chmod(s.stageName, 0o700)
+					_ = s.destRoot.Chmod(filepath.Join(s.stageName, "backup"), 0o700)
+				}
+				payloadDir := filepath.Join(s.stageName, "payload")
+				if err := s.destRoot.RemoveAll(payloadDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+			} else {
+				if err := s.destRoot.RemoveAll(s.stageName); err != nil && !errors.Is(err, os.ErrNotExist) {
+					errs = append(errs, err)
+				}
+			}
+		}
+		if err := s.destRoot.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.destRoot = nil
+	}
+	if !s.destExisted && !s.retainBackups && s.cleanDest != "" {
+		_ = os.Remove(s.cleanDest)
+	}
+	return errors.Join(errs...)
+}
+
+func isCaseInsensitiveRoot(root *os.Root) (bool, error) {
+	const lowerName = ".tau-case-probe-a"
+	const upperName = ".tau-case-probe-A"
+	f, err := root.OpenFile(lowerName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, err
+	}
+	closeErr := f.Close()
+	defer func() {
+		_ = root.Remove(lowerName)
+	}()
+	if closeErr != nil {
+		return false, closeErr
+	}
+	_, err = root.Lstat(upperName)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func extractTarStream(r io.Reader, dest string) (files int, total int64, err error) {
+	return extractTarStreamWithCaseSensitivity(r, dest, false)
+}
+
+func extractTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsensitive bool) (files int, total int64, err error) {
+	staged, err := stageTarStreamWithCaseSensitivity(r, dest, forceCaseInsensitive)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() {
+		err = errors.Join(err, staged.cleanup())
+	}()
+	if err := staged.commit(); err != nil {
+		return 0, 0, err
+	}
+	return staged.files, staged.total, nil
+}
+
+func stageTarStream(r io.Reader, dest string) (*stagedTarDownload, error) {
+	return stageTarStreamWithCaseSensitivity(r, dest, false)
+}
+
+func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsensitive bool) (*stagedTarDownload, error) {
+	if dest == "" {
+		return nil, fmt.Errorf("destination path is empty")
+	}
+	cleanDest := filepath.Clean(dest)
+	destExisted := false
+	if fi, err := os.Lstat(cleanDest); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, fmt.Errorf("destination %s must be a non-symlink directory", cleanDest)
+		}
+		destExisted = true
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.MkdirAll(cleanDest, 0o755); err != nil {
+		return nil, err
+	}
+	s := &stagedTarDownload{
+		cleanDest:   cleanDest,
+		destExisted: destExisted,
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = s.cleanup()
+		}
+	}()
+	destRoot, err := os.OpenRoot(cleanDest)
+	if err != nil {
+		return nil, err
+	}
+	s.destRoot = destRoot
+	if err := recoverInterruptedTarCommits(destRoot, cleanDest); err != nil {
+		return nil, err
+	}
+	stageDir, err := os.MkdirTemp(cleanDest, tarStageDirPrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	s.stageName = filepath.Base(stageDir)
+	payloadDir := filepath.Join(s.stageName, "payload")
+	if err := destRoot.Mkdir(payloadDir, 0o700); err != nil {
+		return nil, err
+	}
+	stageRoot, err := destRoot.OpenRoot(payloadDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = stageRoot.Close()
+	}()
+	caseInsensitive := forceCaseInsensitive
+	if !caseInsensitive {
+		caseInsensitive, err = isCaseInsensitiveRoot(stageRoot)
+		if err != nil {
+			return nil, err
+		}
+	}
+	seenDirs := map[string]string{}
+	seenFiles := map[string]string{}
+	recordedDirs := map[string]bool{}
+	tr := tar.NewReader(r)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			succeeded = true
+			return s, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read tar stream: %w", err)
+		}
+		if hdr.Name == "" || strings.HasPrefix(hdr.Name, "/") || strings.ContainsAny(hdr.Name, "\\\x00") ||
+			filepath.IsAbs(hdr.Name) || filepath.VolumeName(hdr.Name) != "" || slices.Contains(strings.Split(hdr.Name, "/"), "..") {
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		rel := path.Clean(hdr.Name)
+		if !filepath.IsLocal(rel) {
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		nativeRel := filepath.FromSlash(rel)
+		if !filepath.IsLocal(nativeRel) {
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		if rel == "." && hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		if rel == "." || (hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg) {
+			return nil, fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
+		}
+		parts := strings.Split(rel, "/")
+		if parts[0] == s.stageName {
+			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		cur := ""
+		curSlash := ""
+		for i, part := range parts {
+			if cur == "" {
+				cur = part
+				curSlash = part
+			} else {
+				cur = filepath.Join(cur, part)
+				curSlash = curSlash + "/" + part
+			}
+			isFile := hdr.Typeflag == tar.TypeReg && i == len(parts)-1
+			key := curSlash
+			if caseInsensitive {
+				key = strings.ToLower(curSlash)
+			}
+			if isFile {
+				if prev, exists := seenFiles[key]; exists {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+				if prev, exists := seenDirs[key]; exists {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+			} else {
+				if prev, exists := seenFiles[key]; exists {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+				if prev, exists := seenDirs[key]; exists && prev != curSlash {
+					return nil, fmt.Errorf("destination path collision between %q and %q", prev, curSlash)
+				}
+			}
+			if fi, err := destRoot.Lstat(cur); err == nil && ((!isFile && !fi.IsDir()) || (isFile && !fi.Mode().IsRegular())) {
+				return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			stageExisted := false
+			if fi, err := stageRoot.Lstat(cur); err == nil {
+				stageExisted = true
+				if (!isFile && !fi.IsDir()) || (isFile && !fi.Mode().IsRegular()) {
+					return nil, fmt.Errorf("unsafe destination path %s", filepath.Join(cleanDest, cur))
+				}
+				if isFile {
+					return nil, fmt.Errorf("destination path collision for %q", curSlash)
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			} else if !isFile {
+				if err := stageRoot.Mkdir(cur, 0o755); err != nil {
+					return nil, err
+				}
+			}
+			if !isFile {
+				if _, exists := seenDirs[key]; !exists {
+					if stageExisted {
+						return nil, fmt.Errorf("destination path collision for %q", curSlash)
+					}
+					seenDirs[key] = curSlash
+				}
+				if !recordedDirs[cur] {
+					recordedDirs[cur] = true
+					s.dirs = append(s.dirs, cur)
+				}
+			}
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		mode := os.FileMode(0o644)
+		if hdr.Mode&0o111 != 0 {
+			mode = 0o755
+		}
+		f, err := stageRoot.OpenFile(nativeRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("destination path collision for %q", rel)
+			}
+			return nil, err
+		}
+		n, copyErr := io.Copy(f, tr)
+		if err := errors.Join(copyErr, f.Close()); err != nil {
+			return nil, err
+		}
+		fileKey := rel
+		if caseInsensitive {
+			fileKey = strings.ToLower(rel)
+		}
+		seenFiles[fileKey] = rel
+		s.filePaths = append(s.filePaths, nativeRel)
+		s.files++
+		s.total += n
+	}
 }
 
 func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
