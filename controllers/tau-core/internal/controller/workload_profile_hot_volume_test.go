@@ -234,7 +234,7 @@ func TestWorkloadProfileHotVolumeRespectsResourceGroups(t *testing.T) {
 			queue := testObservedClusterQueue("research-cq", nil, true)
 			queue.Object["spec"] = map[string]any{"resourceGroups": []any{
 				map[string]any{"coveredResources": []any{"cpu", "memory"}, "flavors": []any{map[string]any{"name": "default"}}},
-				map[string]any{"coveredResources": []any{nvidiaGPUResourceName}, "flavors": []any{map[string]any{"name": "h200"}}},
+				map[string]any{"coveredResources": []any{nvidiaGPUResourceName}, "flavors": []any{testGPUQueueFlavor("h200", "8", nil)}},
 			}}
 			objects = append(objects, queue, testResourceFlavor("default", "gpu-topology"), testHotStorageCapacity(test.capacityNode, test.capacityNode))
 			workloadProfile := testHotVolumeProfile()
@@ -254,6 +254,68 @@ func TestWorkloadProfileHotVolumeRespectsResourceGroups(t *testing.T) {
 			assertCondition(t, conditions, profile.ConditionReady, test.status)
 		})
 	}
+}
+
+func TestWorkloadProfileHotVolumeSkipsFlavorsWithoutGPUQuota(t *testing.T) {
+	waitForFirstConsumer := storagev1.VolumeBindingWaitForFirstConsumer
+	zero := "0"
+	tests := []struct {
+		name           string
+		h200Quota      string
+		a100Quota      string
+		cohort         string
+		borrowingLimit *string
+		status         metav1.ConditionStatus
+		reason         string
+		message        string
+	}{
+		{"flavor without GPU quota outside a cohort", "8", "0", "", nil, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"flavor without GPU quota that can borrow", "8", "0", "pool", nil, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
+		{"flavor without GPU quota or borrowing limit", "8", "0", "pool", &zero, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"no flavor has GPU quota", "0", "0", "", nil, metav1.ConditionFalse, "HotVolumeNotReady", "ResourceFlavors (h200, a100) have no nvidia.com/gpu quota"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			objects := hotVolumeProfileDependencies(&waitForFirstConsumer)
+			for _, omit := range []string{"clusterqueue/research-cq", "resourceflavor/a100"} {
+				objects = omitHotVolumeObject(objects, omit)
+			}
+			queue := testObservedClusterQueue("research-cq", nil, true)
+			spec := map[string]any{"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{nvidiaGPUResourceName},
+				"flavors": []any{
+					testGPUQueueFlavor("h200", test.h200Quota, nil),
+					testGPUQueueFlavor("a100", test.a100Quota, test.borrowingLimit),
+				},
+			}}}
+			if test.cohort != "" {
+				spec["cohortName"] = test.cohort
+			}
+			queue.Object["spec"] = spec
+			objects = append(objects, queue, testHotResourceFlavor("a100", "gpu-topology", "a100"))
+			workloadProfile := testHotVolumeProfile()
+			workloadProfile.GPUsPerWorker = 1
+			cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{workloadProfile})
+			reconciler := &TauClusterReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()}
+
+			state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+			if err != nil {
+				t.Fatalf("observeWorkloadProfiles() error = %v", err)
+			}
+			hot := findCondition(state.status.Profiles[0].Conditions, profile.ConditionHotVolumeReady)
+			if hot == nil || hot.Status != test.status || hot.Reason != test.reason || !strings.Contains(hot.Message, test.message) {
+				t.Fatalf("HotVolumeReady = %#v, want %s/%s containing %q", hot, test.status, test.reason, test.message)
+			}
+		})
+	}
+}
+
+func testGPUQueueFlavor(name, nominalQuota string, borrowingLimit *string) map[string]any {
+	quota := map[string]any{"name": nvidiaGPUResourceName, "nominalQuota": nominalQuota}
+	if borrowingLimit != nil {
+		quota["borrowingLimit"] = *borrowingLimit
+	}
+	return map[string]any{"name": name, "resources": []any{quota}}
 }
 
 func TestMultiKueueHotVolumeProfileIsInvalid(t *testing.T) {

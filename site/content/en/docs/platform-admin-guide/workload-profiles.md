@@ -166,7 +166,7 @@ these cases:
 - the StorageClass doesn't exist;
 - the StorageClass doesn't use `WaitForFirstConsumer`;
 - a resource group the profile requests from has no flavor with a
-  `topologyName`;
+  `topologyName`, or no flavor that can admit the profile's GPUs;
 - a flavor that runs can be admitted to matches no node;
 - no `CSIStorageCapacity` for the StorageClass reports free capacity on any
   node of a flavor that runs can be admitted to.
@@ -175,9 +175,13 @@ Kueue picks one flavor in each resource group when it admits a run, and the
 run's pods get only that flavor's `nodeLabels`. So the controller checks each
 flavor on its own, not the nodes of all flavors together. TauGrid runs request
 topology placement, and Kueue skips flavors without a `topologyName` for them.
-So the condition doesn't check those flavors, and its message names them. A
-flavor's nodes are the nodes that match its `nodeLabels` and, in every other
-resource group the profile requests from, at least one flavor's `nodeLabels`.
+So the condition doesn't check those flavors, and its message names them. For a
+profile with `gpusPerWorker` greater than zero, it also skips flavors that
+can't admit GPUs: flavors with an `nvidia.com/gpu` `nominalQuota` of zero,
+unless the ClusterQueue is in a cohort and the flavor's `borrowingLimit`
+isn't zero. A flavor's nodes are the nodes that match its `nodeLabels` and, in
+every other resource group the profile requests from, at least one flavor's
+`nodeLabels`.
 A GPU-only resource group applies only when `gpusPerWorker` is greater than
 zero.
 

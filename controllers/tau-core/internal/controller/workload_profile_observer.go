@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -695,6 +697,9 @@ func (r *TauClusterReconciler) observeHotVolume(
 			}
 			var candidates, withoutTopology []string
 			for _, flavor := range group.flavors {
+				if _, noGPUs := group.withoutGPUQuota[flavor]; noGPUs && workloadProfile.GPUsPerWorker > 0 {
+					continue
+				}
 				if flavorTopologyNames[flavor] == "" {
 					withoutTopology = append(withoutTopology, flavor)
 				} else {
@@ -704,10 +709,16 @@ func (r *TauClusterReconciler) observeHotVolume(
 			for _, flavor := range withoutTopology {
 				skipped = append(skipped, fmt.Sprintf("%s in ClusterQueue %s", flavor, clusterQueueName))
 			}
+			if len(candidates) == 0 && len(withoutTopology) == 0 {
+				configIssues = append(configIssues, fmt.Sprintf(
+					"ClusterQueue %s has a resource group whose ResourceFlavors (%s) have no %s quota",
+					clusterQueueName, strings.Join(group.flavors, ", "), nvidiaGPUResourceName))
+				continue
+			}
 			if len(candidates) == 0 {
 				configIssues = append(configIssues, fmt.Sprintf(
 					"ClusterQueue %s has a resource group whose ResourceFlavors (%s) all lack a topologyName",
-					clusterQueueName, strings.Join(group.flavors, ", ")))
+					clusterQueueName, strings.Join(withoutTopology, ", ")))
 				continue
 			}
 			for _, flavor := range candidates {
@@ -831,6 +842,7 @@ func optionalNestedString(obj *unstructured.Unstructured, fields ...string) (str
 type clusterQueueResourceGroup struct {
 	coveredResources []string
 	flavors          []string
+	withoutGPUQuota  map[string]struct{}
 }
 
 func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clusterQueueResourceGroup, error) {
@@ -840,6 +852,10 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 	}
 	if !found {
 		return nil, nil
+	}
+	cohort, _, err := unstructured.NestedString(clusterQueue.Object, "spec", "cohortName")
+	if err != nil {
+		return nil, err
 	}
 	groups := make([]clusterQueueResourceGroup, 0, len(resourceGroups))
 	for groupIndex, rawGroup := range resourceGroups {
@@ -872,11 +888,58 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 			if !found || strings.TrimSpace(name) == "" {
 				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d].name is required", groupIndex, flavorIndex)
 			}
-			parsed.flavors = append(parsed.flavors, strings.TrimSpace(name))
+			name = strings.TrimSpace(name)
+			parsed.flavors = append(parsed.flavors, name)
+			if !slices.Contains(coveredResources, nvidiaGPUResourceName) {
+				continue
+			}
+			admitsGPUs, err := flavorAdmitsGPUs(flavor, cohort != "")
+			if err != nil {
+				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d]: %w", groupIndex, flavorIndex, err)
+			}
+			if !admitsGPUs {
+				if parsed.withoutGPUQuota == nil {
+					parsed.withoutGPUQuota = make(map[string]struct{})
+				}
+				parsed.withoutGPUQuota[name] = struct{}{}
+			}
 		}
 		groups = append(groups, parsed)
 	}
 	return groups, nil
+}
+
+func flavorAdmitsGPUs(flavor map[string]any, inCohort bool) (bool, error) {
+	resources, _, err := unstructured.NestedSlice(flavor, "resources")
+	if err != nil {
+		return false, err
+	}
+	for _, rawResource := range resources {
+		quota, ok := rawResource.(map[string]any)
+		if !ok || quota["name"] != nvidiaGPUResourceName {
+			continue
+		}
+		nominal, err := resource.ParseQuantity(fmt.Sprint(quota["nominalQuota"]))
+		if err != nil {
+			return false, fmt.Errorf("invalid %s nominalQuota: %w", nvidiaGPUResourceName, err)
+		}
+		if nominal.Sign() > 0 {
+			return true, nil
+		}
+		if !inCohort {
+			return false, nil
+		}
+		rawLimit, found := quota["borrowingLimit"]
+		if !found || rawLimit == nil {
+			return true, nil
+		}
+		limit, err := resource.ParseQuantity(fmt.Sprint(rawLimit))
+		if err != nil {
+			return false, fmt.Errorf("invalid %s borrowingLimit: %w", nvidiaGPUResourceName, err)
+		}
+		return limit.Sign() > 0, nil
+	}
+	return false, nil
 }
 
 func clusterQueueAdmissionCheckNames(clusterQueue *unstructured.Unstructured) ([]string, error) {
