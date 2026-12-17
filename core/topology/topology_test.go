@@ -409,3 +409,22 @@ func TestBuild_NoTopologyIntentNoops(t *testing.T) {
 		t.Fatalf("plain profile should produce empty plan: %#v", plan)
 	}
 }
+
+func TestValidateGPUClassNodeSelector(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gpuClass string
+		selector map[string]string
+		wantErr  bool
+	}{
+		{"absent label", GPUClassH200141GB, map[string]string{"tau.azure.com/site": "east"}, false},
+		{"matching label", GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: GPUClassH200141GB}, false},
+		{"empty label with concrete class", GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: ""}, true},
+		{"empty label with any", GPUClassAny, map[string]string{workloadmeta.NodeLabelGPUClass: ""}, true},
+		{"case mismatch", GPUClassH200141GB, map[string]string{workloadmeta.NodeLabelGPUClass: "H200-141GB"}, true},
+	} {
+		if err := ValidateGPUClassNodeSelector(tc.gpuClass, tc.selector); (err != nil) != tc.wantErr {
+			t.Errorf("%s: err = %v, wantErr=%v", tc.name, err, tc.wantErr)
+		}
+	}
+}

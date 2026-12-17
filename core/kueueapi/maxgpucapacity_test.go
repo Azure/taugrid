@@ -5,7 +5,10 @@ package kueueapi
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func clusterQueueFrom(t *testing.T, raw string) ClusterQueue {
@@ -79,5 +82,125 @@ func TestMaxGPUCapacityIncludesBorrowingLimitPerFlavor(t *testing.T) {
     ]}]}}`)
 	if got, ok := cq.MaxGPUCapacity("", "nvidia.com/gpu"); !ok || got != 12 {
 		t.Errorf("MaxGPUCapacity(\"\") = (%d, %v), want (12, true)", got, ok)
+	}
+}
+
+func TestGPUCapacityDistinguishesOmittedCohortBorrowingLimitFromExplicitZero(t *testing.T) {
+	cq := clusterQueueFrom(t, `{"spec":{"cohortName":"shared-cohort","resourceGroups":[{"flavors":[
+      {"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]},
+      {"name":"h200-null","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":null}]},
+      {"name":"h100-zero-str","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":"0"}]},
+      {"name":"h100-zero-num","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0","borrowingLimit":0}]},
+      {"name":"a100-partial-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4"}]},
+      {"name":"a100-partial-zero","resources":[{"name":"nvidia.com/gpu","nominalQuota":"4","borrowingLimit":"0"}]}
+    ]}]}}`)
+	for _, tc := range []struct {
+		flavor    string
+		wantCap   ResourceCapacity
+		wantHas   bool
+		req       int64
+		wantAdmit bool
+	}{
+		{"a100-omitted", ResourceCapacity{0, true}, true, 8, true},
+		{"h200-null", ResourceCapacity{0, true}, true, 8, true},
+		{"h100-zero-str", ResourceCapacity{0, false}, false, 1, false},
+		{"h100-zero-num", ResourceCapacity{0, false}, false, 1, false},
+		{"a100-partial-omitted", ResourceCapacity{4, true}, true, 8, true},
+		{"a100-partial-zero", ResourceCapacity{4, false}, true, 8, false},
+	} {
+		got, ok := cq.GPUCapacity(tc.flavor, GPUResourceDevicePlugin)
+		if !ok || got != tc.wantCap || got.HasCapacity() != tc.wantHas || got.CanAdmit(tc.req) != tc.wantAdmit {
+			t.Errorf("%s: GPUCapacity=(%+v,%v) has=%v admit(%d)=%v", tc.flavor, got, ok, got.HasCapacity(), tc.req, got.CanAdmit(tc.req))
+		}
+	}
+	if f, cap, ok := cq.BestGPUFlavor(map[string]bool{"a100-omitted": true}, GPUResourceDevicePlugin); !ok || f != "a100-omitted" || !cap.Unbounded {
+		t.Fatalf("BestGPUFlavor(a100-omitted) = (%q, %+v, %v)", f, cap, ok)
+	}
+	if f, cap, ok := cq.BestGPUFlavor(map[string]bool{"h100-zero-str": true, "h100-zero-num": true}, GPUResourceDevicePlugin); ok {
+		t.Fatalf("BestGPUFlavor(explicit zero) = (%q, %+v, %v), want false", f, cap, ok)
+	}
+	noCohort := clusterQueueFrom(t, `{"spec":{"resourceGroups":[{"flavors":[{"name":"a100-omitted","resources":[{"name":"nvidia.com/gpu","nominalQuota":"0"}]}]}]}}`)
+	if got, ok := noCohort.GPUCapacity("a100-omitted", GPUResourceDevicePlugin); !ok || got.HasCapacity() || got.Unbounded {
+		t.Fatalf("non-cohort GPUCapacity = (%+v, %v), want bounded zero", got, ok)
+	}
+}
+
+func TestClusterQueueFromUnstructuredSharesQuotaAndValidationContract(t *testing.T) {
+	flavor := func(name string, quota map[string]any) map[string]any {
+		if quota == nil {
+			return map[string]any{"name": name}
+		}
+		quota["name"] = GPUResourceDevicePlugin
+		return map[string]any{"name": name, "resources": []any{quota}}
+	}
+	rawObj := map[string]any{
+		"apiVersion": "kueue.x-k8s.io/v1beta2",
+		"kind":       "ClusterQueue",
+		"metadata":   map[string]any{"name": "shared-cq"},
+		"spec": map[string]any{
+			"cohort": "legacy-cohort",
+			"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{GPUResourceDevicePlugin},
+				"flavors": []any{
+					flavor("a100-omitted", map[string]any{"nominalQuota": "0"}),
+					flavor("h200-null", map[string]any{"nominalQuota": "0", "borrowingLimit": nil}),
+					flavor("h100-zero-str", map[string]any{"nominalQuota": "0", "borrowingLimit": "0"}),
+					flavor("h100-zero-num", map[string]any{"nominalQuota": int64(0), "borrowingLimit": int64(0)}),
+					flavor("a100-capped", map[string]any{"nominalQuota": "2", "borrowingLimit": "6"}),
+					flavor("covered-fallback", nil),
+				},
+			}},
+		},
+		"status": map[string]any{"conditions": "not-a-slice"}, // malformed status must not break spec decode
+	}
+	fromU, err := ClusterQueueFromUnstructured(&unstructured.Unstructured{Object: rawObj})
+	if err != nil || fromU.Cohort() != "legacy-cohort" {
+		t.Fatalf("ClusterQueueFromUnstructured = (cohort=%q, err=%v)", fromU.Cohort(), err)
+	}
+	specJSON, err := json.Marshal(map[string]any{"metadata": rawObj["metadata"], "spec": rawObj["spec"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromJ := clusterQueueFrom(t, string(specJSON))
+	rg := fromU.Spec.ResourceGroups[0]
+	for i, tc := range []struct {
+		flavor             string
+		admit8, admit9, eq bool
+	}{
+		{"a100-omitted", true, true, true},
+		{"h200-null", true, true, true},
+		{"h100-zero-str", false, false, true},
+		{"h100-zero-num", false, false, true},
+		{"a100-capped", true, false, true},
+		{"covered-fallback", true, true, false},
+	} {
+		if fromU.FlavorCanAdmitResource(rg, rg.Flavors[i], GPUResourceDevicePlugin, 8) != tc.admit8 ||
+			fromU.FlavorCanAdmitResource(rg, rg.Flavors[i], GPUResourceDevicePlugin, 9) != tc.admit9 {
+			t.Errorf("%s: FlavorCanAdmitResource mismatch", tc.flavor)
+		}
+		if tc.eq {
+			uCap, uOK := fromU.GPUCapacity(tc.flavor, GPUResourceDevicePlugin)
+			jCap, jOK := fromJ.GPUCapacity(tc.flavor, GPUResourceDevicePlugin)
+			if uOK != jOK || uCap != jCap {
+				t.Errorf("%s: unstructured (%+v,%v) != JSON (%+v,%v)", tc.flavor, uCap, uOK, jCap, jOK)
+			}
+		}
+	}
+	if fromU.FlavorCanAdmitResource(rg, rg.Flavors[5], GPUResource, 1) {
+		t.Fatal("covered-fallback unexpectedly admitted absent resource")
+	}
+
+	for _, tc := range []struct {
+		obj     *unstructured.Unstructured
+		wantErr string
+	}{
+		{nil, "nil"},
+		{&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"resourceGroups": []any{"bad"}}}}, "spec.resourceGroups[0] must be an object"},
+		{&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"resourceGroups": []any{map[string]any{"flavors": []any{"bad"}}}}}}, "spec.resourceGroups[0].flavors[0] must be an object"},
+		{&unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"resourceGroups": []any{map[string]any{"flavors": []any{map[string]any{"name": "  "}}}}}}}, "spec.resourceGroups[0].flavors[0].name is required"},
+	} {
+		if _, err := ClusterQueueFromUnstructured(tc.obj); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("ClusterQueueFromUnstructured err = %v, want %q", err, tc.wantErr)
+		}
 	}
 }
