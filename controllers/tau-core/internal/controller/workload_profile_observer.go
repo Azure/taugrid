@@ -235,6 +235,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 	flavorIssues := make([]string, 0)
 	topologyNames := make(map[string]struct{})
 	flavorNodeLabels := make(map[string]map[string]string)
+	flavorTopologyNames := make(map[string]string)
 	for _, name := range sortedSet(flavorNames) {
 		flavor := newQueueObject(resourceFlavorGVK)
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, flavor); err != nil {
@@ -257,6 +258,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 		if topologyName != "" {
 			topologyNames[topologyName] = struct{}{}
 		}
+		flavorTopologyNames[name] = topologyName
 		nodeLabels, _, err := unstructured.NestedStringMap(flavor.Object, "spec", "nodeLabels")
 		if err != nil {
 			flavorsOK = false
@@ -344,7 +346,8 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 
 	hotVolumeOK := true
 	if normalized.HotVolume != nil {
-		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups, flavorNodeLabels, generation)
+		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups,
+			flavorNodeLabels, flavorTopologyNames, generation)
 		observationErr = errors.Join(observationErr, err)
 		hotVolumeOK = hotCondition.Status == metav1.ConditionTrue
 		resolved.Conditions = append(resolved.Conditions, hotCondition)
@@ -616,6 +619,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 	flavorsOK bool,
 	clusterQueueGroups map[string][]clusterQueueResourceGroup,
 	flavorNodeLabels map[string]map[string]string,
+	flavorTopologyNames map[string]string,
 	generation int64,
 ) (metav1.Condition, error) {
 	hot := workloadProfile.HotVolume
@@ -642,35 +646,6 @@ func (r *TauClusterReconciler) observeHotVolume(
 	if err := r.List(ctx, &nodes); err != nil {
 		return notReady(fmt.Sprintf("cannot list nodes: %v", err)), fmt.Errorf("list nodes: %w", err)
 	}
-	eligibility := make([][][]labels.Selector, 0, len(clusterQueueGroups))
-	for _, groups := range clusterQueueGroups {
-		required := make([][]labels.Selector, 0, len(groups))
-		for _, group := range groups {
-			if !resourceGroupRequired(group, workloadProfile.GPUsPerWorker) {
-				continue
-			}
-			alternatives := make([]labels.Selector, 0, len(group.flavors))
-			for _, flavor := range group.flavors {
-				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
-			}
-			required = append(required, alternatives)
-		}
-		eligibility = append(eligibility, required)
-	}
-	var poolNodes []*corev1.Node
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		for _, required := range eligibility {
-			if nodeSatisfiesResourceGroups(labels.Set(node.Labels), required) {
-				poolNodes = append(poolNodes, node)
-				break
-			}
-		}
-	}
-	if len(poolNodes) == 0 {
-		return notReady("no nodes satisfy the resource groups of the profile's ClusterQueues"), nil
-	}
-
 	var capacities storagev1.CSIStorageCapacityList
 	if err := r.List(ctx, &capacities); err != nil {
 		return notReady(fmt.Sprintf("cannot list CSIStorageCapacities: %v", err)), fmt.Errorf("list CSIStorageCapacities: %w", err)
@@ -687,22 +662,99 @@ func (r *TauClusterReconciler) observeHotVolume(
 		}
 		topologies = append(topologies, selector)
 	}
-	covered := 0
-	for _, node := range poolNodes {
+	hasFreeCapacity := func(node *corev1.Node) bool {
 		for _, topology := range topologies {
 			if topology.Matches(labels.Set(node.Labels)) {
-				covered++
-				break
+				return true
+			}
+		}
+		return false
+	}
+
+	var configIssues, capacityIssues, skipped []string
+	poolNodes := make(map[string]struct{})
+	coveredNodes := make(map[string]struct{})
+	for _, clusterQueueName := range sortedKeys(clusterQueueGroups) {
+		required := make([]clusterQueueResourceGroup, 0)
+		for _, group := range clusterQueueGroups[clusterQueueName] {
+			if resourceGroupRequired(group, workloadProfile.GPUsPerWorker) {
+				required = append(required, group)
+			}
+		}
+		for i, group := range required {
+			others := make([][]labels.Selector, 0, len(required)-1)
+			for j, other := range required {
+				if j == i {
+					continue
+				}
+				alternatives := make([]labels.Selector, 0, len(other.flavors))
+				for _, flavor := range other.flavors {
+					alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
+				}
+				others = append(others, alternatives)
+			}
+			var candidates, withoutTopology []string
+			for _, flavor := range group.flavors {
+				if flavorTopologyNames[flavor] == "" {
+					withoutTopology = append(withoutTopology, flavor)
+				} else {
+					candidates = append(candidates, flavor)
+				}
+			}
+			for _, flavor := range withoutTopology {
+				skipped = append(skipped, fmt.Sprintf("%s in ClusterQueue %s", flavor, clusterQueueName))
+			}
+			if len(candidates) == 0 {
+				configIssues = append(configIssues, fmt.Sprintf(
+					"ClusterQueue %s has a resource group whose ResourceFlavors (%s) all lack a topologyName",
+					clusterQueueName, strings.Join(group.flavors, ", ")))
+				continue
+			}
+			for _, flavor := range candidates {
+				selector := labels.SelectorFromSet(flavorNodeLabels[flavor])
+				matched, covered := 0, 0
+				for n := range nodes.Items {
+					node := &nodes.Items[n]
+					nodeLabels := labels.Set(node.Labels)
+					if !selector.Matches(nodeLabels) || !nodeSatisfiesResourceGroups(nodeLabels, others) {
+						continue
+					}
+					matched++
+					poolNodes[node.Name] = struct{}{}
+					if hasFreeCapacity(node) {
+						covered++
+						coveredNodes[node.Name] = struct{}{}
+					}
+				}
+				switch {
+				case matched == 0:
+					configIssues = append(configIssues, fmt.Sprintf(
+						"ResourceFlavor %s in ClusterQueue %s matches no nodes", flavor, clusterQueueName))
+				case covered == 0:
+					capacityIssues = append(capacityIssues, fmt.Sprintf(
+						"no CSIStorageCapacity for StorageClass %s reports free capacity on any of %d nodes of ResourceFlavor %s in ClusterQueue %s",
+						hot.StorageClassName, matched, flavor, clusterQueueName))
+				}
 			}
 		}
 	}
-	if covered == 0 {
+	skippedNote := ""
+	if len(skipped) > 0 {
+		skippedNote = fmt.Sprintf("; Kueue skips ResourceFlavors without a topologyName for runs that request topology placement: %s",
+			strings.Join(skipped, ", "))
+	}
+	switch {
+	case len(configIssues) == 0 && len(capacityIssues) == 0 && len(poolNodes) == 0:
+		return notReady("no nodes satisfy the resource groups of the profile's ClusterQueues"), nil
+	case len(configIssues) > 0:
+		return notReady(strings.Join(append(configIssues, capacityIssues...), "; ") + skippedNote), nil
+	case len(capacityIssues) > 0:
 		return condition(profile.ConditionHotVolumeReady, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable,
-			fmt.Sprintf("no CSIStorageCapacity for StorageClass %s reports free capacity on any of %d profile nodes",
-				hot.StorageClassName, len(poolNodes)), generation), nil
+			strings.Join(capacityIssues, "; ")+skippedNote, generation), nil
 	}
 	return condition(profile.ConditionHotVolumeReady, metav1.ConditionTrue, "HotVolumeReady",
-		fmt.Sprintf("StorageClass %s reports free capacity on %d of %d profile nodes", hot.StorageClassName, covered, len(poolNodes)),
+		fmt.Sprintf("StorageClass %s reports free capacity on %d of %d profile nodes, and in every ResourceFlavor that runs can be admitted to%s",
+			hot.StorageClassName, len(coveredNodes), len(poolNodes), skippedNote),
 		generation), nil
 }
 
@@ -944,6 +996,15 @@ func clusterQueueActive(clusterQueue *unstructured.Unstructured) (bool, string, 
 		return false, detail, nil
 	}
 	return false, ": Active condition is not reported", nil
+}
+
+func sortedKeys[V any](values map[string]V) []string {
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedSet(values map[string]struct{}) []string {
