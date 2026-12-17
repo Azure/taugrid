@@ -24,6 +24,8 @@ const (
 	PhaseDone    = phaseDone
 	PhaseWarning = phaseWarning
 	PhaseSkipped = phaseSkipped
+
+	insufficientStorageMessage = "did not have enough free storage"
 )
 
 type Phase struct {
@@ -521,6 +523,11 @@ func podSchedulingPhase(s Snapshot) Phase {
 		status = phaseWarning
 		detail += " reason=" + reason
 		hint = "check node selectors, queue admission, and DRA ResourceClaim allocation"
+		if podSchedulingBlockedOnStorage(s) {
+			detail += " (a volume claim doesn't fit the free storage on the nodes the pod can use)"
+			hint = "Kueue Topology Aware Scheduling pins each pod to a node without counting node-local hot storage; " +
+				"lower storage.hot_size so it fits the free storage on every node of the flavor, or free space on the assigned node"
+		}
 	}
 	return Phase{Name: "Pod scheduling", Status: status, Detail: detail, Hint: hint, StartedAt: firstPodCreatedAt(s)}
 }
@@ -886,6 +893,54 @@ func podSchedulingBlockReason(s Snapshot) string {
 		}
 	}
 	return ""
+}
+
+func podSchedulingBlockedOnStorage(s Snapshot) bool {
+	for _, p := range s.Pods {
+		if p.Node != "" {
+			continue
+		}
+		if message, found := podUnscheduledMessage(p); found {
+			if strings.Contains(message, insufficientStorageMessage) {
+				return true
+			}
+			continue
+		}
+		if e, found := latestPodSchedulingEvent(s.Events, p.Name); found && strings.Contains(e.Message, insufficientStorageMessage) {
+			return true
+		}
+	}
+	return false
+}
+
+func podUnscheduledMessage(p Pod) (string, bool) {
+	for _, c := range p.Conditions {
+		if c.Type == "PodScheduled" && c.Status == "False" {
+			return c.Message, true
+		}
+	}
+	return "", false
+}
+
+func latestPodSchedulingEvent(events []Event, podName string) (Event, bool) {
+	var latest Event
+	found := false
+	for _, e := range events {
+		if !strings.EqualFold(e.InvolvedKind, "Pod") || e.InvolvedName != podName || !eventReasonIs(e, "FailedScheduling", "SchedulingFailed") {
+			continue
+		}
+		if !found || eventLastSeen(e).After(eventLastSeen(latest)) {
+			latest, found = e, true
+		}
+	}
+	return latest, found
+}
+
+func eventLastSeen(e Event) time.Time {
+	if !e.LastSeen.IsZero() {
+		return e.LastSeen
+	}
+	return e.FirstSeen
 }
 
 func uniqueResourceClaimNames(s Snapshot) []string {

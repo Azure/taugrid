@@ -22,7 +22,7 @@ import (
 const (
 	defaultTauGridRelease      = "taugrid"
 	defaultTauGridNamespace    = "tau-system"
-	defaultTauGridChartVersion = "0.4.10"
+	defaultTauGridChartVersion = "0.4.11"
 	defaultTauGridChart        = "oci://mcr.microsoft.com/aks/ai-runtime/helm/taugrid"
 )
 
@@ -76,77 +76,9 @@ The platform pre-provisions and owns that claim, its StorageClass, CSI setup,
 cloud storage, access policy, and lifecycle outside TauGrid.`,
 		Example: `  tau cluster install
   tau cluster install --dry-run
-  tau cluster install --namespace tau-system --set portal.enabled=false --wait`,
+  tau cluster install --namespace tau-system --set taugrid-core.portal.enabled=false --wait`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := validateClusterInstallSpec(spec); err != nil {
-				return err
-			}
-			validationTimeout, err := time.ParseDuration(spec.Timeout)
-			if err != nil {
-				return fmt.Errorf("invalid --timeout: %w", err)
-			}
-			if validationTimeout <= 0 {
-				return fmt.Errorf("invalid --timeout: must be greater than zero")
-			}
-			printClusterInstallPlan(cmd, spec)
-			if spec.DryRun {
-				var rendered bytes.Buffer
-				if err := runClusterInstallHelm(cmd, spec, &rendered, clusterInstallRenderArgs(spec)); err != nil {
-					return err
-				}
-				if err := printRenderedKindSummary(cmd.OutOrStdout(), rendered.Bytes()); err != nil {
-					return err
-				}
-				fmt.Fprintln(cmd.OutOrStdout(), "\nRendered the TauGrid manifests offline. The cluster was not read or changed.")
-				return nil
-			}
-			releaseExists, err := tauGridReleaseExists(cmd, spec.KubeContext, spec.Release, spec.Namespace)
-			if err != nil {
-				return err
-			}
-			installationRunner := newInstallationCheckRunner(spec.KubeContext)
-			if releaseExists {
-				if err := ensureSystemNamespaceMigrationSafe(cmd.Context(), installationRunner, spec.Namespace); err != nil {
-					return err
-				}
-				if err := upgradeTauGridCRDs(cmd, installationRunner, spec); err != nil {
-					return err
-				}
-			}
-			if !releaseExists {
-				if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallBootstrapArgs(spec)); err != nil {
-					return fmt.Errorf("install TauGrid control plane before queue policy: %w", err)
-				}
-			}
-			if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallArgs(spec)); err != nil {
-				return err
-			}
-			disabled := disabledTauGridComponents(cmd, spec.KubeContext, spec.Release, spec.Namespace)
-			if err := runTauGridInstallationValidation(
-				cmd.Context(),
-				installationRunner,
-				installationcheck.Options{
-					Release:            spec.Release,
-					SystemNamespace:    spec.Namespace,
-					Timeout:            validationTimeout,
-					PollInterval:       defaultInstallationValidationPollInterval,
-					DisabledComponents: disabled,
-				},
-				cmd.OutOrStdout(),
-			); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), `
-TauGrid is installed and ready as Helm release %s in namespace %s.
-
-Next:
-  1. Create a workspace: tau workspace create --system-namespace %s --principal-name <external-group-or-team> --apply
-  2. Wait for: kubectl get workspaces.tau.azure.com -n %s
-  3. Before storage-backed runs, pre-provision a Bound PVC in the workspace namespace.
-  4. Generate its repository with: tau workspace init-repo
-  5. Give the repository to the researcher; they can run its checked-in target with: tau run train
-`, spec.Release, spec.Namespace, spec.Namespace, spec.Namespace)
-			return nil
+			return runClusterInstall(cmd, spec)
 		},
 	}
 	flags := cmd.Flags()
@@ -167,6 +99,82 @@ Next:
 	return cmd
 }
 
+func runClusterInstall(cmd *cobra.Command, spec clusterInstallSpec) error {
+	if err := validateClusterInstallSpec(spec); err != nil {
+		return err
+	}
+	validationTimeout, err := time.ParseDuration(spec.Timeout)
+	if err != nil {
+		return fmt.Errorf("invalid --timeout: %w", err)
+	}
+	if validationTimeout <= 0 {
+		return fmt.Errorf("invalid --timeout: must be greater than zero")
+	}
+	printClusterInstallSummary(cmd, spec)
+	if spec.DryRun {
+		return renderClusterInstallPreview(cmd, spec)
+	}
+	releaseExists, err := tauGridReleaseExists(cmd, spec.KubeContext, spec.Release, spec.Namespace)
+	if err != nil {
+		return err
+	}
+	installationRunner := newInstallationCheckRunner(spec.KubeContext)
+	if releaseExists {
+		if err := ensureSystemNamespaceMigrationSafe(cmd.Context(), installationRunner, spec.Namespace); err != nil {
+			return err
+		}
+		if err := upgradeTauGridCRDs(cmd, installationRunner, spec); err != nil {
+			return err
+		}
+	}
+	if !releaseExists {
+		if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallBootstrapArgs(spec)); err != nil {
+			return fmt.Errorf("install TauGrid control plane before queue policy: %w", err)
+		}
+	}
+	if err := runClusterInstallHelm(cmd, spec, cmd.OutOrStdout(), clusterInstallArgs(spec)); err != nil {
+		return err
+	}
+	disabled := disabledTauGridComponents(cmd, spec.KubeContext, spec.Release, spec.Namespace)
+	if err := runTauGridInstallationValidation(
+		cmd.Context(),
+		installationRunner,
+		installationcheck.Options{
+			Release:            spec.Release,
+			SystemNamespace:    spec.Namespace,
+			Timeout:            validationTimeout,
+			PollInterval:       defaultInstallationValidationPollInterval,
+			DisabledComponents: disabled,
+		},
+		cmd.OutOrStdout(),
+	); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), `
+TauGrid is installed and ready as Helm release %s in namespace %s.
+
+Next:
+  1. Create a workspace: tau workspace create --system-namespace %s --principal-name <external-group-or-team> --apply
+  2. Wait for: kubectl get workspaces.tau.azure.com -n %s
+  3. Before storage-backed runs, pre-provision a Bound PVC in the workspace namespace.
+  4. Generate its repository with: tau workspace init-repo
+  5. Give the repository to the researcher; they can run its checked-in target with: tau run train
+`, spec.Release, spec.Namespace, spec.Namespace, spec.Namespace)
+	return nil
+}
+
+func renderClusterInstallPreview(cmd *cobra.Command, spec clusterInstallSpec) error {
+	var rendered bytes.Buffer
+	if err := runClusterInstallHelm(cmd, spec, &rendered, clusterInstallRenderArgs(spec)); err != nil {
+		return err
+	}
+	if err := printRenderedKindSummary(cmd.OutOrStdout(), rendered.Bytes()); err != nil {
+		return err
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), "\nRendered the TauGrid manifests offline. The cluster was not read or changed.")
+	return nil
+}
+
 func validateClusterInstallSpec(spec clusterInstallSpec) error {
 	for name, value := range map[string]string{
 		"--release":   spec.Release,
@@ -182,7 +190,7 @@ func validateClusterInstallSpec(spec clusterInstallSpec) error {
 	return nil
 }
 
-func printClusterInstallPlan(cmd *cobra.Command, spec clusterInstallSpec) {
+func printClusterInstallSummary(cmd *cobra.Command, spec clusterInstallSpec) {
 	helmWait := "bootstrap only (Tau readiness validation still runs after queue policy)"
 	if spec.Wait {
 		helmWait = "enabled for both passes"
@@ -199,9 +207,9 @@ func printClusterInstallPlan(cmd *cobra.Command, spec clusterInstallSpec) {
   Helm wait:  %s
   Rollback:   %s
   Tau CRDs:   update from the selected chart before an existing-release upgrade; not rolled back by Helm
-  Defaults:   Kueue, KubeRay, tau-core-controller, TauCluster, baseline queue, quota admission guard, GPU monitoring, Portal
+  Defaults:   Kueue, KubeRay, tau-core-controller, TauCluster, baseline queue, quota admission guard, GPU monitoring, Portal (before Helm overrides)
   Opt-in:     Stellar, lifecycle recorder, image prewarm
-  Validation: Kubernetes >=1.30 and all required control-plane and Portal resources ready
+  Validation: Kubernetes >=1.30 and readiness of enabled components; disabled components are skipped
 
 `, spec.Release, spec.Namespace, spec.Chart, spec.Version, helmWait, rollback)
 }

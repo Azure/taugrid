@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -235,6 +237,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 	flavorIssues := make([]string, 0)
 	topologyNames := make(map[string]struct{})
 	flavorNodeLabels := make(map[string]map[string]string)
+	flavorTopologyNames := make(map[string]string)
 	for _, name := range sortedSet(flavorNames) {
 		flavor := newQueueObject(resourceFlavorGVK)
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, flavor); err != nil {
@@ -257,6 +260,7 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 		if topologyName != "" {
 			topologyNames[topologyName] = struct{}{}
 		}
+		flavorTopologyNames[name] = topologyName
 		nodeLabels, _, err := unstructured.NestedStringMap(flavor.Object, "spec", "nodeLabels")
 		if err != nil {
 			flavorsOK = false
@@ -344,7 +348,8 @@ func (r *TauClusterReconciler) observeWorkloadProfile(
 
 	hotVolumeOK := true
 	if normalized.HotVolume != nil {
-		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups, flavorNodeLabels, generation)
+		hotCondition, err := r.observeHotVolume(ctx, normalized, flavorsOK, clusterQueueGroups,
+			flavorNodeLabels, flavorTopologyNames, generation)
 		observationErr = errors.Join(observationErr, err)
 		hotVolumeOK = hotCondition.Status == metav1.ConditionTrue
 		resolved.Conditions = append(resolved.Conditions, hotCondition)
@@ -616,6 +621,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 	flavorsOK bool,
 	clusterQueueGroups map[string][]clusterQueueResourceGroup,
 	flavorNodeLabels map[string]map[string]string,
+	flavorTopologyNames map[string]string,
 	generation int64,
 ) (metav1.Condition, error) {
 	hot := workloadProfile.HotVolume
@@ -642,35 +648,6 @@ func (r *TauClusterReconciler) observeHotVolume(
 	if err := r.List(ctx, &nodes); err != nil {
 		return notReady(fmt.Sprintf("cannot list nodes: %v", err)), fmt.Errorf("list nodes: %w", err)
 	}
-	eligibility := make([][][]labels.Selector, 0, len(clusterQueueGroups))
-	for _, groups := range clusterQueueGroups {
-		required := make([][]labels.Selector, 0, len(groups))
-		for _, group := range groups {
-			if !resourceGroupRequired(group, workloadProfile.GPUsPerWorker) {
-				continue
-			}
-			alternatives := make([]labels.Selector, 0, len(group.flavors))
-			for _, flavor := range group.flavors {
-				alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
-			}
-			required = append(required, alternatives)
-		}
-		eligibility = append(eligibility, required)
-	}
-	var poolNodes []*corev1.Node
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		for _, required := range eligibility {
-			if nodeSatisfiesResourceGroups(labels.Set(node.Labels), required) {
-				poolNodes = append(poolNodes, node)
-				break
-			}
-		}
-	}
-	if len(poolNodes) == 0 {
-		return notReady("no nodes satisfy the resource groups of the profile's ClusterQueues"), nil
-	}
-
 	var capacities storagev1.CSIStorageCapacityList
 	if err := r.List(ctx, &capacities); err != nil {
 		return notReady(fmt.Sprintf("cannot list CSIStorageCapacities: %v", err)), fmt.Errorf("list CSIStorageCapacities: %w", err)
@@ -687,22 +664,125 @@ func (r *TauClusterReconciler) observeHotVolume(
 		}
 		topologies = append(topologies, selector)
 	}
-	covered := 0
-	for _, node := range poolNodes {
+	hasFreeCapacity := func(node *corev1.Node) bool {
 		for _, topology := range topologies {
 			if topology.Matches(labels.Set(node.Labels)) {
-				covered++
-				break
+				return true
+			}
+		}
+		return false
+	}
+
+	gpuDemand := int64(workloadProfile.GPUsPerWorker) * int64(workloadProfile.WorkerCount)
+	rejection := func(group clusterQueueResourceGroup, flavor string) string {
+		if limit, bounded := group.gpuLimits[flavor]; bounded && gpuDemand > 0 && limit < gpuDemand {
+			return fmt.Sprintf("%s (%s quota %d is below the profile's %d)", flavor, nvidiaGPUResourceName, limit, gpuDemand)
+		}
+		for _, key := range sortedKeys(workloadProfile.NodeSelector) {
+			if flavorValue, found := flavorNodeLabels[flavor][key]; found && flavorValue != workloadProfile.NodeSelector[key] {
+				return fmt.Sprintf("%s (nodeLabels %s=%s conflict with the profile's nodeSelector)", flavor, key, flavorValue)
+			}
+		}
+		return ""
+	}
+	profileSelector := labels.SelectorFromSet(workloadProfile.NodeSelector)
+
+	var configIssues, capacityIssues, skipped []string
+	poolNodes := make(map[string]struct{})
+	coveredNodes := make(map[string]struct{})
+	for _, clusterQueueName := range sortedKeys(clusterQueueGroups) {
+		required := make([]clusterQueueResourceGroup, 0)
+		for _, group := range clusterQueueGroups[clusterQueueName] {
+			if resourceGroupRequired(group, workloadProfile.GPUsPerWorker) {
+				required = append(required, group)
+			}
+		}
+		for i, group := range required {
+			others := make([][]labels.Selector, 0, len(required)-1)
+			for j, other := range required {
+				if j == i {
+					continue
+				}
+				alternatives := make([]labels.Selector, 0, len(other.flavors))
+				for _, flavor := range other.flavors {
+					if rejection(other, flavor) == "" {
+						alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
+					}
+				}
+				others = append(others, alternatives)
+			}
+			var candidates, withoutTopology, rejected []string
+			for _, flavor := range group.flavors {
+				if reason := rejection(group, flavor); reason != "" {
+					rejected = append(rejected, reason)
+					continue
+				}
+				if flavorTopologyNames[flavor] == "" {
+					withoutTopology = append(withoutTopology, flavor)
+				} else {
+					candidates = append(candidates, flavor)
+				}
+			}
+			for _, flavor := range withoutTopology {
+				skipped = append(skipped, fmt.Sprintf("%s in ClusterQueue %s", flavor, clusterQueueName))
+			}
+			if len(candidates) == 0 && len(withoutTopology) == 0 {
+				configIssues = append(configIssues, fmt.Sprintf(
+					"ClusterQueue %s has a resource group with no ResourceFlavor that can admit the profile's runs: %s",
+					clusterQueueName, strings.Join(rejected, ", ")))
+				continue
+			}
+			if len(candidates) == 0 {
+				configIssues = append(configIssues, fmt.Sprintf(
+					"ClusterQueue %s has a resource group whose ResourceFlavors (%s) all lack a topologyName",
+					clusterQueueName, strings.Join(withoutTopology, ", ")))
+				continue
+			}
+			for _, flavor := range candidates {
+				selector := labels.SelectorFromSet(flavorNodeLabels[flavor])
+				matched, covered := 0, 0
+				for n := range nodes.Items {
+					node := &nodes.Items[n]
+					nodeLabels := labels.Set(node.Labels)
+					if !selector.Matches(nodeLabels) || !profileSelector.Matches(nodeLabels) || !nodeSatisfiesResourceGroups(nodeLabels, others) {
+						continue
+					}
+					matched++
+					poolNodes[node.Name] = struct{}{}
+					if hasFreeCapacity(node) {
+						covered++
+						coveredNodes[node.Name] = struct{}{}
+					}
+				}
+				switch {
+				case matched == 0:
+					configIssues = append(configIssues, fmt.Sprintf(
+						"ResourceFlavor %s in ClusterQueue %s matches no nodes", flavor, clusterQueueName))
+				case covered == 0:
+					capacityIssues = append(capacityIssues, fmt.Sprintf(
+						"no CSIStorageCapacity for StorageClass %s reports free capacity on any of %d nodes of ResourceFlavor %s in ClusterQueue %s",
+						hot.StorageClassName, matched, flavor, clusterQueueName))
+				}
 			}
 		}
 	}
-	if covered == 0 {
+	skippedNote := ""
+	if len(skipped) > 0 {
+		skippedNote = fmt.Sprintf("; Kueue skips ResourceFlavors without a topologyName for runs that request topology placement: %s",
+			strings.Join(skipped, ", "))
+	}
+	switch {
+	case len(configIssues) == 0 && len(capacityIssues) == 0 && len(poolNodes) == 0:
+		return notReady("no nodes satisfy the resource groups of the profile's ClusterQueues"), nil
+	case len(configIssues) > 0:
+		return notReady(strings.Join(append(configIssues, capacityIssues...), "; ") + skippedNote), nil
+	case len(capacityIssues) > 0:
 		return condition(profile.ConditionHotVolumeReady, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable,
-			fmt.Sprintf("no CSIStorageCapacity for StorageClass %s reports free capacity on any of %d profile nodes",
-				hot.StorageClassName, len(poolNodes)), generation), nil
+			strings.Join(capacityIssues, "; ")+skippedNote, generation), nil
 	}
 	return condition(profile.ConditionHotVolumeReady, metav1.ConditionTrue, "HotVolumeReady",
-		fmt.Sprintf("StorageClass %s reports free capacity on %d of %d profile nodes", hot.StorageClassName, covered, len(poolNodes)),
+		fmt.Sprintf("StorageClass %s reports free capacity on %d of %d profile nodes, and in every ResourceFlavor that runs can be admitted to%s",
+			hot.StorageClassName, len(coveredNodes), len(poolNodes), skippedNote),
 		generation), nil
 }
 
@@ -779,6 +859,7 @@ func optionalNestedString(obj *unstructured.Unstructured, fields ...string) (str
 type clusterQueueResourceGroup struct {
 	coveredResources []string
 	flavors          []string
+	gpuLimits        map[string]int64
 }
 
 func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clusterQueueResourceGroup, error) {
@@ -788,6 +869,10 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 	}
 	if !found {
 		return nil, nil
+	}
+	cohort, _, err := unstructured.NestedString(clusterQueue.Object, "spec", "cohortName")
+	if err != nil {
+		return nil, err
 	}
 	groups := make([]clusterQueueResourceGroup, 0, len(resourceGroups))
 	for groupIndex, rawGroup := range resourceGroups {
@@ -820,11 +905,55 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 			if !found || strings.TrimSpace(name) == "" {
 				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d].name is required", groupIndex, flavorIndex)
 			}
-			parsed.flavors = append(parsed.flavors, strings.TrimSpace(name))
+			name = strings.TrimSpace(name)
+			parsed.flavors = append(parsed.flavors, name)
+			if !slices.Contains(coveredResources, nvidiaGPUResourceName) {
+				continue
+			}
+			limit, bounded, err := flavorGPULimit(flavor, cohort != "")
+			if err != nil {
+				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d]: %w", groupIndex, flavorIndex, err)
+			}
+			if bounded {
+				if parsed.gpuLimits == nil {
+					parsed.gpuLimits = make(map[string]int64)
+				}
+				parsed.gpuLimits[name] = limit
+			}
 		}
 		groups = append(groups, parsed)
 	}
 	return groups, nil
+}
+
+func flavorGPULimit(flavor map[string]any, inCohort bool) (int64, bool, error) {
+	resources, _, err := unstructured.NestedSlice(flavor, "resources")
+	if err != nil {
+		return 0, false, err
+	}
+	for _, rawResource := range resources {
+		quota, ok := rawResource.(map[string]any)
+		if !ok || quota["name"] != nvidiaGPUResourceName {
+			continue
+		}
+		nominal, err := resource.ParseQuantity(fmt.Sprint(quota["nominalQuota"]))
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid %s nominalQuota: %w", nvidiaGPUResourceName, err)
+		}
+		if !inCohort {
+			return nominal.Value(), true, nil
+		}
+		rawLimit, found := quota["borrowingLimit"]
+		if !found || rawLimit == nil {
+			return 0, false, nil
+		}
+		limit, err := resource.ParseQuantity(fmt.Sprint(rawLimit))
+		if err != nil {
+			return 0, false, fmt.Errorf("invalid %s borrowingLimit: %w", nvidiaGPUResourceName, err)
+		}
+		return nominal.Value() + limit.Value(), true, nil
+	}
+	return 0, true, nil
 }
 
 func clusterQueueAdmissionCheckNames(clusterQueue *unstructured.Unstructured) ([]string, error) {
@@ -944,6 +1073,15 @@ func clusterQueueActive(clusterQueue *unstructured.Unstructured) (bool, string, 
 		return false, detail, nil
 	}
 	return false, ": Active condition is not reported", nil
+}
+
+func sortedKeys[V any](values map[string]V) []string {
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func sortedSet(values map[string]struct{}) []string {
