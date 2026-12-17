@@ -6,13 +6,15 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactpublish"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
@@ -31,31 +33,97 @@ func (f *fakeRunResultReader) Raw(_ context.Context, args []string, _ []byte) (s
 	return f.responses[resource], nil
 }
 
-func TestLooksLikeDirectoryHeuristic(t *testing.T) {
-	cases := map[string]bool{
-		"/data/j1/results":         true,
-		"/data/j1/results/":        true,
-		"/data/j1/profile.ncu-rep": false,
-		"/data/j1/metrics.json":    false,
-	}
-	for path, wantDirectory := range cases {
-		if got := looksLikeDirectory(path); got != wantDirectory {
-			t.Errorf("looksLikeDirectory(%q)=%v, want %v", path, got, wantDirectory)
+func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
+	genDir := "/data/run/results.v2/" + artifactpublish.GenerationsDir + "/gen-1"
+	marker := genDir + "/" + artifactpublish.CompletionMarker
+	for _, tc := range []struct {
+		name, artifact, output, wantCall, wantOut, wantErr string
+		ref                                                runResultRef
+		types                                              map[string]pvcObjectType
+		files                                              map[string][]byte
+		listings                                           map[string][]string
+	}{
+		{"extensionless file", "", "raw", "probe:/data/run/checkpoint,fetchFile:/data/run/checkpoint", "weights", "",
+			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, map[string][]byte{"/data/run/checkpoint": []byte("weights")}, nil},
+		{"dotted dir listing", "", "table", "probe:/data/run/results.v2,listDir:/data/run/results.v2", "metrics.json", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir}, nil, map[string][]string{"/data/run/results.v2": {"metrics.json"}}},
+		{"dotted dir --artifact file", "metrics.json", "raw", "probe:/data/run/results.v2,probe:/data/run/results.v2/metrics.json,fetchFile:/data/run/results.v2/metrics.json", `{"ok":true}`, "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir, "/data/run/results.v2/metrics.json": pvcObjectTypeFile}, map[string][]byte{"/data/run/results.v2/metrics.json": []byte(`{"ok":true}`)}, nil},
+		{"--artifact on file", "sub", "table", "", "", "requires a directory result path",
+			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, nil, nil},
+		{"missing path", "", "table", "", "", "result artifact not found at ",
+			runResultRef{Path: "/data/run/missing", PVC: "blob-training"}, nil, nil, nil},
+		{"non-regular remote", "", "table", "", "", "neither a regular file nor a directory",
+			runResultRef{Path: "/data/run/special", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/special": pvcObjectTypeOther}, nil, nil},
+		{"staged publication", "", "table", "fetchFile:" + marker + ",probe:" + genDir + ",listDir:" + genDir, "checkpoint", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training", Publication: artifactpublish.ModeStaged, PublicationID: "gen-1"},
+			map[string]pvcObjectType{genDir: pvcObjectTypeDir}, map[string][]byte{marker: []byte("complete gen-1\n")}, map[string][]string{genDir: {"checkpoint"}}},
+	} {
+		var calls []string
+		client := runGetPVCClient{
+			probeType: func(_ context.Context, p string) (pvcObjectType, error) {
+				calls = append(calls, "probe:"+p)
+				if k, ok := tc.types[p]; ok {
+					return k, nil
+				}
+				return pvcObjectTypeMissing, nil
+			},
+			fetchFile: func(_ context.Context, p string) ([]byte, error) {
+				calls = append(calls, "fetchFile:"+p)
+				if d, ok := tc.files[p]; ok {
+					return d, nil
+				}
+				return nil, errors.New("result artifact not found at " + p)
+			},
+			listDir: func(_ context.Context, p string) ([]string, error) {
+				calls = append(calls, "listDir:"+p)
+				return tc.listings[p], nil
+			},
+		}
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, tc.artifact, client)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+		} else if err != nil || strings.Join(calls, ",") != tc.wantCall || !strings.Contains(out.String(), tc.wantOut) {
+			t.Fatalf("%s: err=%v calls=%v out=%q", tc.name, err, calls, out.String())
 		}
 	}
 }
 
-func TestDecodePVCFileLogsPreservesBinaryArtifacts(t *testing.T) {
-	want := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}
-	encoded := base64.StdEncoding.EncodeToString(want)
-	wrapped := encoded[:8] + "\n" + encoded[8:] + "\n"
-	got, err := decodePVCFileLogs("/data/run/profile/rank-0.sqlite", "training-nfs", wrapped)
-	if err != nil {
-		t.Fatal(err)
+func TestReadFramedPVCFileStream(t *testing.T) {
+	binPayload := append([]byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}, []byte("\n"+pvcHelperGetEndMarker+"\n")...)
+	full := bytes.Repeat([]byte("0123456789abcdef"), 8)
+	frame := func(b []byte) []byte {
+		return append(append([]byte(pvcHelperGetBeginMarker+" "+strconv.Itoa(len(b))+"\n"), b...), []byte("\n"+pvcHelperGetEndMarker+"\n")...)
 	}
-
-	if !bytes.Equal(got, want) {
-		t.Fatalf("decoded bytes=%v want %v", got, want)
+	for _, tc := range []struct {
+		name, wantErr string
+		in, want      []byte
+	}{
+		{"binary+marker", "", frame(binPayload), binPayload},
+		{"empty", "", frame(nil), nil},
+		{"missing begin", "begin marker", append(append([]byte(nil), full...), []byte("\n"+pvcHelperGetEndMarker+"\n")...), nil},
+		{"missing end", "end marker", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "\n"), nil},
+		{"truncated", "streamed", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full[:len(full)-10])), nil},
+		{"extra bytes", "end marker", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "EXTRA\n" + pvcHelperGetEndMarker + "\n"), nil},
+	} {
+		var got bytes.Buffer
+		w := io.Writer(&got)
+		if tc.wantErr != "" {
+			w = io.Discard
+		}
+		n, err := readFramedPVCFileStream(bytes.NewReader(tc.in), w, "/data/run/ckpt.bin", "blob-training")
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+		} else if err != nil || n != int64(len(tc.want)) || !bytes.Equal(got.Bytes(), tc.want) {
+			t.Fatalf("%s: got (%d, %v, %v)", tc.name, n, got.Bytes(), err)
+		}
 	}
 }
 
