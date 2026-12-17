@@ -60,7 +60,11 @@ StorageClass instead of an `emptyDir`. It is a generic ephemeral volume of
 and it is deleted with the pod. Those pods set `fsGroup: 65532` with
 `fsGroupChangePolicy: OnRootMismatch` so a non-root workload can write to
 `/mnt`. A direct Job then mounts `/mnt` even without `storage.data_pvc`.
-TauGrid rejects a `hot_size` above the profile's `maxSize`. The Ray head keeps
+TauGrid rejects a `hot_size` above the profile's `maxSize`. Kueue doesn't
+count hot storage when it assigns pods to nodes, so a pod whose node lacks room
+stays Pending with `did not have enough free storage`; `tau run status` reports
+this under Pod scheduling. Choose a `hot_size` that fits on every node of the
+profile's flavors. The Ray head keeps
 an `emptyDir`, because it requests no GPUs and can run on system nodes. A
 custom mount at `/mnt` replaces the hot volume. Managed workflow configs don't
 use the hot volume.
