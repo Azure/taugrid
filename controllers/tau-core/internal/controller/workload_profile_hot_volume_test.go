@@ -258,9 +258,11 @@ func TestWorkloadProfileHotVolumeRespectsResourceGroups(t *testing.T) {
 
 func TestWorkloadProfileHotVolumeSkipsFlavorsWithoutGPUQuota(t *testing.T) {
 	waitForFirstConsumer := storagev1.VolumeBindingWaitForFirstConsumer
-	zero := "0"
+	zero, four := "0", "4"
 	tests := []struct {
 		name           string
+		gpusPerWorker  int32
+		workerCount    int32
 		h200Quota      string
 		a100Quota      string
 		cohort         string
@@ -269,10 +271,16 @@ func TestWorkloadProfileHotVolumeSkipsFlavorsWithoutGPUQuota(t *testing.T) {
 		reason         string
 		message        string
 	}{
-		{"flavor without GPU quota outside a cohort", "8", "0", "", nil, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
-		{"flavor without GPU quota that can borrow", "8", "0", "pool", nil, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
-		{"flavor without GPU quota or borrowing limit", "8", "0", "pool", &zero, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
-		{"no flavor has GPU quota", "0", "0", "", nil, metav1.ConditionFalse, "HotVolumeNotReady", "ResourceFlavors (h200, a100) have no nvidia.com/gpu quota"},
+		{"flavor without GPU quota outside a cohort", 1, 1, "8", "0", "", nil, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"flavor without GPU quota that can borrow", 1, 1, "8", "0", "pool", nil, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
+		{"flavor without GPU quota or borrowing limit", 1, 1, "8", "0", "pool", &zero, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"flavor quota below one worker", 8, 1, "8", "1", "", nil, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"flavor quota below every worker", 4, 2, "8", "4", "", nil, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"flavor quota that fits the request", 4, 2, "8", "8", "", nil, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
+		{"flavor quota and borrowing limit that fit the request", 8, 1, "8", "4", "pool", &four, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
+		{"flavor quota and borrowing limit below the request", 8, 1, "8", "2", "pool", &four, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"no flavor fits the request", 8, 1, "4", "0", "", nil, metav1.ConditionFalse, "HotVolumeNotReady",
+			"no ResourceFlavor that can admit the profile's runs: h200 (nvidia.com/gpu quota 4 is below the profile's 8), a100 (nvidia.com/gpu quota 0 is below the profile's 8)"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -294,19 +302,66 @@ func TestWorkloadProfileHotVolumeSkipsFlavorsWithoutGPUQuota(t *testing.T) {
 			queue.Object["spec"] = spec
 			objects = append(objects, queue, testHotResourceFlavor("a100", "gpu-topology", "a100"))
 			workloadProfile := testHotVolumeProfile()
-			workloadProfile.GPUsPerWorker = 1
-			cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{workloadProfile})
-			reconciler := &TauClusterReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()}
-
-			state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
-			if err != nil {
-				t.Fatalf("observeWorkloadProfiles() error = %v", err)
-			}
-			hot := findCondition(state.status.Profiles[0].Conditions, profile.ConditionHotVolumeReady)
-			if hot == nil || hot.Status != test.status || hot.Reason != test.reason || !strings.Contains(hot.Message, test.message) {
-				t.Fatalf("HotVolumeReady = %#v, want %s/%s containing %q", hot, test.status, test.reason, test.message)
-			}
+			workloadProfile.GPUsPerWorker = test.gpusPerWorker
+			workloadProfile.WorkerCount = test.workerCount
+			assertHotVolumeCondition(t, objects, workloadProfile, test.status, test.reason, test.message)
 		})
+	}
+}
+
+func TestWorkloadProfileHotVolumeRespectsNodeSelector(t *testing.T) {
+	waitForFirstConsumer := storagev1.VolumeBindingWaitForFirstConsumer
+	tests := []struct {
+		name         string
+		nodeSelector map[string]string
+		status       metav1.ConditionStatus
+		reason       string
+		message      string
+	}{
+		{"no nodeSelector", nil, metav1.ConditionFalse, profile.ReasonHotVolumeCapacityUnavailable, "any of 1 nodes of ResourceFlavor a100"},
+		{"nodeSelector rejects a flavor", map[string]string{"gpu": "h200"}, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 2 profile nodes"},
+		{"nodeSelector narrows a flavor's nodes", map[string]string{"gpu": "h200", testHotTopologyKey: "gpu-1"}, metav1.ConditionTrue, "HotVolumeReady", "reports free capacity on 1 of 1 profile nodes"},
+		{"nodeSelector rejects every flavor", map[string]string{"gpu": "b200"}, metav1.ConditionFalse, "HotVolumeNotReady",
+			"no ResourceFlavor that can admit the profile's runs: h200 (nodeLabels gpu=h200 conflict with the profile's nodeSelector), a100 (nodeLabels gpu=a100 conflict with the profile's nodeSelector)"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			objects := hotVolumeProfileDependencies(&waitForFirstConsumer)
+			for _, omit := range []string{"clusterqueue/research-cq", "resourceflavor/a100"} {
+				objects = omitHotVolumeObject(objects, omit)
+			}
+			queue := testObservedClusterQueue("research-cq", nil, true)
+			queue.Object["spec"] = map[string]any{"resourceGroups": []any{map[string]any{
+				"coveredResources": []any{nvidiaGPUResourceName},
+				"flavors":          []any{testGPUQueueFlavor("h200", "8", nil), testGPUQueueFlavor("a100", "8", nil)},
+			}}}
+			objects = append(objects, queue, testHotResourceFlavor("a100", "gpu-topology", "a100"),
+				testHotNode("gpu-3", map[string]string{"gpu": "h200"}))
+			workloadProfile := testHotVolumeProfile()
+			workloadProfile.GPUsPerWorker = 1
+			workloadProfile.NodeSelector = test.nodeSelector
+			assertHotVolumeCondition(t, objects, workloadProfile, test.status, test.reason, test.message)
+		})
+	}
+}
+
+func assertHotVolumeCondition(
+	t *testing.T,
+	objects []client.Object,
+	workloadProfile profile.WorkloadProfile,
+	status metav1.ConditionStatus,
+	reason, message string,
+) {
+	t.Helper()
+	cluster := testProfileCluster(tauv1alpha1.ClusterManagementModeObserve, []profile.WorkloadProfile{workloadProfile})
+	reconciler := &TauClusterReconciler{Client: fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objects...).Build()}
+	state, err := reconciler.observeWorkloadProfiles(context.Background(), cluster)
+	if err != nil {
+		t.Fatalf("observeWorkloadProfiles() error = %v", err)
+	}
+	hot := findCondition(state.status.Profiles[0].Conditions, profile.ConditionHotVolumeReady)
+	if hot == nil || hot.Status != status || hot.Reason != reason || !strings.Contains(hot.Message, message) {
+		t.Fatalf("HotVolumeReady = %#v, want %s/%s containing %q", hot, status, reason, message)
 	}
 }
 

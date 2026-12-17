@@ -166,22 +166,29 @@ these cases:
 - the StorageClass doesn't exist;
 - the StorageClass doesn't use `WaitForFirstConsumer`;
 - a resource group the profile requests from has no flavor with a
-  `topologyName`, or no flavor that can admit the profile's GPUs;
+  `topologyName`, or no flavor that can admit the profile's runs;
 - a flavor that runs can be admitted to matches no node;
 - no `CSIStorageCapacity` for the StorageClass reports free capacity on any
   node of a flavor that runs can be admitted to.
 
 Kueue picks one flavor in each resource group when it admits a run, and the
-run's pods get only that flavor's `nodeLabels`. So the controller checks each
+run's pods get that flavor's `nodeLabels`, not those of the other flavors. So the controller checks each
 flavor on its own, not the nodes of all flavors together. TauGrid runs request
 topology placement, and Kueue skips flavors without a `topologyName` for them.
-So the condition doesn't check those flavors, and its message names them. For a
-profile with `gpusPerWorker` greater than zero, it also skips flavors that
-can't admit GPUs: flavors with an `nvidia.com/gpu` `nominalQuota` of zero,
-unless the ClusterQueue is in a cohort and the flavor's `borrowingLimit`
-isn't zero. A flavor's nodes are the nodes that match its `nodeLabels` and, in
-every other resource group the profile requests from, at least one flavor's
-`nodeLabels`.
+So the condition doesn't check those flavors, and its message names them.
+It also skips flavors that can't admit the profile's runs:
+
+- a flavor whose `nodeLabels` set a key of the profile's `nodeSelector` to a
+  different value;
+- for a profile with `gpusPerWorker` greater than zero, a flavor whose
+  `nvidia.com/gpu` quota is below `gpusPerWorker` times `workerCount`. The
+  quota is the `nominalQuota`, plus the `borrowingLimit` when the ClusterQueue
+  is in a cohort. A flavor in a cohort without a `borrowingLimit` can borrow
+  without a fixed limit, so it isn't skipped.
+
+A flavor's nodes are the nodes that match its `nodeLabels`, the profile's
+`nodeSelector`, and, in every other resource group the profile requests from,
+the `nodeLabels` of at least one flavor that isn't skipped.
 A GPU-only resource group applies only when `gpusPerWorker` is greater than
 zero.
 

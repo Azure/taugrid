@@ -673,6 +673,20 @@ func (r *TauClusterReconciler) observeHotVolume(
 		return false
 	}
 
+	gpuDemand := int64(workloadProfile.GPUsPerWorker) * int64(workloadProfile.WorkerCount)
+	rejection := func(group clusterQueueResourceGroup, flavor string) string {
+		if limit, bounded := group.gpuLimits[flavor]; bounded && gpuDemand > 0 && limit < gpuDemand {
+			return fmt.Sprintf("%s (%s quota %d is below the profile's %d)", flavor, nvidiaGPUResourceName, limit, gpuDemand)
+		}
+		for _, key := range sortedKeys(workloadProfile.NodeSelector) {
+			if flavorValue, found := flavorNodeLabels[flavor][key]; found && flavorValue != workloadProfile.NodeSelector[key] {
+				return fmt.Sprintf("%s (nodeLabels %s=%s conflict with the profile's nodeSelector)", flavor, key, flavorValue)
+			}
+		}
+		return ""
+	}
+	profileSelector := labels.SelectorFromSet(workloadProfile.NodeSelector)
+
 	var configIssues, capacityIssues, skipped []string
 	poolNodes := make(map[string]struct{})
 	coveredNodes := make(map[string]struct{})
@@ -691,13 +705,16 @@ func (r *TauClusterReconciler) observeHotVolume(
 				}
 				alternatives := make([]labels.Selector, 0, len(other.flavors))
 				for _, flavor := range other.flavors {
-					alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
+					if rejection(other, flavor) == "" {
+						alternatives = append(alternatives, labels.SelectorFromSet(flavorNodeLabels[flavor]))
+					}
 				}
 				others = append(others, alternatives)
 			}
-			var candidates, withoutTopology []string
+			var candidates, withoutTopology, rejected []string
 			for _, flavor := range group.flavors {
-				if _, noGPUs := group.withoutGPUQuota[flavor]; noGPUs && workloadProfile.GPUsPerWorker > 0 {
+				if reason := rejection(group, flavor); reason != "" {
+					rejected = append(rejected, reason)
 					continue
 				}
 				if flavorTopologyNames[flavor] == "" {
@@ -711,8 +728,8 @@ func (r *TauClusterReconciler) observeHotVolume(
 			}
 			if len(candidates) == 0 && len(withoutTopology) == 0 {
 				configIssues = append(configIssues, fmt.Sprintf(
-					"ClusterQueue %s has a resource group whose ResourceFlavors (%s) have no %s quota",
-					clusterQueueName, strings.Join(group.flavors, ", "), nvidiaGPUResourceName))
+					"ClusterQueue %s has a resource group with no ResourceFlavor that can admit the profile's runs: %s",
+					clusterQueueName, strings.Join(rejected, ", ")))
 				continue
 			}
 			if len(candidates) == 0 {
@@ -727,7 +744,7 @@ func (r *TauClusterReconciler) observeHotVolume(
 				for n := range nodes.Items {
 					node := &nodes.Items[n]
 					nodeLabels := labels.Set(node.Labels)
-					if !selector.Matches(nodeLabels) || !nodeSatisfiesResourceGroups(nodeLabels, others) {
+					if !selector.Matches(nodeLabels) || !profileSelector.Matches(nodeLabels) || !nodeSatisfiesResourceGroups(nodeLabels, others) {
 						continue
 					}
 					matched++
@@ -842,7 +859,7 @@ func optionalNestedString(obj *unstructured.Unstructured, fields ...string) (str
 type clusterQueueResourceGroup struct {
 	coveredResources []string
 	flavors          []string
-	withoutGPUQuota  map[string]struct{}
+	gpuLimits        map[string]int64
 }
 
 func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clusterQueueResourceGroup, error) {
@@ -893,15 +910,15 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 			if !slices.Contains(coveredResources, nvidiaGPUResourceName) {
 				continue
 			}
-			admitsGPUs, err := flavorAdmitsGPUs(flavor, cohort != "")
+			limit, bounded, err := flavorGPULimit(flavor, cohort != "")
 			if err != nil {
 				return nil, fmt.Errorf("spec.resourceGroups[%d].flavors[%d]: %w", groupIndex, flavorIndex, err)
 			}
-			if !admitsGPUs {
-				if parsed.withoutGPUQuota == nil {
-					parsed.withoutGPUQuota = make(map[string]struct{})
+			if bounded {
+				if parsed.gpuLimits == nil {
+					parsed.gpuLimits = make(map[string]int64)
 				}
-				parsed.withoutGPUQuota[name] = struct{}{}
+				parsed.gpuLimits[name] = limit
 			}
 		}
 		groups = append(groups, parsed)
@@ -909,10 +926,10 @@ func clusterQueueResourceGroups(clusterQueue *unstructured.Unstructured) ([]clus
 	return groups, nil
 }
 
-func flavorAdmitsGPUs(flavor map[string]any, inCohort bool) (bool, error) {
+func flavorGPULimit(flavor map[string]any, inCohort bool) (int64, bool, error) {
 	resources, _, err := unstructured.NestedSlice(flavor, "resources")
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	for _, rawResource := range resources {
 		quota, ok := rawResource.(map[string]any)
@@ -921,25 +938,22 @@ func flavorAdmitsGPUs(flavor map[string]any, inCohort bool) (bool, error) {
 		}
 		nominal, err := resource.ParseQuantity(fmt.Sprint(quota["nominalQuota"]))
 		if err != nil {
-			return false, fmt.Errorf("invalid %s nominalQuota: %w", nvidiaGPUResourceName, err)
-		}
-		if nominal.Sign() > 0 {
-			return true, nil
+			return 0, false, fmt.Errorf("invalid %s nominalQuota: %w", nvidiaGPUResourceName, err)
 		}
 		if !inCohort {
-			return false, nil
+			return nominal.Value(), true, nil
 		}
 		rawLimit, found := quota["borrowingLimit"]
 		if !found || rawLimit == nil {
-			return true, nil
+			return 0, false, nil
 		}
 		limit, err := resource.ParseQuantity(fmt.Sprint(rawLimit))
 		if err != nil {
-			return false, fmt.Errorf("invalid %s borrowingLimit: %w", nvidiaGPUResourceName, err)
+			return 0, false, fmt.Errorf("invalid %s borrowingLimit: %w", nvidiaGPUResourceName, err)
 		}
-		return limit.Sign() > 0, nil
+		return nominal.Value() + limit.Value(), true, nil
 	}
-	return false, nil
+	return 0, true, nil
 }
 
 func clusterQueueAdmissionCheckNames(clusterQueue *unstructured.Unstructured) ([]string, error) {
