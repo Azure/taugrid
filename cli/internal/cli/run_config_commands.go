@@ -118,11 +118,6 @@ func validateRunDispatchOptions(o unresolvedRunOptions) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(o.file) == "" && o.selectedWorkloadProfile != nil && o.selectedWorkloadProfile.Render.HotVolume != nil {
-		if _, err := o.selectedWorkloadProfile.Render.HotVolume.ClaimSize(o.hotSize); err != nil {
-			return err
-		}
-	}
 	return checkEntrypointImports(o)
 }
 

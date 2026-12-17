@@ -82,7 +82,7 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			if state.target == nil {
 				return fmt.Errorf("retry replacement workload was not prepared")
 			}
-			captureCommand := fmt.Sprintf("tau run --config %s (retry %d/%d)", opts.configPath, attempt, opts.maxRetries)
+			captureCommand := retryCaptureCommand(opts.configPath, attempt, opts.maxRetries)
 			err := executeRunTarget(cmd, state.target, captureCommand, state.experiment)
 			state.target = nil
 			return err
@@ -118,7 +118,13 @@ type retryResubmitState struct {
 	deferred   bool
 }
 
+func retryCaptureCommand(configPath string, attempt, maxRetries int) string {
+	return fmt.Sprintf("tau run --config %s (retry %d/%d)", configPath, attempt, maxRetries)
+}
+
 func (s *retryResubmitState) prepare(ctx context.Context, attempt int, reason string) error {
+	s.target = nil
+	s.deferred = false
 	checkpointDir := s.opts.checkpointPath
 	if checkpointDir == "" {
 		checkpointDir = storage.DurableFinetuneDir(s.opts.name)
@@ -137,6 +143,21 @@ func (s *retryResubmitState) prepare(ctx context.Context, attempt int, reason st
 	}
 	if err := validateRunDispatchOptions(retryDispatch); err != nil {
 		return fmt.Errorf("validating retry dispatch: %w", err)
+	}
+	preflightOptions := retryDispatch
+	preflightOptions.dryRun = "client"
+	preflightTarget, err := resolveRunTarget(preflightOptions, s.opts.name)
+	if err != nil {
+		return fmt.Errorf("resolving replacement workload for validation: %w", err)
+	}
+	captureCommand := retryCaptureCommand(s.opts.configPath, attempt, s.opts.maxRetries)
+	if err := preflightTarget.execute(
+		withRunExperimentMetadata(ctx, retryDispatch.experiment),
+		io.Discard,
+		io.Discard,
+		captureCommand,
+	); err != nil {
+		return fmt.Errorf("validating replacement workload: %w", err)
 	}
 	s.target, err = resolveRunTarget(retryDispatch, s.opts.name)
 	if err != nil {

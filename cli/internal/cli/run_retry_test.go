@@ -822,7 +822,7 @@ func TestRetryResubmitKeepsPreflightProfileDuringCapacityWaitAndResetsForNextAtt
 	initialDispatch := defaultRunDispatchOptions()
 	initialDispatch.engine = runconfig.EngineJob
 	initialDispatch.launcher = "torchrun"
-	initialDispatch.script = "train.py"
+	initialDispatch.script = writeMainScript(t)
 	initialDispatch.image = "busybox:1.36"
 	initialDispatch.namespace = "research"
 	initialDispatch.team = "research"
@@ -892,7 +892,7 @@ func TestRetryResubmitDefersSingleWorkerProfileWhenTwoNodeIsReadyWithoutTorchrun
 
 	initialDispatch := defaultRunDispatchOptions()
 	initialDispatch.engine = runconfig.EngineJob
-	initialDispatch.script = "train.py"
+	initialDispatch.script = writeMainScript(t)
 	initialDispatch.image = "busybox:1.36"
 	initialDispatch.namespace = "research"
 	initialDispatch.team = "research"
@@ -975,7 +975,7 @@ func TestRetryResubmitRecomputesClusterQueueWhenSwitchingProfiles(t *testing.T) 
 	initialDispatch := defaultRunDispatchOptions()
 	initialDispatch.engine = runconfig.EngineJob
 	initialDispatch.launcher = "torchrun"
-	initialDispatch.script = "train.py"
+	initialDispatch.script = writeMainScript(t)
 	initialDispatch.image = "busybox:1.36"
 	initialDispatch.namespace = "research"
 	initialDispatch.team = "research"
@@ -1041,7 +1041,7 @@ func TestRetryResubmitRecomputesClusterQueueWhenSwitchingProfiles(t *testing.T) 
 	wsDispatch := defaultRunDispatchOptions()
 	wsDispatch.engine = runconfig.EngineJob
 	wsDispatch.launcher = "torchrun"
-	wsDispatch.script = "train.py"
+	wsDispatch.script = writeMainScript(t)
 	wsDispatch.image = "busybox:1.36"
 	wsDispatch.namespace = "research"
 	wsDispatch.team = "research"
@@ -1185,7 +1185,7 @@ func TestRetryLoopRejectsHotSizeExceedingSwitchedProfileMaxSizeBeforeDeletion(t 
 	initialDispatch := defaultRunDispatchOptions()
 	initialDispatch.engine = runconfig.EngineJob
 	initialDispatch.launcher = "torchrun"
-	initialDispatch.script = "train.py"
+	initialDispatch.script = writeMainScript(t)
 	initialDispatch.image = "busybox:1.36"
 	initialDispatch.namespace = "research"
 	initialDispatch.team = "research"
@@ -1241,5 +1241,80 @@ func TestRetryLoopRejectsHotSizeExceedingSwitchedProfileMaxSizeBeforeDeletion(t 
 	}
 	if deleteCalls != 0 {
 		t.Fatalf("failed workload was deleted despite hot_size exceeding switched profile maxSize (%d calls)", deleteCalls)
+	}
+}
+
+func TestRetryLoopRejectsProcessesPerNodeExceedingSwitchedProfileGPUsBeforeDeletion(t *testing.T) {
+	const generation int64 = 11
+	oneNode4, twoNode8 := testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	oneNode4.Name = "azure.research.large-memory.4gpu"
+	oneNode4.GPUsPerWorker = 4
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.launcher = "torchrun"
+	initialDispatch.processesPerNode = 8
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNode8),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+	initialRender := initialDispatch
+	initialRender.dryRun = "client"
+	initialTarget, err := resolveRunTarget(initialRender, "test-job")
+	if err != nil {
+		t.Fatalf("initial resolveRunTarget: %v", err)
+	}
+	if err := initialTarget.execute(context.Background(), io.Discard, io.Discard, "tau run"); err != nil {
+		t.Fatalf("initial client render: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, twoNode8, oneNode4))
+		},
+	}
+
+	deleteCalls := 0
+	var buf bytes.Buffer
+	err = retryLoopWithHooks(&buf, opts, retryHooks{
+		waitForTerminal: func() (status.Snapshot, terminalState, error) {
+			return preemptedSnapshot(), terminalFailed, nil
+		},
+		prepareResubmit: func(attempt int, reason string) error {
+			return state.prepare(context.Background(), attempt, reason)
+		},
+		deleteWorkload: func() error {
+			deleteCalls++
+			return nil
+		},
+		sleep: func(time.Duration) error { return nil },
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "before deleting failed workload") ||
+		!strings.Contains(err.Error(), "validating replacement workload") ||
+		!strings.Contains(err.Error(), "processes_per_node (8) exceeds profile GPU count (4)") {
+		t.Fatalf("retry error = %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("failed workload was deleted despite processes_per_node exceeding switched profile GPUs (%d calls)", deleteCalls)
+	}
+	if state.target != nil {
+		t.Fatalf("expected state.target to remain nil after failed preflight, got %#v", state.target)
 	}
 }
