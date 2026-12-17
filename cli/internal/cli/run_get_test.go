@@ -6,8 +6,9 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
+	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -32,31 +33,97 @@ func (f *fakeRunResultReader) Raw(_ context.Context, args []string, _ []byte) (s
 	return f.responses[resource], nil
 }
 
-func TestLooksLikeDirectoryHeuristic(t *testing.T) {
-	cases := map[string]bool{
-		"/data/j1/results":         true,
-		"/data/j1/results/":        true,
-		"/data/j1/profile.ncu-rep": false,
-		"/data/j1/metrics.json":    false,
-	}
-	for path, wantDirectory := range cases {
-		if got := looksLikeDirectory(path); got != wantDirectory {
-			t.Errorf("looksLikeDirectory(%q)=%v, want %v", path, got, wantDirectory)
+func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
+	genDir := "/data/run/results.v2/" + artifactpublish.GenerationsDir + "/gen-1"
+	marker := genDir + "/" + artifactpublish.CompletionMarker
+	for _, tc := range []struct {
+		name, artifact, output, wantCall, wantOut, wantErr string
+		ref                                                runResultRef
+		types                                              map[string]pvcObjectType
+		files                                              map[string][]byte
+		listings                                           map[string][]string
+	}{
+		{"extensionless file", "", "raw", "probe:/data/run/checkpoint,fetchFile:/data/run/checkpoint", "weights", "",
+			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, map[string][]byte{"/data/run/checkpoint": []byte("weights")}, nil},
+		{"dotted dir listing", "", "table", "probe:/data/run/results.v2,listDir:/data/run/results.v2", "metrics.json", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir}, nil, map[string][]string{"/data/run/results.v2": {"metrics.json"}}},
+		{"dotted dir --artifact file", "metrics.json", "raw", "probe:/data/run/results.v2,probe:/data/run/results.v2/metrics.json,fetchFile:/data/run/results.v2/metrics.json", `{"ok":true}`, "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/results.v2": pvcObjectTypeDir, "/data/run/results.v2/metrics.json": pvcObjectTypeFile}, map[string][]byte{"/data/run/results.v2/metrics.json": []byte(`{"ok":true}`)}, nil},
+		{"--artifact on file", "sub", "table", "", "", "requires a directory result path",
+			runResultRef{Path: "/data/run/checkpoint", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/checkpoint": pvcObjectTypeFile}, nil, nil},
+		{"missing path", "", "table", "", "", "result artifact not found at ",
+			runResultRef{Path: "/data/run/missing", PVC: "blob-training"}, nil, nil, nil},
+		{"non-regular remote", "", "table", "", "", "neither a regular file nor a directory",
+			runResultRef{Path: "/data/run/special", PVC: "blob-training"}, map[string]pvcObjectType{"/data/run/special": pvcObjectTypeOther}, nil, nil},
+		{"staged publication", "", "table", "fetchFile:" + marker + ",probe:" + genDir + ",listDir:" + genDir, "checkpoint", "",
+			runResultRef{Path: "/data/run/results.v2", PVC: "blob-training", Publication: artifactpublish.ModeStaged, PublicationID: "gen-1"},
+			map[string]pvcObjectType{genDir: pvcObjectTypeDir}, map[string][]byte{marker: []byte("complete gen-1\n")}, map[string][]string{genDir: {"checkpoint"}}},
+	} {
+		var calls []string
+		client := runGetPVCClient{
+			probeType: func(_ context.Context, p string) (pvcObjectType, error) {
+				calls = append(calls, "probe:"+p)
+				if k, ok := tc.types[p]; ok {
+					return k, nil
+				}
+				return pvcObjectTypeMissing, nil
+			},
+			fetchFile: func(_ context.Context, p string) ([]byte, error) {
+				calls = append(calls, "fetchFile:"+p)
+				if d, ok := tc.files[p]; ok {
+					return d, nil
+				}
+				return nil, errors.New("result artifact not found at " + p)
+			},
+			listDir: func(_ context.Context, p string) ([]string, error) {
+				calls = append(calls, "listDir:"+p)
+				return tc.listings[p], nil
+			},
+		}
+		cmd := &cobra.Command{}
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, "", tc.artifact, client)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+		} else if err != nil || strings.Join(calls, ",") != tc.wantCall || !strings.Contains(out.String(), tc.wantOut) {
+			t.Fatalf("%s: err=%v calls=%v out=%q", tc.name, err, calls, out.String())
 		}
 	}
 }
 
-func TestDecodePVCFileLogsPreservesBinaryArtifacts(t *testing.T) {
-	want := []byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}
-	encoded := base64.StdEncoding.EncodeToString(want)
-	wrapped := encoded[:8] + "\n" + encoded[8:] + "\n"
-	got, err := decodePVCFileLogs("/data/run/profile/rank-0.sqlite", "training-nfs", wrapped)
-	if err != nil {
-		t.Fatal(err)
+func TestReadFramedPVCFileStream(t *testing.T) {
+	binPayload := append([]byte{0x00, 0x01, 0x02, 0x0a, 0xff, 0xfe, 'S', 'Q', 'L', 'i', 't', 'e'}, []byte("\n"+pvcHelperGetEndMarker+"\n")...)
+	full := bytes.Repeat([]byte("0123456789abcdef"), 8)
+	frame := func(b []byte) []byte {
+		return append(append([]byte(pvcHelperGetBeginMarker+" "+strconv.Itoa(len(b))+"\n"), b...), []byte("\n"+pvcHelperGetEndMarker+"\n")...)
 	}
-
-	if !bytes.Equal(got, want) {
-		t.Fatalf("decoded bytes=%v want %v", got, want)
+	for _, tc := range []struct {
+		name, wantErr string
+		in, want      []byte
+	}{
+		{"binary+marker", "", frame(binPayload), binPayload},
+		{"empty", "", frame(nil), nil},
+		{"missing begin", "begin marker", append(append([]byte(nil), full...), []byte("\n"+pvcHelperGetEndMarker+"\n")...), nil},
+		{"missing end", "end marker", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "\n"), nil},
+		{"truncated", "streamed", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full[:len(full)-10])), nil},
+		{"extra bytes", "end marker", []byte(pvcHelperGetBeginMarker + " " + strconv.Itoa(len(full)) + "\n" + string(full) + "EXTRA\n" + pvcHelperGetEndMarker + "\n"), nil},
+	} {
+		var got bytes.Buffer
+		w := io.Writer(&got)
+		if tc.wantErr != "" {
+			w = io.Discard
+		}
+		n, err := readFramedPVCFileStream(bytes.NewReader(tc.in), w, "/data/run/ckpt.bin", "blob-training")
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
+			}
+		} else if err != nil || n != int64(len(tc.want)) || !bytes.Equal(got.Bytes(), tc.want) {
+			t.Fatalf("%s: got (%d, %v, %v)", tc.name, n, got.Bytes(), err)
+		}
 	}
 }
 
@@ -278,11 +345,11 @@ func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
 		anns         map[string]string
 		artifact     string
 		output       string
+		types        map[string]pvcObjectType
 		fileBody     string
-		wantFilePVC  string
 		wantFilePath string
-		wantListPVC  string
 		wantListPath string
+		wantOut      string
 		wantErr      string
 		forbidRead   bool
 	}{
@@ -290,31 +357,32 @@ func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
 			name:         "single file under nested mount",
 			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
 			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1/metrics.json": pvcObjectTypeFile},
 			fileBody:     `{"loss":0.1}`,
-			wantFilePVC:  "inner",
 			wantFilePath: "/data/j1/metrics.json",
 		},
 		{
 			name:         "directory listing under nested mount",
 			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
 			output:       "table",
-			wantListPVC:  "inner",
+			types:        map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir},
 			wantListPath: "/data/j1",
+			wantOut:      "PATH: /data/runs/j1 (directory)",
 		},
 		{
 			name:         "artifact under nested mount",
 			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
 			artifact:     "metrics.json",
 			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir, "/data/j1/metrics.json": pvcObjectTypeFile},
 			fileBody:     "ok",
-			wantFilePVC:  "inner",
 			wantFilePath: "/data/j1/metrics.json",
 		},
 		{
 			name:         "mount root directory translates to /data",
 			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
 			output:       "raw",
-			wantListPVC:  "inner",
+			types:        map[string]pvcObjectType{"/data": pvcObjectTypeDir},
 			wantListPath: "/data",
 		},
 		{
@@ -327,18 +395,17 @@ func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
 				workloadmeta.AnnotationStorageMounts:         nestedMounts,
 			},
 			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1/" + artifactpublish.GenerationsDir + "/pub-1": pvcObjectTypeDir},
 			fileBody:     "complete pub-1\n",
-			wantFilePVC:  "inner",
 			wantFilePath: "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1/" + artifactpublish.CompletionMarker,
-			wantListPVC:  "inner",
 			wantListPath: "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1",
 		},
 		{
 			name:         "custom non-/data mount translates into helper /data root",
 			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data-nfs/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "training-nfs", workloadmeta.AnnotationStorageMounts: `[{"source":"pvc","path":"/data-nfs","source_ref":"training-nfs"}]`},
 			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/runs/j1/metrics.json": pvcObjectTypeFile},
 			fileBody:     "ok",
-			wantFilePVC:  "training-nfs",
 			wantFilePath: "/data/runs/j1/metrics.json",
 		},
 		{
@@ -351,20 +418,27 @@ func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ref := makeRef(t, tc.anns)
-			var gotFilePVC, gotFilePath, gotListPVC, gotListPath string
+			var gotFilePath, gotListPath string
 			var readCalled bool
 			cmd := &cobra.Command{}
 			var out bytes.Buffer
 			cmd.SetOut(&out)
-			err := executeRunGet(cmd, "", "research", "j1", tc.artifact, "", "", tc.output, runGetHooks{
-				lookupRef: func(context.Context, string, string, string) (runResultRef, error) { return ref, nil },
-				fetchFile: func(_ context.Context, _, _, _, pvc, p string) ([]byte, error) {
+			err := executeRunGet(context.Background(), cmd, tc.output, ref, "", tc.artifact, runGetPVCClient{
+				probeType: func(_ context.Context, p string) (pvcObjectType, error) {
 					readCalled = true
-					gotFilePVC, gotFilePath = pvc, p
+					if k, ok := tc.types[p]; ok {
+						return k, nil
+					}
+					return pvcObjectTypeMissing, nil
+				},
+				fetchFile: func(_ context.Context, p string) ([]byte, error) {
+					readCalled = true
+					gotFilePath = p
 					return []byte(tc.fileBody), nil
 				},
-				listRecursive: func(_ context.Context, _, _, _, pvc, p string) ([]string, error) {
-					gotListPVC, gotListPath = pvc, p
+				listDir: func(_ context.Context, p string) ([]string, error) {
+					readCalled = true
+					gotListPath = p
 					return []string{"metrics.json"}, nil
 				},
 			})
@@ -373,18 +447,21 @@ func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
 				}
 				if tc.forbidRead && readCalled {
-					t.Fatal("fetchFile called despite conflict")
+					t.Fatal("PVC client called despite conflict")
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("executeRunGet: %v", err)
 			}
-			if gotFilePVC != tc.wantFilePVC || gotFilePath != tc.wantFilePath {
-				t.Fatalf("file = (%q, %q), want (%q, %q)", gotFilePVC, gotFilePath, tc.wantFilePVC, tc.wantFilePath)
+			if gotFilePath != tc.wantFilePath {
+				t.Fatalf("file = %q, want %q", gotFilePath, tc.wantFilePath)
 			}
-			if gotListPVC != tc.wantListPVC || gotListPath != tc.wantListPath {
-				t.Fatalf("list = (%q, %q), want (%q, %q)", gotListPVC, gotListPath, tc.wantListPVC, tc.wantListPath)
+			if gotListPath != tc.wantListPath {
+				t.Fatalf("list = %q, want %q", gotListPath, tc.wantListPath)
+			}
+			if tc.wantOut != "" && !strings.Contains(out.String(), tc.wantOut) {
+				t.Fatalf("output = %q, want substring %q", out.String(), tc.wantOut)
 			}
 		})
 	}

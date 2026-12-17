@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
-	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -25,33 +25,6 @@ type runResultRef struct {
 	PublicationID      string
 	CheckpointArtifact string
 	StorageMounts      []mountedPVC
-}
-
-type runGetHooks struct {
-	lookupRef     func(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error)
-	fetchFile     func(ctx context.Context, kubeContext, namespace, name, pvc, filePath string) ([]byte, error)
-	listRecursive func(ctx context.Context, kubeContext, namespace, name, pvc, dirPath string) ([]string, error)
-}
-
-func (h runGetHooks) ref(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error) {
-	if h.lookupRef != nil {
-		return h.lookupRef(ctx, kubeContext, namespace, name)
-	}
-	return runResultRefFor(ctx, kubeContext, namespace, name)
-}
-
-func (h runGetHooks) file(ctx context.Context, kubeContext, namespace, name, pvc, filePath string) ([]byte, error) {
-	if h.fetchFile != nil {
-		return h.fetchFile(ctx, kubeContext, namespace, name, pvc, filePath)
-	}
-	return fetchPVCFile(ctx, kubeContext, namespace, name, pvc, filePath)
-}
-
-func (h runGetHooks) list(ctx context.Context, kubeContext, namespace, name, pvc, dirPath string) ([]string, error) {
-	if h.listRecursive != nil {
-		return h.listRecursive(ctx, kubeContext, namespace, name, pvc, dirPath)
-	}
-	return fetchPVCListRecursive(ctx, kubeContext, namespace, name, pvc, dirPath)
 }
 
 func cleanRelativeArtifact(artifact string) (string, error) {
@@ -92,12 +65,69 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			switch output {
+			case "table", "json", "raw":
+			default:
+				return fmt.Errorf("--output must be one of: table, json, raw")
+			}
 			resolvedContext, ns, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return err
 			}
 			defer restore()
-			return executeRunGet(cmd, resolvedContext, ns, name, artifact, pathOverride, pvcOverride, output, runGetHooks{})
+
+			ref := runResultRef{}
+			if pathOverride == "" || pvcOverride == "" {
+				ref, err = runResultRefFor(cmd.Context(), resolvedContext, ns, name)
+				if err != nil {
+					return err
+				}
+			}
+			recordedPVC := ref.PVC
+			if pathOverride != "" {
+				ref.Path = pathOverride
+			}
+			if pvcOverride != "" {
+				ref.PVC = pvcOverride
+			}
+			if ref.Path == "" {
+				return fmt.Errorf("run workload %s/%s has no %s; resubmit with storage.output, or pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPath)
+			}
+			if ref.PVC == "" {
+				return fmt.Errorf("run workload %s/%s has no %s; pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPVC)
+			}
+			if artifact != "" {
+				if _, err := cleanRelativeArtifact(artifact); err != nil {
+					return err
+				}
+			}
+			if ref.Publication == artifactpublish.ModeStaged && strings.TrimSpace(ref.PublicationID) == "" {
+				return fmt.Errorf("staged artifact publication has no generation ID")
+			}
+			helperPath, err := resolveRunGetHelperPath(ref, recordedPVC, pathOverride, pvcOverride)
+			if err != nil {
+				return err
+			}
+
+			r := kube.New(resolvedContext)
+			return runWithPVCStreamHelperJob(
+				cmd.Context(), r, ns, "tau-get", name, ref.PVC, "tau-pvc-get",
+				pvcStreamStartupTimeout, 1*time.Second,
+				func(podName string) error {
+					client := runGetPVCClient{
+						probeType: func(ctx context.Context, targetPath string) (pvcObjectType, error) {
+							return execProbePVCObjectType(ctx, resolvedContext, ns, podName, targetPath, ref.PVC)
+						},
+						fetchFile: func(ctx context.Context, filePath string) ([]byte, error) {
+							return execFetchPVCFile(ctx, resolvedContext, ns, podName, ref.PVC, filePath)
+						},
+						listDir: func(ctx context.Context, dirPath string) ([]string, error) {
+							return execListPVCDirectory(ctx, resolvedContext, ns, podName, ref.PVC, dirPath, true)
+						},
+					}
+					return executeRunGet(cmd.Context(), cmd, output, ref, helperPath, artifact, client)
+				},
+			)
 		},
 	}
 	connection.add(cmd)
@@ -106,87 +136,6 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 	cmd.Flags().StringVar(&pvcOverride, "pvc", "", "override the recorded result PVC")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or raw (human-readable), or json (machine-readable)")
 	return cmd
-}
-
-func executeRunGet(
-	cmd *cobra.Command,
-	resolvedContext, ns, name, artifact, pathOverride, pvcOverride, output string,
-	hooks runGetHooks,
-) error {
-	switch output {
-	case "table", "json", "raw":
-	default:
-		return fmt.Errorf("--output must be one of: table, json, raw")
-	}
-
-	ref := runResultRef{}
-	var err error
-	if pathOverride == "" || pvcOverride == "" {
-		ref, err = hooks.ref(cmd.Context(), resolvedContext, ns, name)
-		if err != nil {
-			return err
-		}
-	}
-	recordedPVC := ref.PVC
-	if pathOverride != "" {
-		ref.Path = pathOverride
-	}
-	if pvcOverride != "" {
-		ref.PVC = pvcOverride
-	}
-	if ref.Path == "" {
-		return fmt.Errorf("run workload %s/%s has no %s; resubmit with storage.output, or pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPath)
-	}
-	if ref.PVC == "" {
-		return fmt.Errorf("run workload %s/%s has no %s; pass both --path and --pvc for an external or deleted workload", ns, name, workloadmeta.AnnotationResultPVC)
-	}
-	displayPath := ref.Path
-	helperPath, err := resolveRunGetHelperPath(ref, recordedPVC, pathOverride, pvcOverride)
-	if err != nil {
-		return err
-	}
-	if ref.Publication == artifactpublish.ModeStaged {
-		if strings.TrimSpace(ref.PublicationID) == "" {
-			return fmt.Errorf("staged artifact publication has no generation ID")
-		}
-		displayPath = path.Join(displayPath, artifactpublish.GenerationsDir, ref.PublicationID)
-		helperPath = path.Join(helperPath, artifactpublish.GenerationsDir, ref.PublicationID)
-		marker := path.Join(helperPath, artifactpublish.CompletionMarker)
-		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, marker)
-		if err != nil {
-			return fmt.Errorf("staged artifacts are not completely published: %w", err)
-		}
-		if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
-			return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
-		}
-	}
-
-	isDir := looksLikeDirectory(displayPath)
-	if isDir && artifact != "" {
-		cleanArtifact, err := cleanRelativeArtifact(artifact)
-		if err != nil {
-			return err
-		}
-		displayFile := path.Join(displayPath, cleanArtifact)
-		helperFile := path.Join(helperPath, cleanArtifact)
-		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperFile)
-		if err != nil {
-			return err
-		}
-		return writeRunGet(cmd, output, raw, nil, displayFile, ref.PVC, "")
-	}
-	if !isDir {
-		raw, err := hooks.file(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperPath)
-		if err != nil {
-			return err
-		}
-		return writeRunGet(cmd, output, raw, nil, displayPath, ref.PVC, "")
-	}
-	entries, err := hooks.list(cmd.Context(), resolvedContext, ns, name, ref.PVC, helperPath)
-	if err != nil {
-		return err
-	}
-	return writeRunGet(cmd, output, nil, entries, displayPath, ref.PVC, ref.CheckpointArtifact)
 }
 
 func resolveRunGetHelperPath(ref runResultRef, recordedPVC, pathOverride, pvcOverride string) (string, error) {
@@ -289,15 +238,102 @@ func parseRunResultRef(raw []byte, resource string) (runResultRef, error) {
 	}, nil
 }
 
-func looksLikeDirectory(p string) bool {
-	base := filepath.Base(filepath.Clean(p))
-	if base == "" || base == "." || base == "/" {
-		return true
+type runGetPVCClient struct {
+	probeType func(ctx context.Context, targetPath string) (pvcObjectType, error)
+	fetchFile func(ctx context.Context, filePath string) ([]byte, error)
+	listDir   func(ctx context.Context, dirPath string) ([]string, error)
+}
+
+func executeRunGet(
+	ctx context.Context,
+	cmd *cobra.Command,
+	output string,
+	ref runResultRef,
+	helperPath string,
+	artifact string,
+	client runGetPVCClient,
+) error {
+	var cleanArtifact string
+	if artifact != "" {
+		var err error
+		cleanArtifact, err = cleanRelativeArtifact(artifact)
+		if err != nil {
+			return err
+		}
 	}
-	if strings.HasSuffix(p, "/") {
-		return true
+
+	displayPath := ref.Path
+	if helperPath == "" {
+		var err error
+		helperPath, err = resolveRunGetHelperPath(ref, ref.PVC, "", "")
+		if err != nil {
+			return err
+		}
 	}
-	return filepath.Ext(base) == ""
+	if ref.Publication == artifactpublish.ModeStaged {
+		if strings.TrimSpace(ref.PublicationID) == "" {
+			return fmt.Errorf("staged artifact publication has no generation ID")
+		}
+		displayPath = path.Join(displayPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		helperPath = path.Join(helperPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		marker := path.Join(helperPath, artifactpublish.CompletionMarker)
+		raw, err := client.fetchFile(ctx, marker)
+		if err != nil {
+			return fmt.Errorf("staged artifacts are not completely published: %w", err)
+		}
+		if strings.TrimSpace(string(raw)) != "complete "+ref.PublicationID {
+			return fmt.Errorf("staged artifact publication marker %s is invalid", marker)
+		}
+	}
+
+	resultType, err := client.probeType(ctx, helperPath)
+	if err != nil {
+		return err
+	}
+
+	targetDisplayPath := displayPath
+	targetHelperPath := helperPath
+	targetType := resultType
+	if artifact != "" {
+		switch resultType {
+		case pvcObjectTypeDir:
+			targetDisplayPath = path.Join(displayPath, cleanArtifact)
+			targetHelperPath = path.Join(helperPath, cleanArtifact)
+			targetType, err = client.probeType(ctx, targetHelperPath)
+			if err != nil {
+				return err
+			}
+		case pvcObjectTypeFile:
+			return fmt.Errorf("--artifact %q requires a directory result path, but %s on PVC %s is a file", artifact, displayPath, ref.PVC)
+		case pvcObjectTypeMissing:
+			return fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", displayPath, ref.PVC)
+		default:
+			return fmt.Errorf("result path %s on PVC %s is neither a regular file nor a directory", displayPath, ref.PVC)
+		}
+	}
+
+	switch targetType {
+	case pvcObjectTypeFile:
+		raw, err := client.fetchFile(ctx, targetHelperPath)
+		if err != nil {
+			return err
+		}
+		return writeRunGet(cmd, output, raw, nil, targetDisplayPath, ref.PVC, "")
+	case pvcObjectTypeDir:
+		entries, err := client.listDir(ctx, targetHelperPath)
+		if err != nil {
+			return err
+		}
+		checkpointArtifact := ref.CheckpointArtifact
+		if artifact != "" {
+			checkpointArtifact = ""
+		}
+		return writeRunGet(cmd, output, nil, entries, targetDisplayPath, ref.PVC, checkpointArtifact)
+	case pvcObjectTypeMissing:
+		return fmt.Errorf("result artifact not found at %s on PVC %s — has the run finished?", targetDisplayPath, ref.PVC)
+	default:
+		return fmt.Errorf("result artifact %s on PVC %s is neither a regular file nor a directory", targetDisplayPath, ref.PVC)
+	}
 }
 
 func writeRunGet(cmd *cobra.Command, output string, raw []byte, entries []string, path, pvc, checkpointArtifact string) error {

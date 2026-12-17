@@ -154,6 +154,7 @@ license-headers:
 
 toolchain-pins:
 	bash $(REPO_ROOT)/scripts/ci/check-go-toolchain-pins.sh
+	bash $(REPO_ROOT)/scripts/ci/tests/check-go-toolchain-pins_test.sh
 
 install-tau: install-tau-cli
 	$(MAKE) -C $(TAU_SDK_DIR) install-optional PYTHON="$(PYTHON)"
