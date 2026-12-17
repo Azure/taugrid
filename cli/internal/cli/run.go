@@ -20,7 +20,7 @@ import (
 	runtopology "github.com/Azure/taugrid/core/topology"
 )
 
-var fetchRunWorkspace = fetchWorkspace
+var fetchRunWorkspace runLifecycleWorkspaceFetcher
 
 func newRunCmd() *cobra.Command {
 	return newRunCmdWithConnectionFactory(defaultRunConnectionEnsurer)
@@ -171,7 +171,6 @@ See: tau run explain-config`,
 				connection := activeWorkspace.Connection
 				targetOptions.workspace = firstNonEmpty(activeWorkspace.Placement.Workspace, targetOptions.workspace)
 				targetOptions.kubeContext = firstNonEmpty(activeWorkspace.Context, targetOptions.kubeContext)
-				var discoveredSystemNamespace string
 				if activeWorkspace.Connected {
 					targetOptions, err = applyWorkspaceDefaultsWithConnection(
 						targetOptions,
@@ -182,28 +181,48 @@ See: tau run explain-config`,
 					if err != nil {
 						return err
 					}
-				} else if strings.TrimSpace(targetOptions.workspace) == "" && targetOptions.dryRun != "client" {
-					discovered, derr := discoverPrimaryWorkspace(cmd, targetOptions.kubeContext)
-					if derr != nil {
-						fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not resolve this cluster's workspace automatically: %v\n", derr)
-					} else {
-						targetOptions.workspace = discovered.Metadata.Name
-						discoveredSystemNamespace = strings.TrimSpace(discovered.Metadata.Namespace)
-					}
-				}
-				if !activeWorkspace.Connected && targetOptions.workspace != "" {
-					workspaceStatus, err := fetchRunWorkspace(
+				} else if strings.TrimSpace(targetOptions.workspace) != "" || targetOptions.dryRun != "client" {
+					systemNamespaceTarget, err := resolveSystemNamespaceForSource(
 						cmd,
 						targetOptions.kubeContext,
-						firstNonEmpty(discoveredSystemNamespace, systemNamespaceForConnection(cmd, connection)),
-						targetOptions.workspace,
+						connection,
+						resolution.Connection,
 					)
 					if err != nil {
 						return err
 					}
-					targetOptions, err = applyWorkspaceDefaultsWithConnection(targetOptions, workspaceStatus, name, connection)
-					if err != nil {
-						return err
+					if strings.TrimSpace(targetOptions.workspace) == "" {
+						discovered, derr := discoverPrimaryWorkspaceForTarget(
+							cmd,
+							targetOptions.kubeContext,
+							systemNamespaceTarget,
+							&resolution.Connection,
+						)
+						if derr != nil {
+							fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not resolve this cluster's workspace automatically: %v\n", derr)
+						} else {
+							targetOptions.workspace = discovered.Metadata.Name
+							systemNamespaceTarget = resolvedSystemNamespace{
+								Namespace: firstNonEmpty(discovered.Metadata.Namespace, systemNamespaceTarget.Namespace),
+								Pinned:    true,
+							}
+						}
+					}
+					if strings.TrimSpace(targetOptions.workspace) != "" {
+						workspaceStatus, err := fetchWorkspaceWithOverride(
+							fetchRunWorkspace,
+							cmd,
+							targetOptions.kubeContext,
+							systemNamespaceTarget,
+							targetOptions.workspace,
+						)
+						if err != nil {
+							return err
+						}
+						targetOptions, err = applyWorkspaceDefaultsWithConnection(targetOptions, workspaceStatus, name, connection)
+						if err != nil {
+							return err
+						}
 					}
 				}
 				if strings.TrimSpace(targetOptions.namespace) == "" {

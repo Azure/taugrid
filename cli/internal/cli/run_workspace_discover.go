@@ -18,11 +18,24 @@ import (
 )
 
 func discoverPrimaryWorkspace(cmd *cobra.Command, kubeContext string) (tauworkspace.Workspace, error) {
+	systemNamespaceTarget, err := resolveSystemNamespaceForContext(cmd, kubeContext)
+	if err != nil {
+		return tauworkspace.Workspace{}, err
+	}
+	return discoverPrimaryWorkspaceForTarget(cmd, kubeContext, systemNamespaceTarget, nil)
+}
+
+func discoverPrimaryWorkspaceForTarget(
+	cmd *cobra.Command,
+	kubeContext string,
+	systemNamespaceTarget resolvedSystemNamespace,
+	source *runConnectionSource,
+) (tauworkspace.Workspace, error) {
 	r := kube.New(kubeContext)
-	systemNamespace := systemNamespaceFromCommandForContext(cmd, kubeContext)
+	systemNamespace := systemNamespaceTarget.Namespace
 	var namedFallbacks []tauworkspace.Workspace
 
-	for _, name := range namedWorkspaceCandidates() {
+	for _, name := range namedWorkspaceCandidates(source) {
 		raw, err := r.Raw(cmd.Context(), []string{
 			"-n", systemNamespace,
 			"get", "workspaces.tau.azure.com", name, "-o", "json",
@@ -70,8 +83,8 @@ func discoverPrimaryWorkspace(cmd *cobra.Command, kubeContext string) (tauworksp
 	if err != nil {
 		return tauworkspace.Workspace{}, err
 	}
-	if len(list.Items) == 0 {
-		if discoveredNS, discovered, err := discoverSystemWorkspaces(cmd, r, kubeContext, systemNamespace); err != nil {
+	if len(list.Items) == 0 && !systemNamespaceTarget.Pinned && strings.TrimSpace(systemNamespace) == tauworkspace.SystemNamespace {
+		if discoveredNS, discovered, err := discoverSystemWorkspacesUnpinned(cmd, r, kubeContext); err != nil {
 			return tauworkspace.Workspace{}, err
 		} else if discoveredNS != "" {
 			systemNamespace, list = discoveredNS, discovered
@@ -90,9 +103,23 @@ func discoverPrimaryWorkspace(cmd *cobra.Command, kubeContext string) (tauworksp
 	return workspace, nil
 }
 
-func namedWorkspaceCandidates() []string {
+func namedWorkspaceCandidates(source *runConnectionSource) []string {
 	candidates := make([]string, 0, 2)
-	if wd, err := os.Getwd(); err == nil {
+	if source != nil {
+		if name := strings.TrimSpace(source.Workspace); name != "" {
+			candidates = append(candidates, name)
+		} else if source.Discovery != nil {
+			if name := strings.TrimSpace(source.Discovery.Descriptor.Workspace); name != "" {
+				candidates = append(candidates, name)
+			}
+		} else if startDir := strings.TrimSpace(source.StartDir); startDir != "" {
+			if discovery, err := workspaceconnection.Discover(startDir); err == nil {
+				if name := strings.TrimSpace(discovery.Descriptor.Workspace); name != "" {
+					candidates = append(candidates, name)
+				}
+			}
+		}
+	} else if wd, err := os.Getwd(); err == nil {
 		if discovery, err := workspaceconnection.Discover(wd); err == nil {
 			if name := strings.TrimSpace(discovery.Descriptor.Workspace); name != "" {
 				candidates = append(candidates, name)

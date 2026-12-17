@@ -90,13 +90,8 @@ func resolveSystemNamespaceDiscovery(
 	cmd *cobra.Command,
 	source *runConnectionSource,
 ) (workspaceconnection.Discovery, bool, error) {
-	if source != nil {
-		if !source.Git {
-			return workspaceconnection.Discovery{}, false, nil
-		}
-		if source.Discovery != nil {
-			return *source.Discovery, true, nil
-		}
+	if source != nil && source.Discovery != nil {
+		return *source.Discovery, true, nil
 	}
 	startDir := ""
 	projectName := projectNameFromCommand(cmd)
@@ -105,6 +100,9 @@ func resolveSystemNamespaceDiscovery(
 		projectName = firstNonEmpty(source.Project, projectName)
 	}
 	if startDir == "" {
+		if source != nil && !source.Git {
+			return workspaceconnection.Discovery{}, false, nil
+		}
 		var err error
 		startDir, err = os.Getwd()
 		if err != nil {

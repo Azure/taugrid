@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1655,4 +1656,368 @@ esac
 			t.Fatalf("must not query tau-system or --all-namespaces when project pins tau-alpha:\n%s", got)
 		}
 	})
+}
+
+func writeSystemNamespaceRunFixture(t *testing.T, dir, policyWorkspace string) string {
+	t.Helper()
+	writeRunRoutingFile(t, filepath.Join(dir, "train.py"), "print('ok')\n")
+	cfg := "name: demo-cpu\n" +
+		"engine: job\n" +
+		"image: example.invalid/demo:latest\n" +
+		"entrypoint: train.py\n" +
+		"compute:\n" +
+		"  gpus: 0\n" +
+		"  cpu_request: \"1\"\n" +
+		"  memory_request: 1Gi\n"
+	if policyWorkspace != "" {
+		cfg += "policy:\n  workspace: " + policyWorkspace + "\n"
+	}
+	configPath := filepath.Join(dir, "tau.yaml")
+	writeRunRoutingFile(t, configPath, cfg)
+	return configPath
+}
+
+func installSystemNamespaceRunProfile(t *testing.T, namespaces ...string) {
+	t.Helper()
+	localQueues := make([]profile.ResolvedLocalQueue, 0, len(namespaces))
+	for _, ns := range namespaces {
+		localQueues = append(localQueues, profile.ResolvedLocalQueue{
+			Namespace:    ns,
+			Name:         "research-lq",
+			ClusterQueue: "tau-ws-research",
+		})
+	}
+	installClusterProfileClientForTest(t, profile.ResolvedWorkloadProfile{
+		WorkloadProfile: profile.WorkloadProfile{
+			Name:              "research.cpu",
+			Applicability:     profile.ProfileApplicability{Namespaces: namespaces},
+			GPUsPerWorker:     0,
+			WorkerCount:       1,
+			Mode:              profile.ModeFixed,
+			Placement:         profile.PlacementUnconstrained,
+			DefaultLocalQueue: "research-lq",
+			ExecutionTarget:   profile.ExecutionTargetSingleCluster,
+			Priorities: profile.ProfilePriorities{
+				WorkloadPriorityClassName: "taugrid-default",
+				PodPriorityClassName:      "taugrid-default",
+			},
+		},
+		LocalQueues: localQueues,
+	})
+}
+
+func readyRunWorkspaceJSON(name, systemNS, targetNS string, primary bool) string {
+	annotations := ""
+	if primary {
+		annotations = fmt.Sprintf(`,"annotations":{%q:"true"}`, workloadmeta.AnnotationV0PrimaryWorkspace)
+	}
+	return fmt.Sprintf(
+		`{"metadata":{"name":%q,"namespace":%q,"uid":"uid-%s","creationTimestamp":"2026-01-01T00:00:00Z","generation":1%s},"spec":{"target":{"namespace":%q},"queue":"research-lq","serviceAccount":"research-sa"},"status":{"phase":"Ready","observedGeneration":1,"target":{"resolvedNamespace":%q},"queue":{"localQueue":"research-lq","clusterQueue":"tau-ws-research"},"serviceAccount":{"name":"research-sa"}}}`,
+		name,
+		systemNS,
+		systemNS,
+		annotations,
+		targetNS,
+		targetNS,
+	)
+}
+
+const runSubmissionKubectlCases = `
+  *localqueue.kueue.x-k8s.io*)
+    printf '%s\n' '{"metadata":{"name":"research-lq"},"spec":{"clusterQueue":"tau-ws-research"}}'
+    exit 0;;
+  *clusterqueue.kueue.x-k8s.io*)
+    printf '%s\n' '{"metadata":{"name":"tau-ws-research"},"spec":{"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"cpu-default","resources":[{"name":"cpu","nominalQuota":"8"},{"name":"memory","nominalQuota":"16Gi"}]}]}]},"status":{"conditions":[{"type":"Active","status":"True"}]}}'
+    exit 0;;
+  *"create -n "*)
+    cat >/dev/null
+    echo "job.batch/demo-cpu created (server dry run)"
+    exit 0;;
+`
+
+func TestRunPrimaryRefreshStaysScopedToSelectedNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		policyWorkspace   string
+		extraArgs         []string
+		kubectlScript     func(t *testing.T) string
+		wantErr           bool
+		wantAllNamespaces int
+		wantCreateNS      string
+	}{
+		{
+			name:      "refresh miss after primary selection in tau-system stops without rediscovery",
+			extraArgs: []string{"--context", "worker", "--dry-run=server"},
+			kubectlScript: func(t *testing.T) string {
+				return `
+case "$*" in
+  *"--context worker -n tau-system get workspaces.tau.azure.com taugrid-default -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
+    exit 1;;
+  *"--context worker -n tau-system get workspaces.tau.azure.com -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[` + readyRunWorkspaceJSON("research", "tau-system", "research-system", true) + `]}'
+    exit 0;;
+  *"--context worker -n tau-system get workspaces.tau.azure.com research -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[` + readyRunWorkspaceJSON("research", "tau-other", "wrong-ns", false) + `]}'
+    exit 0;;` + runSubmissionKubectlCases + `
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`
+			},
+			wantErr:           true,
+			wantAllNamespaces: 0,
+		},
+		{
+			name:            "unpinned first named lookup from config preserves discovery",
+			policyWorkspace: "research",
+			extraArgs:       []string{"--dry-run=server"},
+			kubectlScript: func(t *testing.T) string {
+				return `
+case "$*" in
+  *"-n tau-system get workspaces.tau.azure.com research -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  *"get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[` + readyRunWorkspaceJSON("research", "tau-platform", "research-platform", false) + `]}'
+    exit 0;;` + runSubmissionKubectlCases + `
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`
+			},
+			wantErr:           false,
+			wantAllNamespaces: 1,
+			wantCreateNS:      "research-platform",
+		},
+		{
+			name:      "unpinned implicit primary discovery preserves custom namespace and refreshes in it",
+			extraArgs: []string{"--context", "worker", "--dry-run=server"},
+			kubectlScript: func(t *testing.T) string {
+				return `
+case "$*" in
+  *"--context worker -n tau-system get workspaces.tau.azure.com taugrid-default -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
+    exit 1;;
+  *"--context worker -n tau-system get workspaces.tau.azure.com -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[]}'
+    exit 0;;
+  *"--context worker get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[` + readyRunWorkspaceJSON("research", "tau-platform", "research-platform", true) + `]}'
+    exit 0;;
+  *"--context worker -n tau-platform get workspaces.tau.azure.com research -o json"*)
+    printf '%s\n' '` + readyRunWorkspaceJSON("research", "tau-platform", "research-platform", true) + `'
+    exit 0;;` + runSubmissionKubectlCases + `
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`
+			},
+			wantErr:           false,
+			wantAllNamespaces: 1,
+			wantCreateNS:      "research-platform",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			t.Setenv(systemNamespaceEnvironment, "")
+			t.Setenv("TAU_CONTEXT", "")
+			installSystemNamespaceRunProfile(t, "research-system", "research-platform", "wrong-ns")
+			configPath := writeSystemNamespaceRunFixture(t, root, tc.policyWorkspace)
+			logPath := fakeKubectl(t, tc.kubectlScript(t))
+
+			cmd := NewRoot()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			cmd.SetArgs(append([]string{"run", "--config", configPath}, tc.extraArgs...))
+			err := cmd.Execute()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil\nstdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+			}
+
+			rawCalls, readErr := os.ReadFile(logPath)
+			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatal(readErr)
+			}
+			calls := string(rawCalls)
+			if got := strings.Count(calls, "--all-namespaces"); got != tc.wantAllNamespaces {
+				t.Fatalf("--all-namespaces count = %d, want %d\ncalls:\n%s", got, tc.wantAllNamespaces, calls)
+			}
+			if tc.wantCreateNS == "" {
+				if strings.Contains(calls, "create -n ") {
+					t.Fatalf("must not submit workload on miss:\ncalls:\n%s", calls)
+				}
+			} else if !strings.Contains(calls, "create -n "+tc.wantCreateNS+" ") {
+				t.Fatalf("expected workload create in %q:\ncalls:\n%s", tc.wantCreateNS, calls)
+			}
+		})
+	}
+}
+
+func TestRunConfigSourceGovernsSystemNamespaceDiscovery(t *testing.T) {
+	corruptLocalAssignment := func(t *testing.T, repoRoot, configDir string) {
+		t.Helper()
+		target, err := resolveWorkspaceConnectionTarget(repoRoot, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, assignmentPath, err := workspaceconnection.SaveAssignment(
+			configDir,
+			target.Scope,
+			systemNamespaceTestDescriptor("research", "ctx", tauworkspace.SystemNamespace),
+			"uid-assigned",
+			"context:ctx",
+			false,
+			time.Now().UTC(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(assignmentPath, []byte("{corrupt assignment json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	discoveryScript := `
+case "$*" in
+  *"--context ctx -n tau-system get workspaces.tau.azure.com research -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "research" not found' >&2
+    exit 1;;
+  *"--context ctx -n tau-system get workspaces.tau.azure.com taugrid-default -o json"*)
+    echo 'Error from server (NotFound): workspaces.tau.azure.com "taugrid-default" not found' >&2
+    exit 1;;
+  *"--context ctx -n tau-system get workspaces.tau.azure.com -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[]}'
+    exit 0;;
+  *"--context ctx get workspaces.tau.azure.com --all-namespaces -o json"*)
+    printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[` + readyRunWorkspaceJSON("research", "tau-platform", "research-platform", true) + `]}'
+    exit 0;;
+  *"--context ctx -n tau-platform get workspaces.tau.azure.com research -o json"*)
+    printf '%s\n' '` + readyRunWorkspaceJSON("research", "tau-platform", "research-platform", true) + `'
+    exit 0;;` + runSubmissionKubectlCases + `
+  *)
+    echo "unexpected kubectl args: $*" >&2
+    exit 1;;
+esac
+`
+
+	for _, tc := range []struct {
+		name              string
+		corruptConfigRepo bool
+		corruptCWDRepo    bool
+		args              []string
+		wantErr           bool
+		wantAllNamespaces int
+		wantCreateNS      string
+	}{
+		{
+			name:              "named run from outside repo stops on unreadable local assignment in config repo",
+			corruptConfigRepo: true,
+			args:              []string{"--workspace", "research", "--context", "ctx", "--dry-run=server"},
+			wantErr:           true,
+			wantAllNamespaces: 0,
+		},
+		{
+			name:              "implicit run from outside repo stops on unreadable local assignment in config repo",
+			corruptConfigRepo: true,
+			args:              []string{"--context", "ctx", "--dry-run=server"},
+			wantErr:           true,
+			wantAllNamespaces: 0,
+		},
+		{
+			name:              "genuinely unpinned named run preserves discovery even when CWD has unreadable assignment",
+			corruptConfigRepo: false,
+			corruptCWDRepo:    true,
+			args:              []string{"--workspace", "research", "--context", "ctx", "--dry-run=server"},
+			wantErr:           false,
+			wantAllNamespaces: 1,
+			wantCreateNS:      "research-platform",
+		},
+		{
+			name:              "genuinely unpinned implicit run preserves discovery even when CWD has unreadable assignment",
+			corruptConfigRepo: false,
+			corruptCWDRepo:    true,
+			args:              []string{"--context", "ctx", "--dry-run=server"},
+			wantErr:           false,
+			wantAllNamespaces: 1,
+			wantCreateNS:      "research-platform",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := filepath.Join(t.TempDir(), "tau-config")
+			t.Setenv("TAU_CONFIG_DIR", configDir)
+			t.Setenv(systemNamespaceEnvironment, "")
+			t.Setenv("TAU_CONTEXT", "")
+			installSystemNamespaceRunProfile(t, "research-platform")
+
+			outside := t.TempDir()
+			var trainingRepo string
+			if tc.corruptCWDRepo {
+				outside = initWorkspaceConnectionRepo(t)
+				corruptLocalAssignment(t, outside, configDir)
+				trainingRepo = t.TempDir()
+			} else {
+				trainingRepo = filepath.Join(outside, "training")
+				if err := os.MkdirAll(trainingRepo, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.corruptConfigRepo {
+				if output, gitErr := exec.Command("git", "-C", trainingRepo, "init", "--quiet").CombinedOutput(); gitErr != nil {
+					t.Fatalf("git init: %v\n%s", gitErr, output)
+				}
+				corruptLocalAssignment(t, trainingRepo, configDir)
+			}
+			configPath := writeSystemNamespaceRunFixture(t, trainingRepo, "")
+			configArg := configPath
+			if rel, relErr := filepath.Rel(outside, configPath); relErr == nil && !strings.HasPrefix(rel, "..") {
+				configArg = rel
+			}
+			t.Chdir(outside)
+
+			logPath := fakeKubectl(t, discoveryScript)
+
+			cmd := NewRoot()
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			cmd.SetArgs(append([]string{"run", "--config", configArg}, tc.args...))
+			err := cmd.Execute()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil\nstdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errOut.String())
+			}
+
+			rawCalls, readErr := os.ReadFile(logPath)
+			if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+				t.Fatal(readErr)
+			}
+			calls := string(rawCalls)
+			if got := strings.Count(calls, "--all-namespaces"); got != tc.wantAllNamespaces {
+				t.Fatalf("--all-namespaces count = %d, want %d\ncalls:\n%s", got, tc.wantAllNamespaces, calls)
+			}
+			if tc.wantCreateNS == "" {
+				if strings.Contains(calls, "create -n ") {
+					t.Fatalf("must not submit workload on pin error:\ncalls:\n%s", calls)
+				}
+			} else if !strings.Contains(calls, "create -n "+tc.wantCreateNS+" ") {
+				t.Fatalf("expected workload create in %q:\ncalls:\n%s", tc.wantCreateNS, calls)
+			}
+		})
+	}
 }

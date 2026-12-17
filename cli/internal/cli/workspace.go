@@ -604,6 +604,19 @@ func fetchWorkspace(cmd *cobra.Command, kubeContext, namespace, name string) (ta
 	})
 }
 
+func fetchWorkspaceWithOverride(
+	override runLifecycleWorkspaceFetcher,
+	cmd *cobra.Command,
+	kubeContext string,
+	target resolvedSystemNamespace,
+	name string,
+) (tauworkspace.Workspace, error) {
+	if override != nil {
+		return override(cmd, kubeContext, target.Namespace, name)
+	}
+	return fetchWorkspaceForTarget(cmd, kubeContext, "", target, name)
+}
+
 func fetchWorkspaceForTarget(
 	cmd *cobra.Command,
 	kubeContext, kubeconfigPath string,
