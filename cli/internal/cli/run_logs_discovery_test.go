@@ -9,9 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/Azure/taugrid/core/status"
 )
@@ -572,6 +577,321 @@ func TestCachedRunLogsWorkspaceRouteFallsBackWithinLogicalWorkspace(t *testing.T
 	}
 	if !found || got != older {
 		t.Fatalf("route = %#v, found=%v; want older usable route %#v", got, found, older)
+	}
+}
+
+func TestCachedRunLogsWorkspaceRouteDeduplicatesTargetToFreshest(t *testing.T) {
+	base := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	older := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-a",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/older.yaml", Namespace: "tau-default",
+		ConfiguredAt: base, VerifiedAt: base,
+	}
+	freshest := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-b",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/freshest.yaml", Namespace: "tau-default",
+		ConfiguredAt: base, VerifiedAt: base.Add(2 * time.Minute),
+	}
+	stale := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-b",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/stale.yaml", Namespace: "tau-default",
+		ConfiguredAt: base, VerifiedAt: base.Add(time.Minute),
+	}
+	probeCalled := false
+	got, found, err := cachedRunLogsWorkspaceRoute(context.Background(), "default", "train", runLogsDiscoveryHooks{
+		cached: func() ([]runLogsRoute, error) {
+			return []runLogsRoute{older, freshest, stale}, nil
+		},
+		probe: func(context.Context, runLogsRoute, string) (bool, error) {
+			probeCalled = true
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("cachedRunLogsWorkspaceRoute: %v", err)
+	}
+	if probeCalled {
+		t.Fatal("duplicate cached routes for the same target should not trigger probes")
+	}
+	if !found || got != freshest {
+		t.Fatalf("route = %#v, found=%v; want freshest %#v", got, found, freshest)
+	}
+}
+
+func TestRunLogsDiscoveryDeduplicatesCachedTargetBeforeProbing(t *testing.T) {
+	base := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	older := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-old",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/repo-1.yaml", Namespace: "tau-default",
+		ConfiguredAt: base, VerifiedAt: base,
+	}
+	freshest := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-new",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/repo-2.yaml", Namespace: "tau-default",
+		ConfiguredAt: base.Add(time.Minute), VerifiedAt: base.Add(5 * time.Minute),
+	}
+	middle := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-new",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/repo-3.yaml", Namespace: "tau-default",
+		ConfiguredAt: base.Add(2 * time.Minute), VerifiedAt: base.Add(3 * time.Minute),
+	}
+	sameVerifiedOlderConfigured := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-new",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/repo-4.yaml", Namespace: "tau-default",
+		ConfiguredAt: base, VerifiedAt: base.Add(5 * time.Minute),
+	}
+
+	var mu sync.Mutex
+	var probed []runLogsRoute
+	err := runLogsWithDiscovery(
+		context.Background(),
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		"expired-run",
+		runLogsOptions{Tail: 60},
+		runLogsDiscoveryHooks{
+			connected: func() (runLogsRoute, error) { return runLogsRoute{}, errors.New("not connected") },
+			cached: func() ([]runLogsRoute, error) {
+				return []runLogsRoute{older, sameVerifiedOlderConfigured, freshest, middle}, nil
+			},
+			probe: func(_ context.Context, route runLogsRoute, _ string) (bool, error) {
+				mu.Lock()
+				probed = append(probed, route)
+				mu.Unlock()
+				return false, nil
+			},
+			execute: func(context.Context, io.Writer, runLogsRoute, string, runLogsOptions) error {
+				t.Fatal("missing run must not execute logs")
+				return nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected run-not-found error")
+	}
+	if len(probed) != 1 || probed[0] != freshest {
+		t.Fatalf("probed routes = %#v, want single freshest route %#v", probed, freshest)
+	}
+	if count := strings.Count(err.Error(), freshest.label()); count != 1 {
+		t.Fatalf("error repeated target label %d times: %v", count, err)
+	}
+}
+
+func TestRunLogsDiscoverySkipsCachedRoutesMatchingConnectedWorkspace(t *testing.T) {
+	connected := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-connected",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/active.yaml", Namespace: "tau-default",
+	}
+	sameTargetStaleKubeconfig := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-stale",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/worktree-1.yaml", Namespace: "tau-default",
+	}
+	sameUIDDifferentContext := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-connected",
+		KubeContext: "aks-alias", Kubeconfig: "/tmp/worktree-2.yaml", Namespace: "tau-default",
+	}
+	other := runLogsRoute{
+		Workspace: "research", WorkspaceUID: "uid-other",
+		KubeContext: "other-cluster", Kubeconfig: "/tmp/other.yaml", Namespace: "tau-research",
+	}
+
+	var mu sync.Mutex
+	var probed []runLogsRoute
+	err := runLogsWithDiscovery(
+		context.Background(),
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		"expired-run",
+		runLogsOptions{Tail: 60},
+		runLogsDiscoveryHooks{
+			connected: func() (runLogsRoute, error) { return connected, nil },
+			cached: func() ([]runLogsRoute, error) {
+				return []runLogsRoute{sameTargetStaleKubeconfig, sameUIDDifferentContext, other}, nil
+			},
+			probe: func(_ context.Context, route runLogsRoute, _ string) (bool, error) {
+				mu.Lock()
+				probed = append(probed, route)
+				mu.Unlock()
+				return false, nil
+			},
+			execute: func(context.Context, io.Writer, runLogsRoute, string, runLogsOptions) error {
+				t.Fatal("missing run must not execute logs")
+				return nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected run-not-found error")
+	}
+	if len(probed) != 2 || probed[0] != connected || probed[1] != other {
+		t.Fatalf("probed routes = %#v, want [%#v %#v]", probed, connected, other)
+	}
+	if strings.Contains(err.Error(), connected.label()) {
+		t.Fatalf("error repeated already-probed connected workspace %q: %v", connected.label(), err)
+	}
+	if count := strings.Count(err.Error(), other.label()); count != 1 {
+		t.Fatalf("error repeated other workspace %d times: %v", count, err)
+	}
+}
+
+func TestRunLogsDiscoverySkipsCachedRouteMatchingConnectedContextWithoutWorkspace(t *testing.T) {
+	connected := runLogsRoute{
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/raw.yaml", Namespace: "tau-default",
+	}
+	cachedSameTarget := runLogsRoute{
+		Workspace: "default", WorkspaceUID: "uid-1",
+		KubeContext: "aks-ai-runtime-flex", Kubeconfig: "/tmp/cached.yaml", Namespace: "tau-default",
+	}
+
+	var mu sync.Mutex
+	var probed []runLogsRoute
+	err := runLogsWithDiscovery(
+		context.Background(),
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		"expired-run",
+		runLogsOptions{Tail: 60},
+		runLogsDiscoveryHooks{
+			connected: func() (runLogsRoute, error) { return connected, nil },
+			cached:    func() ([]runLogsRoute, error) { return []runLogsRoute{cachedSameTarget}, nil },
+			probe: func(_ context.Context, route runLogsRoute, _ string) (bool, error) {
+				mu.Lock()
+				probed = append(probed, route)
+				mu.Unlock()
+				return false, nil
+			},
+			execute: func(context.Context, io.Writer, runLogsRoute, string, runLogsOptions) error {
+				t.Fatal("missing run must not execute logs")
+				return nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected run-not-found error")
+	}
+	if len(probed) != 1 || probed[0] != connected {
+		t.Fatalf("probed routes = %#v, want only connected route %#v", probed, connected)
+	}
+}
+
+func TestRunLogsDiscoveryFailFastProbeTimeout(t *testing.T) {
+	if defaultRunLogsProbeTimeout != 5*time.Second {
+		t.Fatalf("defaultRunLogsProbeTimeout = %s, want 5s", defaultRunLogsProbeTimeout)
+	}
+	if defaultRunLogsProbeBudget != 15*time.Second {
+		t.Fatalf("defaultRunLogsProbeBudget = %s, want 15s", defaultRunLogsProbeBudget)
+	}
+
+	before := time.Now()
+	var observedRemaining time.Duration
+	_, err := probeRunLogsRoute(context.Background(), runLogsDiscoveryHooks{
+		probe: func(ctx context.Context, _ runLogsRoute, _ string) (bool, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("default probe context has no deadline")
+			}
+			observedRemaining = deadline.Sub(before)
+			return false, nil
+		},
+	}, runLogsRoute{}, "train")
+	if err != nil {
+		t.Fatalf("probeRunLogsRoute: %v", err)
+	}
+	if observedRemaining <= 0 || observedRemaining > defaultRunLogsProbeTimeout+time.Second {
+		t.Fatalf("default probe deadline window = %s, want <= %s", observedRemaining, defaultRunLogsProbeTimeout)
+	}
+
+	dead := runLogsRoute{Workspace: "dead", KubeContext: "dead-cluster", Namespace: "tau-dead"}
+	healthy := runLogsRoute{Workspace: "healthy", KubeContext: "healthy-cluster", Namespace: "tau-healthy"}
+	timeout := 25 * time.Millisecond
+	started := time.Now()
+	err = runLogsWithDiscovery(
+		context.Background(),
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		"expired-run",
+		runLogsOptions{Tail: 60},
+		runLogsDiscoveryHooks{
+			connected:    func() (runLogsRoute, error) { return runLogsRoute{}, errors.New("not connected") },
+			cached:       func() ([]runLogsRoute, error) { return []runLogsRoute{dead, healthy}, nil },
+			probeTimeout: timeout,
+			probe: func(ctx context.Context, route runLogsRoute, _ string) (bool, error) {
+				if route == dead {
+					<-ctx.Done()
+					return false, ctx.Err()
+				}
+				return false, nil
+			},
+			execute: func(context.Context, io.Writer, runLogsRoute, string, runLogsOptions) error {
+				t.Fatal("missing run must not execute logs")
+				return nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected run-not-found error")
+	}
+	if elapsed := time.Since(started); elapsed >= 3*timeout {
+		t.Fatalf("dead cluster probe took %s; want fail-fast below %s", elapsed, 3*timeout)
+	}
+	if !strings.Contains(err.Error(), "probe timed out after "+timeout.String()) {
+		t.Fatalf("error %q missing fail-fast timeout detail", err)
+	}
+	if count := strings.Count(err.Error(), dead.label()); count != 1 {
+		t.Fatalf("dead route label appeared %d times in error: %v", count, err)
+	}
+	if count := strings.Count(err.Error(), healthy.label()); count != 1 {
+		t.Fatalf("healthy route label appeared %d times in error: %v", count, err)
+	}
+}
+
+func TestRunLogsDiscoveryDeduplicatesCachedConnectionFiles(t *testing.T) {
+	configDir := t.TempDir()
+	connectionsDir := filepath.Join(configDir, "connections")
+	if err := os.MkdirAll(connectionsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"a-older-uid.json":  `{"schema":"tau.workspace.connection-state.v2","workspace":"default","workspace_uid":"uid-a","context_name":"aks-ai-runtime-flex","kubeconfig_path":"/tmp/older-uid.yaml","namespace":"tau-default","configured_at":"2026-09-01T10:00:00Z","verified_at":"2026-09-01T10:00:00Z"}`,
+		"b-freshest.json":   `{"schema":"tau.workspace.connection-state.v2","workspace":"default","workspace_uid":"uid-b","context_name":"aks-ai-runtime-flex","kubeconfig_path":"/tmp/freshest.yaml","namespace":"tau-default","configured_at":"2026-09-01T10:00:00Z","verified_at":"2026-09-05T12:00:00Z"}`,
+		"c-stale-same.json": `{"schema":"tau.workspace.connection-state.v2","workspace":"default","workspace_uid":"uid-b","context_name":"aks-ai-runtime-flex","kubeconfig_path":"/tmp/stale-same.yaml","namespace":"tau-default","configured_at":"2026-09-01T10:00:00Z","verified_at":"2026-09-03T12:00:00Z"}`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(connectionsDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TAU_CONFIG_DIR", configDir)
+
+	defaults := defaultRunLogsDiscoveryHooks(&cobra.Command{}, &runLifecycleConnectionFlags{})
+	var mu sync.Mutex
+	var probed []runLogsRoute
+	err := runLogsWithDiscovery(
+		context.Background(),
+		&bytes.Buffer{},
+		&bytes.Buffer{},
+		"expired-run",
+		runLogsOptions{Tail: 60},
+		runLogsDiscoveryHooks{
+			connected: func() (runLogsRoute, error) { return runLogsRoute{}, errors.New("not connected") },
+			cached:    defaults.cached,
+			probe: func(_ context.Context, route runLogsRoute, _ string) (bool, error) {
+				mu.Lock()
+				probed = append(probed, route)
+				mu.Unlock()
+				return false, nil
+			},
+			execute: func(context.Context, io.Writer, runLogsRoute, string, runLogsOptions) error {
+				t.Fatal("missing run must not execute logs")
+				return nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected run-not-found error")
+	}
+	if len(probed) != 1 || probed[0].Kubeconfig != "/tmp/freshest.yaml" {
+		t.Fatalf("probed = %#v, want single freshest kubeconfig /tmp/freshest.yaml", probed)
 	}
 }
 
