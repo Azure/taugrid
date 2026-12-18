@@ -12,8 +12,8 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/Azure/taugrid/core v0.0.0
 	github.com/spf13/cobra v1.10.2
-	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.48.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4

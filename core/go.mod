@@ -6,7 +6,7 @@ require (
 	github.com/Azure/azure-kusto-go/azkustodata v1.2.4
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
 	github.com/distribution/reference v0.6.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
@@ -54,7 +54,7 @@ require (
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/term v0.48.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
