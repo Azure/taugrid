@@ -646,3 +646,238 @@ func TestBoardLabelsMultiKueueRuntimeFromManagedBy(t *testing.T) {
 		}
 	}
 }
+
+type countingReader struct {
+	fakeReader
+	jobCalls int
+	rayCalls int
+}
+
+func (c *countingReader) ListJobs(ctx context.Context, ns string) ([]byte, error) {
+	c.jobCalls++
+	return c.fakeReader.ListJobs(ctx, ns)
+}
+
+func (c *countingReader) ListRayJobs(ctx context.Context, ns string) ([]byte, error) {
+	c.rayCalls++
+	return c.fakeReader.ListRayJobs(ctx, ns)
+}
+
+func TestParseStatusFilter(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    []string
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: nil},
+		{name: "single lowercase", raw: "running", want: []string{"running"}},
+		{name: "case insensitive", raw: "FAILED", want: []string{"failed"}},
+		{name: "aggregate active", raw: "Active", want: []string{"active"}},
+		{name: "comma separated with spaces", raw: "Pending, Running , Complete", want: []string{"pending", "running", "complete"}},
+		{name: "deduplicates", raw: "running,RUNNING,Running", want: []string{"running"}},
+		{name: "canceled spelling normalized", raw: "canceled", want: []string{"cancelled"}},
+		{name: "active combined with terminal", raw: "active,failed", want: []string{"active", "failed"}},
+		{name: "unknown status rejected", raw: "bogus", wantErr: true},
+		{name: "mixed valid and invalid rejected", raw: "running,unknown", wantErr: true},
+		{name: "whitespace only rejected", raw: "   ", wantErr: true},
+		{name: "trailing comma rejected", raw: "running,", wantErr: true},
+		{name: "leading comma rejected", raw: ",running", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseStatusFilter(tt.raw)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseStatusFilter(%q) error = nil, want error", tt.raw)
+				}
+				for _, valid := range []string{"active", "running", "pending", "complete", "failed"} {
+					if !strings.Contains(err.Error(), valid) {
+						t.Fatalf("error %q missing valid status %q", err.Error(), valid)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseStatusFilter(%q) unexpected error: %v", tt.raw, err)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("ParseStatusFilter(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Fatalf("ParseStatusFilter(%q)[%d] = %q, want %q", tt.raw, i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestBoardRejectsInvalidStatusBeforeCallingReader(t *testing.T) {
+	reader := &countingReader{
+		fakeReader: fakeReader{
+			jobs: []byte(`{"items":[]}`),
+			ray:  []byte(`{"items":[]}`),
+		},
+	}
+	_, err := Board(context.Background(), reader, Options{
+		Namespace: "team-a",
+		Statuses:  []string{"not-a-status"},
+	})
+	if err == nil {
+		t.Fatal("Board() error = nil, want invalid status error")
+	}
+	if !strings.Contains(err.Error(), "not-a-status") || !strings.Contains(err.Error(), "active") {
+		t.Fatalf("Board() error = %q, want invalid status and valid values", err.Error())
+	}
+	if reader.jobCalls != 0 || reader.rayCalls != 0 {
+		t.Fatalf("reader calls = (jobs=%d, ray=%d), want zero calls on invalid status", reader.jobCalls, reader.rayCalls)
+	}
+}
+
+func TestBoardFiltersByStatus(t *testing.T) {
+	jobsJSON := []byte(`{"items":[
+		{"metadata":{"name":"job-running","creationTimestamp":"2026-07-02T10:06:00Z","labels":{"` + workloadmeta.LabelJob + `":"job-running"}},"status":{"active":1}},
+		{"metadata":{"name":"job-pending","creationTimestamp":"2026-07-02T10:05:00Z","labels":{"` + workloadmeta.LabelJob + `":"job-pending"}},"status":{}},
+		{"metadata":{"name":"job-suspended","creationTimestamp":"2026-07-02T10:04:00Z","labels":{"` + workloadmeta.LabelJob + `":"job-suspended"}},"status":{"conditions":[{"type":"Suspended","status":"True"}]}},
+		{"metadata":{"name":"job-complete","creationTimestamp":"2026-07-02T10:03:00Z","labels":{"` + workloadmeta.LabelJob + `":"job-complete"}},"status":{"conditions":[{"type":"Complete","status":"True"}],"succeeded":1}},
+		{"metadata":{"name":"job-failed","creationTimestamp":"2026-07-02T10:02:00Z","labels":{"` + workloadmeta.LabelJob + `":"job-failed"}},"status":{"conditions":[{"type":"Failed","status":"True"}],"failed":1}}
+	]}`)
+	rayJSON := []byte(`{"items":[
+		{"metadata":{"name":"ray-initializing","creationTimestamp":"2026-07-02T10:01:00Z","labels":{"` + workloadmeta.LabelRunID + `":"ray-init"}},"status":{"jobDeploymentStatus":"Initializing"}},
+		{"metadata":{"name":"ray-succeeded","creationTimestamp":"2026-07-02T10:00:30Z","labels":{"` + workloadmeta.LabelRunID + `":"ray-ok"}},"status":{"jobStatus":"SUCCEEDED"}},
+		{"metadata":{"name":"ray-stopped","creationTimestamp":"2026-07-02T10:00:00Z","labels":{"` + workloadmeta.LabelRunID + `":"ray-stop"}},"status":{"jobStatus":"STOPPED"}}
+	]}`)
+	reader := fakeReader{jobs: jobsJSON, ray: rayJSON}
+
+	tests := []struct {
+		name     string
+		statuses []string
+		want     []string
+	}{
+		{
+			name:     "exact running match",
+			statuses: []string{"running"},
+			want:     []string{"job-running"},
+		},
+		{
+			name:     "case insensitive complete match",
+			statuses: []string{"COMPLETE"},
+			want:     []string{"job-complete"},
+		},
+		{
+			name:     "case insensitive rayjob fallback status",
+			statuses: []string{"succeeded"},
+			want:     []string{"ray-succeeded"},
+		},
+		{
+			name:     "comma separated statuses",
+			statuses: []string{"pending,running"},
+			want:     []string{"job-running", "job-pending"},
+		},
+		{
+			name:     "slice of multiple statuses",
+			statuses: []string{"Failed", "Stopped"},
+			want:     []string{"job-failed", "ray-stopped"},
+		},
+		{
+			name:     "active alias returns non-terminal runs only",
+			statuses: []string{"active"},
+			want:     []string{"job-running", "job-pending", "job-suspended", "ray-initializing"},
+		},
+		{
+			name:     "no matching runs returns empty non-nil slice",
+			statuses: []string{"cancelled"},
+			want:     []string{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap, err := Board(context.Background(), reader, Options{
+				Namespace: "team-a",
+				Statuses:  tt.statuses,
+			})
+			if err != nil {
+				t.Fatalf("Board() error = %v", err)
+			}
+			if snap.Total != len(tt.want) || len(snap.Runs) != len(tt.want) {
+				t.Fatalf("got Total=%d len=%d (%+v), want %d (%v)", snap.Total, len(snap.Runs), snap.Runs, len(tt.want), tt.want)
+			}
+			if snap.Runs == nil {
+				t.Fatal("snap.Runs is nil, want non-nil slice")
+			}
+			for i, wantName := range tt.want {
+				if snap.Runs[i].Name != wantName {
+					t.Fatalf("snap.Runs[%d].Name = %q, want %q", i, snap.Runs[i].Name, wantName)
+				}
+			}
+		})
+	}
+}
+
+func TestBoardStatusFilterAppliesAfterLiveHistoryMerge(t *testing.T) {
+	history := &fakeHistoryReader{rows: []Run{
+		{
+			Name: "train", Kind: "Job", Status: "Failed",
+			Created:   time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC),
+			Namespace: "team-a", Cluster: "cluster-a", ResourceUID: "uid-a",
+			RunID: "shared", DurableID: "durable-a",
+		},
+		{
+			Name: "old-cancelled", Kind: "Job", Status: "Cancelled",
+			Created:   time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC),
+			Namespace: "team-a", Cluster: "cluster-a", ResourceUID: "uid-cancelled",
+			RunID: "cancelled", DurableID: "durable-cancelled",
+		},
+		{
+			Name: "old-failed", Kind: "Job", Status: "Failed",
+			Created:   time.Date(2026, 7, 2, 11, 0, 0, 0, time.UTC),
+			Namespace: "team-a", Cluster: "cluster-a", ResourceUID: "uid-failed",
+			RunID: "failed", DurableID: "durable-failed",
+		},
+	}}
+	reader := fakeReader{
+		jobs: []byte(`{"items":[{"metadata":{"name":"train","namespace":"team-a","uid":"uid-a","creationTimestamp":"2026-07-03T12:00:00Z","labels":{"` + workloadmeta.LabelJob + `":"train","` + workloadmeta.LabelRunID + `":"shared"},"annotations":{"` + workloadmeta.AnnotationDurableID + `":"durable-a"}},"status":{"active":1}}]}`),
+		ray:  []byte(`{"items":[]}`),
+	}
+
+	failedSnap, err := Board(context.Background(), reader, Options{
+		Namespace:    "team-a",
+		Statuses:     []string{"failed"},
+		History:      history,
+		HistoryScope: HistoryScope{Cluster: "cluster-a"},
+	})
+	if err != nil {
+		t.Fatalf("Board(failed): %v", err)
+	}
+	if failedSnap.Total != 1 || failedSnap.Runs[0].Name != "old-failed" {
+		t.Fatalf("failed snapshot = %+v, want only old-failed because live train is Running", failedSnap)
+	}
+
+	activeSnap, err := Board(context.Background(), reader, Options{
+		Namespace:    "team-a",
+		Statuses:     []string{"active"},
+		History:      history,
+		HistoryScope: HistoryScope{Cluster: "cluster-a"},
+	})
+	if err != nil {
+		t.Fatalf("Board(active): %v", err)
+	}
+	if activeSnap.Total != 1 || activeSnap.Runs[0].Name != "train" {
+		t.Fatalf("active snapshot = %+v, want only live train", activeSnap)
+	}
+
+	canceledSnap, err := Board(context.Background(), reader, Options{
+		Namespace:    "team-a",
+		Statuses:     []string{"canceled"},
+		History:      history,
+		HistoryScope: HistoryScope{Cluster: "cluster-a"},
+	})
+	if err != nil {
+		t.Fatalf("Board(canceled): %v", err)
+	}
+	if canceledSnap.Total != 1 || canceledSnap.Runs[0].Name != "old-cancelled" {
+		t.Fatalf("canceled snapshot = %+v, want old-cancelled", canceledSnap)
+	}
+}
