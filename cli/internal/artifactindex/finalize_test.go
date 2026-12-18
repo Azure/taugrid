@@ -290,3 +290,91 @@ func TestScriptDoesNotUseMetadataPreservingCopy(t *testing.T) {
 		t.Error("expected shutil.copyfile as the data-only copy primitive")
 	}
 }
+
+func TestValidateRunDir(t *testing.T) {
+	for _, valid := range []string{"", "demo", "train-a1b2c3/20261216t080000z-0123456789abcdef01234567"} {
+		if err := ValidateRunDir(valid); err != nil {
+			t.Errorf("ValidateRunDir(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{"/abs/dir", "../escape", "a/../b", "a/./b", "a//b", `a\b`} {
+		if ValidateRunDir(invalid) == nil {
+			t.Errorf("ValidateRunDir(%q) = nil, want error", invalid)
+		}
+	}
+}
+
+func TestScriptPerRunDirIsolationAndSafety(t *testing.T) {
+	requireUnixShell(t)
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+
+	durable := filepath.Join(t.TempDir(), "durable")
+	const run, artifact = "train-a1b2c3", "last.safetensors"
+	// Seed a legacy/expired run under durable/finetunes/<run>; fresh generated runs must not read or overwrite it.
+	legacyDir := filepath.Join(durable, "finetunes", run)
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, artifact), []byte("expired-weights"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runScript := func(runDir string, payload []byte) ([]byte, error) {
+		hot := t.TempDir()
+		if payload != nil {
+			if err := os.WriteFile(filepath.Join(hot, artifact), payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-eu")
+		cmd.Stdin = strings.NewReader(Script(Config{
+			Artifact: artifact, Run: run, RunDir: runDir, ResourceName: run, Namespace: "research",
+		}))
+		cmd.Env = append(os.Environ(), "TAU_CHECKPOINTS_DIR="+hot, "TAU_DURABLE_CHECKPOINTS_DIR="+durable)
+		return cmd.CombinedOutput()
+	}
+
+	for _, tc := range []struct {
+		dir     string
+		payload string
+	}{
+		{run + "/20261216t080000z-aaaaaaaaaaaaaaaaaaaaaaaa", "weights-run-1"},
+		{run + "/20261216t080100z-bbbbbbbbbbbbbbbbbbbbbbbb", "weights-run-2"},
+	} {
+		if out, err := runScript(tc.dir, []byte(tc.payload)); err != nil {
+			t.Fatalf("script(%s): %v\n%s", tc.dir, err, out)
+		}
+		raw, err := os.ReadFile(filepath.Join(durable, "finetunes", filepath.FromSlash(tc.dir), "artifacts.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var idx struct {
+			Artifacts []struct {
+				DurablePath string `json:"durable_path"`
+			} `json:"artifacts"`
+		}
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(idx.Artifacts[0].DurablePath)
+		if err != nil || string(got) != tc.payload {
+			t.Fatalf("%s durable artifact = %q (err=%v), want %q", tc.dir, got, err, tc.payload)
+		}
+	}
+
+	missingDir := run + "/20261216t080200z-cccccccccccccccccccccccc"
+	if out, err := runScript(missingDir, nil); err != nil {
+		t.Fatalf("script(missing): %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(durable, "finetunes", filepath.FromSlash(missingDir), "artifacts.json")); !os.IsNotExist(err) {
+		t.Fatalf("missing checkpoint unexpectedly indexed expired run artifact (stat err=%v)", err)
+	}
+
+	out, err := runScript("../escape", nil)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 126 || !strings.Contains(string(out), "refusing unsafe checkpoint run directory") {
+		t.Fatalf("unsafe RunDir exit = %v, want exit 126 with refusal diagnostic\n%s", err, out)
+	}
+}

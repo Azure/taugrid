@@ -3,13 +3,33 @@
 
 package artifactindex
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 type Config struct {
 	Artifact     string
 	Run          string
+	RunDir       string
 	ResourceName string
 	Namespace    string
+}
+
+func ValidateRunDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	if strings.HasPrefix(dir, "/") || strings.Contains(dir, "\\") {
+		return fmt.Errorf("checkpoint run directory %q must be a relative path", dir)
+	}
+	for _, part := range strings.Split(dir, "/") {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("checkpoint run directory %q must not contain empty, '.', or '..' segments", dir)
+		}
+	}
+	return nil
 }
 
 func Script(cfg Config) string {
@@ -19,9 +39,16 @@ func Script(cfg Config) string {
 	var b strings.Builder
 	b.WriteString("TAU_ARTIFACT_CHECKPOINT=" + shellQuote(cfg.Artifact) + "\n")
 	b.WriteString("TAU_ARTIFACT_RUN=" + shellQuote(cfg.Run) + "\n")
+	if runDir := strings.TrimSpace(cfg.RunDir); runDir != "" {
+		b.WriteString("TAU_ARTIFACT_RUN_DIR=" + shellQuote(runDir) + "\n")
+	}
 	b.WriteString("TAU_ARTIFACT_RESOURCE=" + shellQuote(cfg.ResourceName) + "\n")
 	b.WriteString("TAU_ARTIFACT_NAMESPACE=" + shellQuote(cfg.Namespace) + "\n")
-	b.WriteString("export TAU_ARTIFACT_CHECKPOINT TAU_ARTIFACT_RUN TAU_ARTIFACT_RESOURCE TAU_ARTIFACT_NAMESPACE\n")
+	if strings.TrimSpace(cfg.RunDir) != "" {
+		b.WriteString("export TAU_ARTIFACT_CHECKPOINT TAU_ARTIFACT_RUN TAU_ARTIFACT_RUN_DIR TAU_ARTIFACT_RESOURCE TAU_ARTIFACT_NAMESPACE\n")
+	} else {
+		b.WriteString("export TAU_ARTIFACT_CHECKPOINT TAU_ARTIFACT_RUN TAU_ARTIFACT_RESOURCE TAU_ARTIFACT_NAMESPACE\n")
+	}
 	b.WriteString(finalizeScript)
 	return b.String()
 }
@@ -43,7 +70,7 @@ const finalizeScript = `# Emit the durable artifact index that 'tau serve --from
 if ! command -v python3 >/dev/null 2>&1; then
   echo "tau: cannot write the artifact index: this image has no python3." >&2
   echo "tau: storage.checkpoint '$TAU_ARTIFACT_CHECKPOINT' was declared, so this run" >&2
-  echo "tau: is not resolvable by 'tau serve deploy --from-finetune $TAU_ARTIFACT_RUN'." >&2
+  echo "tau: is not resolvable by 'tau serve deploy --from-finetune ${TAU_ARTIFACT_RUN_DIR:-$TAU_ARTIFACT_RUN}'." >&2
   echo "tau: Use an image that ships python3, or drop storage.checkpoint and pass" >&2
   echo "tau: an absolute --checkpoint path to serve." >&2
   exit 126
@@ -61,6 +88,7 @@ import datetime, json, os, pathlib, shutil, sys
 
 artifact = os.environ.get("TAU_ARTIFACT_CHECKPOINT", "").strip()
 run = os.environ.get("TAU_ARTIFACT_RUN", "").strip()
+run_dir_rel = os.environ.get("TAU_ARTIFACT_RUN_DIR", "").strip()
 if not artifact or not run:
     sys.exit(0)
 
@@ -82,14 +110,32 @@ if rel.is_absolute() or any(part in ("", ".", "..") for part in rel.parts):
           " (must be relative, without '.' or '..' segments)", file=sys.stderr)
     sys.exit(1)
 
-# Same candidate order as the SDK wrapper (_artifact_sources).
-candidates = [
-    hot.joinpath(*rel.parts),
-    hot / "finetunes" / run / rel,
-    durable / run / rel,
-    durable / "finetunes" / run / rel,
-    durable / "finetunes" / run / "artifacts" / rel,
-]
+if run_dir_rel:
+    run_rel = pathlib.PurePosixPath(run_dir_rel)
+    if run_rel.is_absolute() or any(part in ("", ".", "..") for part in run_rel.parts):
+        print("tau: refusing unsafe checkpoint run directory " + repr(run_dir_rel) +
+              " (must be relative, without '.' or '..' segments)", file=sys.stderr)
+        sys.exit(1)
+    run_dir = durable.joinpath("finetunes", *run_rel.parts)
+    # Keep generated per-run checkpoint discovery isolated from any expired run
+    # that previously drew the same Workload name on the shared PVC.
+    candidates = [
+        hot.joinpath(*rel.parts),
+        hot / "finetunes" / run / rel,
+        hot.joinpath("finetunes", *run_rel.parts, *rel.parts),
+        run_dir / rel,
+        run_dir / "artifacts" / rel,
+    ]
+else:
+    run_dir = durable / "finetunes" / run
+    # Same candidate order as the SDK wrapper (_artifact_sources).
+    candidates = [
+        hot.joinpath(*rel.parts),
+        hot / "finetunes" / run / rel,
+        durable / run / rel,
+        durable / "finetunes" / run / rel,
+        durable / "finetunes" / run / "artifacts" / rel,
+    ]
 seen, ordered = set(), []
 for c in candidates:
     if c.as_posix() not in seen:
@@ -103,14 +149,20 @@ if src is None:
           " not found after training. Tried: " + tried, file=sys.stderr)
     sys.exit(0)
 
-run_dir = durable / "finetunes" / run
+finetunes_root = durable / "finetunes"
+finetunes_root.mkdir(parents=True, exist_ok=True)
 dst = run_dir / "artifacts" / rel
 dst.parent.mkdir(parents=True, exist_ok=True)
 
 # The segment check above is syntactic; this one survives symlinks. A symlink
 # planted under the shared PVC can still point outside the run directory after
 # the parts look clean, so verify where the path actually lands before writing.
+resolved_finetunes = finetunes_root.resolve()
 resolved_root = run_dir.resolve()
+if not str(resolved_root).startswith(str(resolved_finetunes) + os.sep):
+    print("tau: refusing checkpoint run directory outside finetunes root: " +
+          run_dir.as_posix(), file=sys.stderr)
+    sys.exit(1)
 if not str(dst.resolve()).startswith(str(resolved_root) + os.sep):
     print("tau: refusing checkpoint artifact destination outside the run directory: " +
           dst.as_posix(), file=sys.stderr)

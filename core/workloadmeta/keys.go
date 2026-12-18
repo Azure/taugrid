@@ -99,6 +99,7 @@ const (
 	AnnotationArtifactPublicationID = "tau.azure.com/artifact-publication-id"
 
 	AnnotationCheckpointArtifact = "tau.azure.com/checkpoint-artifact"
+	AnnotationCheckpointDir      = "tau.azure.com/checkpoint-dir"
 )
 
 const (

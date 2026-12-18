@@ -89,6 +89,7 @@ type Options struct {
 	ArtifactPublish         artifactpublish.Runtime
 
 	CheckpointArtifact string
+	CheckpointRunDir   string
 	HotSize            string
 	MetricsOffload     metricsoffload.Runtime
 
@@ -356,6 +357,9 @@ func buildRayJob(o Options, plan topology.Plan, encodedPayload, payloadDigest st
 	}
 	if checkpoint := strings.TrimSpace(o.CheckpointArtifact); checkpoint != "" {
 		annotations[workloadmeta.AnnotationCheckpointArtifact] = checkpoint
+		if checkpointRunDir := strings.TrimSpace(o.CheckpointRunDir); checkpointRunDir != "" {
+			annotations[workloadmeta.AnnotationCheckpointDir] = storage.DurableFinetuneDir(checkpointRunDir)
+		}
 	}
 	for k, v := range o.Annotations {
 		if k != "" && v != "" {
@@ -763,9 +767,13 @@ func entrypoint(o Options) (string, error) {
 		if strings.TrimSpace(o.DataPVC) == "" {
 			return "", fmt.Errorf("storage.checkpoint requires writable durable PVC storage to write the artifact index")
 		}
+		if err := artifactindex.ValidateRunDir(o.CheckpointRunDir); err != nil {
+			return "", err
+		}
 		script = script + "\n" + artifactindex.Script(artifactindex.Config{
 			Artifact:     o.CheckpointArtifact,
 			Run:          o.Name,
+			RunDir:       strings.TrimSpace(o.CheckpointRunDir),
 			ResourceName: o.Name,
 			Namespace:    o.Namespace,
 		}) + "\n"
