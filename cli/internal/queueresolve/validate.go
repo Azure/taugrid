@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Azure/taugrid/core/kueueapi"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/topology"
 )
 
@@ -26,6 +27,8 @@ type ValidationOptions struct {
 	Team                    string
 	Lane                    string
 	GPUClass                string
+	ExecutionTarget         profile.ExecutionTarget
+	GPUClassCapabilities    []profile.ResolvedGPUClassCapability
 	ClusterQueue            string
 	ResourceFlavor          string
 	TopologyName            string
@@ -35,6 +38,7 @@ type ValidationOptions struct {
 	PodTolerations          [][]kueueapi.Toleration
 	GPUCount                int
 	GPUResourceName         string
+	RequestedResources      []string
 }
 
 type ValidationReport struct {
@@ -53,6 +57,9 @@ type validationTarget struct {
 	Team                    string
 	Lane                    string
 	GPUClass                string
+	ExecutionTarget         profile.ExecutionTarget
+	GPUClassCapabilities    []profile.ResolvedGPUClassCapability
+	gpuClassLookup          gpuClassCapabilityLookup
 	ClusterQueue            string
 	ResourceFlavor          string
 	TopologyName            string
@@ -62,6 +69,85 @@ type validationTarget struct {
 	PodTolerations          [][]kueueapi.Toleration
 	GPUCount                int
 	GPUResourceName         string
+	RequestedResources      []string
+}
+
+type gpuClassCapabilityLookup struct {
+	published bool
+	flavors   map[string]gpuClassFlavorLookup
+}
+
+type gpuClassFlavorLookup struct {
+	classes    map[string]struct{}
+	unobserved bool
+}
+
+func normalizeFlavorKey(value string) string {
+	return strings.Trim(strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-"), " ", "-"), ".")
+}
+
+func newGPUClassCapabilityLookup(
+	clusterQueue, gpuResourceName string,
+	capabilities []profile.ResolvedGPUClassCapability,
+) gpuClassCapabilityLookup {
+	if clusterQueue == "" || gpuResourceName == "" || len(capabilities) == 0 {
+		return gpuClassCapabilityLookup{}
+	}
+	resolved := profile.ResolvedWorkloadProfile{GPUClassCapabilities: capabilities}
+	cap, published := resolved.GPUClassCapabilityFor(clusterQueue, gpuResourceName)
+	if !published {
+		return gpuClassCapabilityLookup{}
+	}
+	flavors := make(map[string]gpuClassFlavorLookup, len(cap.Flavors))
+	for _, flavor := range cap.Flavors {
+		key := normalizeFlavorKey(flavor.ResourceFlavor)
+		if key == "" {
+			continue
+		}
+		classes := make(map[string]struct{}, len(flavor.GPUClasses))
+		for _, c := range flavor.GPUClasses {
+			classes[c] = struct{}{}
+		}
+		flavors[key] = gpuClassFlavorLookup{
+			classes:    classes,
+			unobserved: flavor.Unobserved,
+		}
+	}
+	return gpuClassCapabilityLookup{
+		published: true,
+		flavors:   flavors,
+	}
+}
+
+func (l gpuClassCapabilityLookup) flavorAllowsGPUClass(flavorName, gpuClass string) bool {
+	flavor, ok := l.flavors[normalizeFlavorKey(flavorName)]
+	if !ok {
+		return false
+	}
+	if flavor.unobserved {
+		return true
+	}
+	_, allowed := flavor.classes[gpuClass]
+	return allowed
+}
+
+func (t *validationTarget) bindGPUClassCapability() {
+	t.gpuClassLookup = newGPUClassCapabilityLookup(t.ClusterQueue, t.GPUResourceName, t.GPUClassCapabilities)
+}
+
+func (t validationTarget) allowUnlabeledGPUClass(flavorName, gpuClass string) bool {
+	class := topology.NormalizeGPUClass(strings.TrimSpace(gpuClass))
+	if class == "" || class == topology.GPUClassAny {
+		return false
+	}
+	if t.ExecutionTarget == profile.ExecutionTargetMultiKueue {
+		return true
+	}
+	return t.gpuClassLookup.published && t.gpuClassLookup.flavorAllowsGPUClass(flavorName, class)
+}
+
+func (t validationTarget) allowsFlexibleGPUClassLabel() bool {
+	return t.ExecutionTarget == profile.ExecutionTargetMultiKueue || t.gpuClassLookup.published
 }
 
 func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions) (ValidationReport, error) {
@@ -92,6 +178,7 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 	}
 	target.ClusterQueue = firstNonEmpty(target.ClusterQueue, actualClusterQueue)
 	report.ClusterQueue = target.ClusterQueue
+	target.bindGPUClassCapability()
 
 	cq, err := getClusterQueue(ctx, r, target.ClusterQueue)
 	if err != nil {
@@ -110,9 +197,10 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 		return report, err
 	}
 
+	rfCache := map[string]cachedResourceFlavor{}
 	policyTopologyContract := target.CatalogTopologyContract
 	if policyTopologyContract {
-		capabilityFlavor, _, err := findCatalogTopologyFlavor(ctx, r, cq, target)
+		capabilityFlavor, _, err := findCatalogTopologyFlavor(ctx, r, cq, target, rfCache)
 		if err != nil {
 			return report, err
 		}
@@ -134,20 +222,29 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 		target.ResourceFlavor == "" &&
 		target.GPUCount > 0 &&
 		target.GPUResourceName != "" {
-		if err := validateQueueTopologyIntent(ctx, r, cq, target); err != nil {
+		if err := validateQueueTopologyIntent(ctx, r, cq, target, rfCache); err != nil {
 			return report, err
 		}
-		allowedFlavors, err := gpuClassAllowedFlavors(
-			ctx, r, cq, target.GPUClass, target.GPUResourceName, target.NodeSelector, target.PodTolerations, target.TopologyRequest)
+		allowedFlavors, err := gpuClassAllowedFlavors(ctx, r, cq, target, rfCache)
 		if err != nil {
 			return report, err
 		}
-		flavor, _, ok := cq.BestGPUFlavorFor(allowedFlavors, target.GPUResourceName)
+		flavor, _, ok := cq.BestGPUFlavor(allowedFlavors, target.GPUResourceName)
 		if !ok {
 			if target.GPUClass == "" || target.GPUClass == topology.GPUClassAny {
 				return report, fmt.Errorf(
-					"ClusterQueue %q has no GPU quota flavor for resource %q compatible with the rendered pod selectors, tolerations, and topology requirements; choose another queue or ask the platform owner to repair its ResourceFlavors",
+					"ClusterQueue %q has no GPU quota flavor for resource %q compatible with the rendered pod selectors, tolerations, requested resource groups, and topology requirements; choose another queue or ask the platform owner to repair its ResourceFlavors",
 					target.ClusterQueue, target.GPUResourceName)
+			}
+			if target.ExecutionTarget == profile.ExecutionTargetMultiKueue {
+				return report, fmt.Errorf(
+					"ClusterQueue %q has no compatible MultiKueue GPU quota flavor for gpu_class %q and resource %q matching the rendered pod constraints and requested resource groups; choose another queue or ask the platform owner to inspect its ResourceFlavors",
+					target.ClusterQueue, target.GPUClass, target.GPUResourceName)
+			}
+			if target.allowsFlexibleGPUClassLabel() {
+				return report, fmt.Errorf(
+					"ClusterQueue %q has no compatible GPU quota flavor for gpu_class %q and resource %q matching the rendered pod constraints and requested resource groups; choose another queue or ask the platform owner to inspect its ResourceFlavors",
+					target.ClusterQueue, target.GPUClass, target.GPUResourceName)
 			}
 			return report, fmt.Errorf(
 				"ClusterQueue %q has no compatible GPU quota flavor with exact node label %s=%q for resource %q and the rendered pod constraints; choose another queue or ask the platform owner to label a matching ResourceFlavor and GPU nodes",
@@ -161,7 +258,7 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 			return report, fmt.Errorf("ClusterQueue %q does not include required ResourceFlavor %q; ask the platform owner to inspect that ClusterQueue on the workspace cluster", target.ClusterQueue, target.ResourceFlavor)
 		}
 		if !policyTopologyContract {
-			rf, err := getResourceFlavor(ctx, r, target.ResourceFlavor)
+			rf, err := getResourceFlavorCached(ctx, r, target.ResourceFlavor, rfCache)
 			if err != nil {
 				return report, fmt.Errorf("required ResourceFlavor %q was not found (%s); ask the platform owner to inspect and repair that ResourceFlavor on the workspace cluster", target.ResourceFlavor, err)
 			}
@@ -171,18 +268,32 @@ func ValidateSelection(ctx context.Context, r RawRunner, opts ValidationOptions)
 			if err := validateResourceFlavorTopologyIntent(rf, target); err != nil {
 				return report, err
 			}
+			if target.GPUCount > 0 && target.GPUResourceName != "" {
+				gpuGroupIdx := resourceGroupIndexForFlavor(cq, target.ResourceFlavor, target.GPUResourceName)
+				ok, unreadable := flavorCompatibleWithRequestedResourceGroups(ctx, r, cq, gpuGroupIdx, rf, target, rfCache)
+				if !ok {
+					if len(unreadable) > 0 {
+						return report, fmt.Errorf(
+							"cannot validate requested resource groups for ResourceFlavor %q in ClusterQueue %q because ResourceFlavor capabilities could not be read: %s",
+							target.ResourceFlavor, target.ClusterQueue, strings.Join(unreadable, ", "))
+					}
+					return report, fmt.Errorf(
+						"ClusterQueue %q has no compatible flavor across all requested resource groups for ResourceFlavor %q and the rendered pod constraints",
+						target.ClusterQueue, target.ResourceFlavor)
+				}
+			}
 			report.TopologyName = strings.TrimSpace(rf.Spec.TopologyName)
 		}
 	}
-	maxGPU, maxOK := cq.MaxGPUCapacity(target.ResourceFlavor, target.GPUResourceName)
-	if maxOK {
-		report.GPUMax = maxGPU
+	gpuCap, maxOK := cq.GPUCapacity(target.ResourceFlavor, target.GPUResourceName)
+	if maxOK && !gpuCap.Unbounded {
+		report.GPUMax = gpuCap.Limit
 	}
 	if target.GPUCount > 0 && target.GPUResourceName != "" && !maxOK {
 		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue has no quota for GPU resource %q; choose a queue that matches the workload GPU resource mode", target.QueueName, target.Namespace, target.ClusterQueue, target.GPUResourceName)
 	}
-	if target.GPUCount > 0 && maxOK && int64(target.GPUCount) > maxGPU {
-		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue can admit at most %d NVIDIA GPU(s) for this flavor and the workload requests %d; choose a queue with enough GPU quota or use policy.queue: auto", target.QueueName, target.Namespace, target.ClusterQueue, maxGPU, target.GPUCount)
+	if target.GPUCount > 0 && maxOK && !gpuCap.CanAdmit(int64(target.GPUCount)) {
+		return report, fmt.Errorf("LocalQueue %q in namespace %q points to ClusterQueue %q, but that queue can admit at most %d NVIDIA GPU(s) for this flavor and the workload requests %d; choose a queue with enough GPU quota or use policy.queue: auto", target.QueueName, target.Namespace, target.ClusterQueue, gpuCap.Limit, target.GPUCount)
 	}
 	return report, nil
 }
@@ -210,37 +321,50 @@ func validateClusterQueueActive(clusterQueue kueueapi.ClusterQueue) error {
 	return errors.New("Active condition is not reported")
 }
 
-func findCatalogTopologyFlavor(ctx context.Context, r RawRunner, cq kueueapi.ClusterQueue, target validationTarget) (string, []kueueapi.ResourceFlavor, error) {
+func findCatalogTopologyFlavor(
+	ctx context.Context,
+	r RawRunner,
+	cq kueueapi.ClusterQueue,
+	target validationTarget,
+	rfCache map[string]cachedResourceFlavor,
+) (string, []kueueapi.ResourceFlavor, error) {
 	var fittingTopology []kueueapi.ResourceFlavor
 	var assignable []kueueapi.ResourceFlavor
 	fallback := ""
 	var fallbackCapacity int64
 	seen := map[string]bool{}
 	var unreadable []string
-	for _, group := range cq.Spec.ResourceGroups {
+	for groupIdx, group := range cq.Spec.ResourceGroups {
+		if target.GPUResourceName != "" && !group.CoversResource(target.GPUResourceName) {
+			continue
+		}
 		for _, flavor := range group.Flavors {
 			if seen[flavor.Name] {
 				continue
 			}
 			seen[flavor.Name] = true
-			capacity, ok := cq.MaxGPUCapacity(flavor.Name, target.GPUResourceName)
-			if !ok || capacity <= 0 {
+			capacity, ok := cq.GPUCapacity(flavor.Name, target.GPUResourceName)
+			if !ok || !capacity.HasCapacity() {
 				continue
 			}
-			rf, err := getResourceFlavor(ctx, r, flavor.Name)
+			rf, err := getResourceFlavorCached(ctx, r, flavor.Name, rfCache)
 			if err != nil {
 				unreadable = append(unreadable, fmt.Sprintf("%s (%s)", flavor.Name, err))
 				continue
 			}
-			if !resourceFlavorMatchesNodeSelector(rf, target.NodeSelector) ||
+			if !resourceFlavorMatchesTargetNodeSelector(rf, target) ||
 				!resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
 				continue
 			}
-			if target.GPUClass != "" && target.GPUClass != topology.GPUClassAny &&
-				strings.TrimSpace(rf.Spec.NodeLabels[topology.NodeLabelGPUClass]) != target.GPUClass {
+			if !resourceFlavorMatchesTargetGPUClass(rf, target) {
 				continue
 			}
-			if int64(target.GPUCount) <= capacity {
+			groupsOK, groupUnreadable := flavorCompatibleWithRequestedResourceGroups(ctx, r, cq, groupIdx, rf, target, rfCache)
+			if !groupsOK {
+				unreadable = append(unreadable, groupUnreadable...)
+				continue
+			}
+			if capacity.CanAdmit(int64(target.GPUCount)) {
 				assignable = append(assignable, rf)
 				if strings.TrimSpace(rf.Spec.TopologyName) == target.TopologyName {
 					fittingTopology = append(fittingTopology, rf)
@@ -248,9 +372,9 @@ func findCatalogTopologyFlavor(ctx context.Context, r RawRunner, cq kueueapi.Clu
 				continue
 			}
 			if strings.TrimSpace(rf.Spec.TopologyName) == target.TopologyName &&
-				(fallback == "" || capacity > fallbackCapacity || capacity == fallbackCapacity && flavor.Name < fallback) {
+				(fallback == "" || capacity.Limit > fallbackCapacity || capacity.Limit == fallbackCapacity && flavor.Name < fallback) {
 				fallback = flavor.Name
-				fallbackCapacity = capacity
+				fallbackCapacity = capacity.Limit
 			}
 		}
 	}
@@ -283,6 +407,8 @@ func (o ValidationOptions) resolve() validationTarget {
 		Team:                    strings.TrimSpace(o.Team),
 		Lane:                    strings.TrimSpace(o.Lane),
 		GPUClass:                gpuClass,
+		ExecutionTarget:         o.ExecutionTarget,
+		GPUClassCapabilities:    o.GPUClassCapabilities,
 		ClusterQueue:            strings.TrimSpace(o.ClusterQueue),
 		ResourceFlavor:          strings.TrimSpace(o.ResourceFlavor),
 		TopologyName:            strings.TrimSpace(o.TopologyName),
@@ -292,11 +418,33 @@ func (o ValidationOptions) resolve() validationTarget {
 		PodTolerations:          o.PodTolerations,
 		GPUCount:                o.GPUCount,
 		GPUResourceName:         strings.TrimSpace(o.GPUResourceName),
+		RequestedResources:      normalizeRequestedResources(o.RequestedResources),
 	}
 	if target.Namespace == "" {
 		target.Namespace = topology.DefaultLocalQueueNamespace
 	}
 	return target
+}
+
+func normalizeRequestedResources(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func getLocalQueue(ctx context.Context, r RawRunner, namespace, queueName string) (kueueapi.LocalQueue, error) {
@@ -344,40 +492,63 @@ func getResourceFlavor(ctx context.Context, r RawRunner, name string) (kueueapi.
 	return item, nil
 }
 
+type cachedResourceFlavor struct {
+	rf  kueueapi.ResourceFlavor
+	err error
+}
+
+func getResourceFlavorCached(ctx context.Context, r RawRunner, name string, cache map[string]cachedResourceFlavor) (kueueapi.ResourceFlavor, error) {
+	if cache != nil {
+		if entry, ok := cache[name]; ok {
+			return entry.rf, entry.err
+		}
+	}
+	rf, err := getResourceFlavor(ctx, r, name)
+	if cache != nil {
+		cache[name] = cachedResourceFlavor{rf: rf, err: err}
+	}
+	return rf, err
+}
+
 func gpuClassAllowedFlavors(
 	ctx context.Context,
 	r RawRunner,
 	cq kueueapi.ClusterQueue,
-	gpuClass, resourceName string,
-	nodeSelector map[string]string,
-	podTolerations [][]kueueapi.Toleration,
-	topologyRequest bool,
+	target validationTarget,
+	rfCache map[string]cachedResourceFlavor,
 ) (map[string]bool, error) {
-	class := topology.NormalizeGPUClass(strings.TrimSpace(gpuClass))
+	class := topology.NormalizeGPUClass(strings.TrimSpace(target.GPUClass))
 	allowed := map[string]bool{}
 	seen := map[string]bool{}
 	var unreadable []string
-	for _, rg := range cq.Spec.ResourceGroups {
+	for groupIdx, rg := range cq.Spec.ResourceGroups {
+		if target.GPUResourceName != "" && !rg.CoversResource(target.GPUResourceName) {
+			continue
+		}
 		for _, f := range rg.Flavors {
 			if seen[f.Name] {
 				continue
 			}
 			seen[f.Name] = true
-			if cap, ok := cq.MaxGPUCapacity(f.Name, resourceName); !ok || cap <= 0 {
+			if cap, ok := cq.GPUCapacity(f.Name, target.GPUResourceName); !ok || !cap.HasCapacity() {
 				continue
 			}
-			rf, err := getResourceFlavor(ctx, r, f.Name)
+			rf, err := getResourceFlavorCached(ctx, r, f.Name, rfCache)
 			if err != nil {
 				unreadable = append(unreadable, f.Name)
 				continue
 			}
-			classMatches := class == "" || class == topology.GPUClassAny ||
-				strings.TrimSpace(rf.Spec.NodeLabels[topology.NodeLabelGPUClass]) == class
+			classMatches := resourceFlavorMatchesTargetGPUClass(rf, target)
 			hasTopology := strings.TrimSpace(rf.Spec.TopologyName) != ""
-			topologyMatches := hasTopology == topologyRequest
+			topologyMatches := hasTopology == target.TopologyRequest
 			if classMatches && topologyMatches &&
-				resourceFlavorMatchesNodeSelector(rf, nodeSelector) &&
-				resourceFlavorMatchesPodTolerations(rf, podTolerations) {
+				resourceFlavorMatchesTargetNodeSelector(rf, target) &&
+				resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
+				groupsOK, groupUnreadable := flavorCompatibleWithRequestedResourceGroups(ctx, r, cq, groupIdx, rf, target, rfCache)
+				if !groupsOK {
+					unreadable = append(unreadable, groupUnreadable...)
+					continue
+				}
 				allowed[f.Name] = true
 			}
 		}
@@ -389,13 +560,14 @@ func gpuClassAllowedFlavors(
 }
 
 type AutoSelectOptions struct {
-	Namespace       string
-	GPUCount        int
-	GPUClass        string
-	NodeSelector    map[string]string
-	PodTolerations  [][]kueueapi.Toleration
-	TopologyRequest bool
-	GPUResourceName string
+	Namespace          string
+	GPUCount           int
+	GPUClass           string
+	NodeSelector       map[string]string
+	PodTolerations     [][]kueueapi.Toleration
+	TopologyRequest    bool
+	GPUResourceName    string
+	RequestedResources []string
 }
 
 type QueueCandidate struct {
@@ -403,6 +575,7 @@ type QueueCandidate struct {
 	ClusterQueue   string
 	ResourceFlavor string
 	GPUMax         int64
+	Unbounded      bool
 	Score          int
 	Reason         string
 }
@@ -430,15 +603,19 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 			continue
 		}
 		topologyRequest := opts.TopologyRequest
+		selectTarget := validationTarget{
+			ClusterQueue:       cqName,
+			GPUClass:           gpuClass,
+			NodeSelector:       opts.NodeSelector,
+			PodTolerations:     opts.PodTolerations,
+			TopologyRequest:    topologyRequest,
+			GPUCount:           opts.GPUCount,
+			GPUResourceName:    opts.GPUResourceName,
+			RequestedResources: normalizeRequestedResources(opts.RequestedResources),
+		}
+		rfCache := map[string]cachedResourceFlavor{}
 		if !topologyRequest {
-			err = validateQueueTopologyIntent(ctx, r, cq, validationTarget{
-				ClusterQueue:    cqName,
-				GPUClass:        gpuClass,
-				NodeSelector:    opts.NodeSelector,
-				PodTolerations:  opts.PodTolerations,
-				GPUCount:        opts.GPUCount,
-				GPUResourceName: opts.GPUResourceName,
-			})
+			err = validateQueueTopologyIntent(ctx, r, cq, selectTarget, rfCache)
 			if err != nil {
 				candidates = append(candidates, QueueCandidate{
 					QueueName:    name,
@@ -448,18 +625,18 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 				continue
 			}
 		}
-		allowedFlavors, err := gpuClassAllowedFlavors(
-			ctx, r, cq, gpuClass, opts.GPUResourceName, opts.NodeSelector, opts.PodTolerations, topologyRequest)
+		allowedFlavors, err := gpuClassAllowedFlavors(ctx, r, cq, selectTarget, rfCache)
 		if err != nil {
 			candidates = append(candidates, QueueCandidate{QueueName: name, ClusterQueue: cqName, Reason: err.Error()})
 			continue
 		}
-		flavor, maxGPU, ok := cq.BestGPUFlavorFor(allowedFlavors, opts.GPUResourceName)
+		flavor, gpuCap, ok := cq.BestGPUFlavor(allowedFlavors, opts.GPUResourceName)
 		c := QueueCandidate{
 			QueueName:      name,
 			ClusterQueue:   cqName,
 			ResourceFlavor: flavor,
-			GPUMax:         maxGPU,
+			GPUMax:         gpuCap.Limit,
+			Unbounded:      gpuCap.Unbounded,
 		}
 		if !ok {
 			if gpuClass != "" && gpuClass != topology.GPUClassAny {
@@ -470,8 +647,8 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 			candidates = append(candidates, c)
 			continue
 		}
-		if opts.GPUCount > 0 && int64(opts.GPUCount) > maxGPU {
-			c.Reason = fmt.Sprintf("max %d GPU(s) < requested %d", maxGPU, opts.GPUCount)
+		if opts.GPUCount > 0 && !gpuCap.CanAdmit(int64(opts.GPUCount)) {
+			c.Reason = fmt.Sprintf("max %d GPU(s) < requested %d", gpuCap.Limit, opts.GPUCount)
 			candidates = append(candidates, c)
 			continue
 		}
@@ -489,6 +666,9 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 		if fits[i].Score != fits[j].Score {
 			return fits[i].Score > fits[j].Score
 		}
+		if fits[i].Unbounded != fits[j].Unbounded {
+			return !fits[i].Unbounded
+		}
 		if fits[i].GPUMax != fits[j].GPUMax {
 			return fits[i].GPUMax < fits[j].GPUMax
 		}
@@ -497,6 +677,9 @@ func SelectQueue(ctx context.Context, r RawRunner, opts AutoSelectOptions) (Queu
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].Score != candidates[j].Score {
 			return candidates[i].Score > candidates[j].Score
+		}
+		if candidates[i].Unbounded != candidates[j].Unbounded {
+			return candidates[i].Unbounded
 		}
 		if candidates[i].GPUMax != candidates[j].GPUMax {
 			return candidates[i].GPUMax > candidates[j].GPUMax
@@ -550,13 +733,21 @@ func validateOptionalTopologyLabels(kind, name string, labels map[string]string,
 }
 
 func validateResourceFlavor(rf kueueapi.ResourceFlavor, target validationTarget) error {
-	if target.GPUClass != "" && target.GPUClass != topology.GPUClassAny {
-		got := strings.TrimSpace(rf.Spec.NodeLabels[topology.NodeLabelGPUClass])
-		if got != target.GPUClass {
+	if !resourceFlavorMatchesTargetGPUClass(rf, target) {
+		got, hasLabel := rf.Spec.NodeLabels[topology.NodeLabelGPUClass]
+		if hasLabel && strings.TrimSpace(got) != target.GPUClass && target.allowsFlexibleGPUClassLabel() {
 			return fmt.Errorf(
-				"ResourceFlavor %q has %s=%q, but gpu_class %q requires an exact node-label match; ask the platform owner to label the ResourceFlavor and matching GPU nodes",
-				rf.Metadata.Name, topology.NodeLabelGPUClass, got, target.GPUClass)
+				"ResourceFlavor %q has conflicting %s=%q for gpu_class %q; choose a matching ResourceFlavor or update its nodeLabels",
+				rf.Metadata.Name, topology.NodeLabelGPUClass, strings.TrimSpace(got), target.GPUClass)
 		}
+		if target.allowsFlexibleGPUClassLabel() {
+			return fmt.Errorf(
+				"ResourceFlavor %q does not provide gpu_class %q for resource %q in ClusterQueue %q; choose a matching ResourceFlavor",
+				rf.Metadata.Name, target.GPUClass, target.GPUResourceName, target.ClusterQueue)
+		}
+		return fmt.Errorf(
+			"ResourceFlavor %q has %s=%q, but gpu_class %q requires an exact node-label match; ask the platform owner to label the ResourceFlavor and matching GPU nodes",
+			rf.Metadata.Name, topology.NodeLabelGPUClass, strings.TrimSpace(got), target.GPUClass)
 	}
 	if target.TopologyName != "" {
 		got := strings.TrimSpace(rf.Spec.TopologyName)
@@ -564,7 +755,7 @@ func validateResourceFlavor(rf kueueapi.ResourceFlavor, target validationTarget)
 			return fmt.Errorf("ResourceFlavor %q topologyName=%q, but the authoritative workload profile expects %q", target.ResourceFlavor, got, target.TopologyName)
 		}
 	}
-	if target.GPUCount > 0 && !resourceFlavorMatchesNodeSelector(rf, target.NodeSelector) {
+	if target.GPUCount > 0 && !resourceFlavorMatchesTargetNodeSelector(rf, target) {
 		return fmt.Errorf("ResourceFlavor %q node labels conflict with the rendered workload node selector", rf.Metadata.Name)
 	}
 	if target.GPUCount > 0 && !resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
@@ -573,7 +764,13 @@ func validateResourceFlavor(rf kueueapi.ResourceFlavor, target validationTarget)
 	return nil
 }
 
-func validateQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueapi.ClusterQueue, target validationTarget) error {
+func validateQueueTopologyIntent(
+	ctx context.Context,
+	r RawRunner,
+	cq kueueapi.ClusterQueue,
+	target validationTarget,
+	rfCache map[string]cachedResourceFlavor,
+) error {
 	if target.GPUCount <= 0 ||
 		target.GPUResourceName == "" ||
 		target.TopologyRequest ||
@@ -588,15 +785,22 @@ func validateQueueTopologyIntent(ctx context.Context, r RawRunner, cq kueueapi.C
 	var tasOnly []kueueapi.ResourceFlavor
 	var unreadable []string
 	for _, name := range flavors {
-		rf, err := getResourceFlavor(ctx, r, name)
+		rf, err := getResourceFlavorCached(ctx, r, name, rfCache)
 		if err != nil {
 			unreadable = append(unreadable, fmt.Sprintf("%s (%s)", name, err))
 			continue
 		}
-		if !resourceFlavorMatchesNodeSelector(rf, target.NodeSelector) {
+		if !resourceFlavorMatchesTargetNodeSelector(rf, target) ||
+			!resourceFlavorMatchesTargetGPUClass(rf, target) {
 			continue
 		}
 		if !resourceFlavorMatchesPodTolerations(rf, target.PodTolerations) {
+			continue
+		}
+		gpuGroupIdx := resourceGroupIndexForFlavor(cq, name, target.GPUResourceName)
+		groupsOK, groupUnreadable := flavorCompatibleWithRequestedResourceGroups(ctx, r, cq, gpuGroupIdx, rf, target, rfCache)
+		if !groupsOK {
+			unreadable = append(unreadable, groupUnreadable...)
 			continue
 		}
 		if strings.TrimSpace(rf.Spec.TopologyName) == "" {
@@ -626,12 +830,15 @@ func compatibleGPUFlavorNames(cq kueueapi.ClusterQueue, target validationTarget)
 	seen := map[string]struct{}{}
 	var names []string
 	for _, group := range cq.Spec.ResourceGroups {
+		if target.GPUResourceName != "" && !group.CoversResource(target.GPUResourceName) {
+			continue
+		}
 		for _, flavor := range group.Flavors {
 			if _, ok := seen[flavor.Name]; ok {
 				continue
 			}
-			capacity, ok := cq.MaxGPUCapacity(flavor.Name, target.GPUResourceName)
-			if !ok || capacity < int64(target.GPUCount) {
+			capacity, ok := cq.GPUCapacity(flavor.Name, target.GPUResourceName)
+			if !ok || !capacity.CanAdmit(int64(target.GPUCount)) {
 				continue
 			}
 			seen[flavor.Name] = struct{}{}
@@ -642,8 +849,153 @@ func compatibleGPUFlavorNames(cq kueueapi.ClusterQueue, target validationTarget)
 	return names
 }
 
-func resourceFlavorMatchesNodeSelector(rf kueueapi.ResourceFlavor, selector map[string]string) bool {
-	if selected := strings.TrimSpace(selector[topology.NodeLabelGPUClass]); selected != "" {
+func resourceGroupIndexForFlavor(cq kueueapi.ClusterQueue, flavorName, gpuResourceName string) int {
+	for idx, rg := range cq.Spec.ResourceGroups {
+		if gpuResourceName != "" && !rg.CoversResource(gpuResourceName) {
+			continue
+		}
+		for _, f := range rg.Flavors {
+			if f.Name == flavorName {
+				return idx
+			}
+		}
+	}
+	return -1
+}
+
+func effectivePodNodeSelector(target validationTarget) map[string]string {
+	selector := make(map[string]string, len(target.NodeSelector)+1)
+	for key, value := range target.NodeSelector {
+		selector[key] = value
+	}
+	if target.GPUClass != "" && target.GPUClass != topology.GPUClassAny {
+		if _, exists := selector[topology.NodeLabelGPUClass]; !exists {
+			selector[topology.NodeLabelGPUClass] = target.GPUClass
+		}
+	}
+	return selector
+}
+
+func nodeLabelsCompatible(a, b map[string]string) bool {
+	for key, va := range a {
+		if vb, exists := b[key]; exists && va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func requestedResourcesInGroup(rg kueueapi.ClusterQueueResourceGroup, requested []string) []string {
+	var matched []string
+	for _, resName := range requested {
+		if rg.CoversResource(resName) {
+			matched = append(matched, resName)
+		}
+	}
+	return matched
+}
+
+func flavorCoversAllResources(cq kueueapi.ClusterQueue, rg kueueapi.ClusterQueueResourceGroup, f kueueapi.ClusterQueueFlavorQuota, resources []string) bool {
+	for _, resName := range resources {
+		if !cq.FlavorCoversResource(rg, f, resName) {
+			return false
+		}
+	}
+	return true
+}
+
+func flavorCompatibleWithRequestedResourceGroups(
+	ctx context.Context,
+	r RawRunner,
+	cq kueueapi.ClusterQueue,
+	gpuGroupIdx int,
+	gpuRF kueueapi.ResourceFlavor,
+	target validationTarget,
+	rfCache map[string]cachedResourceFlavor,
+) (bool, []string) {
+	if len(target.RequestedResources) == 0 {
+		return true, nil
+	}
+	podSelector := effectivePodNodeSelector(target)
+	for idx, rg := range cq.Spec.ResourceGroups {
+		needed := requestedResourcesInGroup(rg, target.RequestedResources)
+		if len(needed) == 0 {
+			continue
+		}
+		if idx == gpuGroupIdx {
+			for _, f := range rg.Flavors {
+				if f.Name == gpuRF.Metadata.Name {
+					if !flavorCoversAllResources(cq, rg, f, needed) {
+						return false, nil
+					}
+					break
+				}
+			}
+			continue
+		}
+		matched := false
+		var groupUnreadable []string
+		for _, f := range rg.Flavors {
+			if !flavorCoversAllResources(cq, rg, f, needed) {
+				continue
+			}
+			otherRF, err := getResourceFlavorCached(ctx, r, f.Name, rfCache)
+			if err != nil {
+				groupUnreadable = append(groupUnreadable, fmt.Sprintf("%s (%s)", f.Name, err))
+				continue
+			}
+			if !nodeLabelsCompatible(otherRF.Spec.NodeLabels, podSelector) ||
+				!nodeLabelsCompatible(otherRF.Spec.NodeLabels, gpuRF.Spec.NodeLabels) ||
+				!resourceFlavorMatchesPodTolerations(otherRF, target.PodTolerations) {
+				continue
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			return false, groupUnreadable
+		}
+	}
+	return true, nil
+}
+
+func resourceFlavorMatchesTargetGPUClass(rf kueueapi.ResourceFlavor, target validationTarget) bool {
+	class := topology.NormalizeGPUClass(strings.TrimSpace(target.GPUClass))
+	if class == "" || class == topology.GPUClassAny {
+		return true
+	}
+	if target.ExecutionTarget == profile.ExecutionTargetMultiKueue {
+		return resourceFlavorMatchesGPUClass(rf, class, true)
+	}
+	if target.gpuClassLookup.published {
+		if !target.gpuClassLookup.flavorAllowsGPUClass(rf.Metadata.Name, class) {
+			return false
+		}
+		return resourceFlavorMatchesGPUClass(rf, class, true)
+	}
+	return resourceFlavorMatchesGPUClass(rf, class, false)
+}
+
+func resourceFlavorMatchesTargetNodeSelector(rf kueueapi.ResourceFlavor, target validationTarget) bool {
+	selected := strings.TrimSpace(target.NodeSelector[topology.NodeLabelGPUClass])
+	allowUnlabeled := selected != "" && target.allowUnlabeledGPUClass(rf.Metadata.Name, selected)
+	return resourceFlavorMatchesNodeSelector(rf, target.NodeSelector, allowUnlabeled)
+}
+
+func resourceFlavorMatchesGPUClass(rf kueueapi.ResourceFlavor, gpuClass string, allowUnlabeled bool) bool {
+	class := topology.NormalizeGPUClass(strings.TrimSpace(gpuClass))
+	if class == "" || class == topology.GPUClassAny {
+		return true
+	}
+	got, hasLabel := rf.Spec.NodeLabels[topology.NodeLabelGPUClass]
+	if allowUnlabeled && !hasLabel {
+		return true
+	}
+	return strings.TrimSpace(got) == class
+}
+
+func resourceFlavorMatchesNodeSelector(rf kueueapi.ResourceFlavor, selector map[string]string, allowUnlabeledGPUClass bool) bool {
+	if selected := strings.TrimSpace(selector[topology.NodeLabelGPUClass]); selected != "" && !allowUnlabeledGPUClass {
 		if strings.TrimSpace(rf.Spec.NodeLabels[topology.NodeLabelGPUClass]) != selected {
 			return false
 		}

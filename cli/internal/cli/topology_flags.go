@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/queueresolve"
@@ -180,13 +182,14 @@ func (f topologyFlags) resolveAutoQueueFromManifest(
 	}
 
 	selected, candidates, err := queueresolve.SelectQueue(ctx, r, queueresolve.AutoSelectOptions{
-		Namespace:       namespace,
-		GPUCount:        contract.GPUCount,
-		GPUClass:        gpuClass,
-		NodeSelector:    contract.NodeSelector,
-		PodTolerations:  contract.PodTolerations,
-		TopologyRequest: contract.TopologyRequest,
-		GPUResourceName: gpuResourceName,
+		Namespace:          namespace,
+		GPUCount:           contract.GPUCount,
+		GPUClass:           gpuClass,
+		NodeSelector:       contract.NodeSelector,
+		PodTolerations:     contract.PodTolerations,
+		TopologyRequest:    contract.TopologyRequest,
+		GPUResourceName:    gpuResourceName,
+		RequestedResources: contract.RequestedResources,
 	})
 	if err != nil {
 		prefix := "policy.queue: auto"
@@ -246,7 +249,11 @@ func formatQueueCandidates(candidates []queueresolve.QueueCandidate) string {
 	var b strings.Builder
 	b.WriteString("\nvisible queues:")
 	for _, c := range candidates {
-		fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=%d", c.QueueName, c.ClusterQueue, c.ResourceFlavor, c.GPUMax)
+		if c.Unbounded {
+			fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=unbounded", c.QueueName, c.ClusterQueue, c.ResourceFlavor)
+		} else {
+			fmt.Fprintf(&b, "\n- %s -> %s/%s max_gpu=%d", c.QueueName, c.ClusterQueue, c.ResourceFlavor, c.GPUMax)
+		}
 		if c.Reason != "" {
 			fmt.Fprintf(&b, " (%s)", c.Reason)
 		}
@@ -259,19 +266,22 @@ type kubeRawRunner interface {
 }
 
 type renderedQueueContract struct {
-	QueueName       string
-	GPUClass        string
-	GPUCount        int
-	GPUResourceName string
-	NodeSelector    map[string]string
-	PodTolerations  [][]kueueapi.Toleration
-	TopologyRequest bool
+	QueueName          string
+	GPUClass           string
+	GPUCount           int
+	GPUResourceName    string
+	RequestedResources []string
+	NodeSelector       map[string]string
+	PodTolerations     [][]kueueapi.Toleration
+	TopologyRequest    bool
 }
 
 type queueValidationPolicy struct {
 	TopologyName            string
 	CatalogTopologyContract bool
 	ClusterQueue            string
+	ExecutionTarget         profile.ExecutionTarget
+	GPUClassCapabilities    []profile.ResolvedGPUClassCapability
 }
 
 func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string, manifest []byte, opts jobrender.Options, policy queueValidationPolicy) (queueresolve.ValidationReport, error) {
@@ -302,13 +312,16 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 		Namespace:               namespace,
 		QueueName:               queueName,
 		ClusterQueue:            policy.ClusterQueue,
+		ExecutionTarget:         policy.ExecutionTarget,
 		Team:                    opts.Team,
 		Lane:                    opts.Lane,
 		GPUClass:                gpuClass,
+		GPUClassCapabilities:    policy.GPUClassCapabilities,
 		NodeSelector:            nodeSelector,
 		PodTolerations:          contract.PodTolerations,
 		GPUCount:                contract.GPUCount,
 		GPUResourceName:         gpuResourceName,
+		RequestedResources:      contract.RequestedResources,
 		TopologyRequest:         contract.TopologyRequest,
 		TopologyName:            policy.TopologyName,
 		CatalogTopologyContract: policy.CatalogTopologyContract,
@@ -316,12 +329,13 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 	report, err := queueresolve.ValidateSelection(ctx, r, validationOpts)
 	if err != nil && contract.GPUCount > 0 {
 		_, candidates, selectErr := queueresolve.SelectQueue(ctx, r, queueresolve.AutoSelectOptions{
-			Namespace:       namespace,
-			GPUCount:        contract.GPUCount,
-			GPUClass:        gpuClass,
-			NodeSelector:    nodeSelector,
-			PodTolerations:  contract.PodTolerations,
-			GPUResourceName: gpuResourceName,
+			Namespace:          namespace,
+			GPUCount:           contract.GPUCount,
+			GPUClass:           gpuClass,
+			NodeSelector:       nodeSelector,
+			PodTolerations:     contract.PodTolerations,
+			GPUResourceName:    gpuResourceName,
+			RequestedResources: contract.RequestedResources,
 		})
 		if selectErr == nil || len(candidates) > 0 {
 			return report, fmt.Errorf("%w%s", err, formatQueueCandidates(candidates))
@@ -353,10 +367,18 @@ func prepareGeneratedQueueTopology(
 func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(manifest))
 	var out renderedQueueContract
+	requestedResources := map[string]struct{}{}
 	for {
 		var obj map[string]any
 		err := dec.Decode(&obj)
 		if errors.Is(err, io.EOF) {
+			if len(requestedResources) > 0 {
+				out.RequestedResources = make([]string, 0, len(requestedResources))
+				for name := range requestedResources {
+					out.RequestedResources = append(out.RequestedResources, name)
+				}
+				sort.Strings(out.RequestedResources)
+			}
 			return out, nil
 		}
 		if err != nil {
@@ -376,6 +398,7 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 			}
 			out.GPUResourceName = resourceName
 		}
+		collectRenderedGPUPodRequestedResources(obj, requestedResources)
 		var selectors []map[string]string
 		collectRenderedGPUNodeSelectors(obj, &selectors)
 		for _, selector := range selectors {
@@ -540,6 +563,69 @@ func collectRenderedGPUNodeSelectors(v any, selectors *[]map[string]string) {
 			collectRenderedGPUNodeSelectors(child, selectors)
 		}
 	}
+}
+
+func collectRenderedGPUPodRequestedResources(value any, names map[string]struct{}) {
+	switch typed := value.(type) {
+	case map[string]any:
+		if spec, ok := typed["spec"].(map[string]any); ok && collectRenderedDirectPodGPUCount(spec) > 0 {
+			collectContainerRequestedResources(spec["containers"], names)
+			collectContainerRequestedResources(spec["initContainers"], names)
+			collectResourceClaimRequestedResources(spec["resourceClaims"], names)
+		}
+		for _, child := range typed {
+			collectRenderedGPUPodRequestedResources(child, names)
+		}
+	case []any:
+		for _, child := range typed {
+			collectRenderedGPUPodRequestedResources(child, names)
+		}
+	}
+}
+
+func collectContainerRequestedResources(containers any, names map[string]struct{}) {
+	items, _ := containers.([]any)
+	for _, raw := range items {
+		container, _ := raw.(map[string]any)
+		resources, _ := container["resources"].(map[string]any)
+		for _, section := range []string{"requests", "limits"} {
+			values, _ := resources[section].(map[string]any)
+			for key, rawVal := range values {
+				resName := strings.TrimSpace(key)
+				if resName == "" {
+					continue
+				}
+				if renderedResourceQuantityPositive(rawVal) {
+					names[resName] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
+func collectResourceClaimRequestedResources(claims any, names map[string]struct{}) {
+	items, _ := claims.([]any)
+	for _, raw := range items {
+		claim, _ := raw.(map[string]any)
+		if tmpl, ok := claim["resourceClaimTemplateName"]; ok && gpuCountFromClaimName(fmt.Sprint(tmpl)) > 0 {
+			names[runqueue.GPUResource] = struct{}{}
+		}
+	}
+}
+
+func renderedResourceQuantityPositive(value any) bool {
+	if value == nil {
+		return false
+	}
+	raw := strings.TrimSpace(fmt.Sprint(value))
+	if raw == "" {
+		return false
+	}
+	qty, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return intFromYAMLScalar(value) > 0
+	}
+	return qty.Sign() > 0
 }
 
 func collectRenderedGPUTolerations(value any, podTolerations *[][]kueueapi.Toleration) {
