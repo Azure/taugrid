@@ -81,11 +81,12 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 			if dest != "" && output == "raw" {
 				return fmt.Errorf("--dest cannot be combined with --output raw")
 			}
-			resolvedContext, ns, restore, err := connection.resolve(cmd)
+			route, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return err
 			}
 			defer restore()
+			resolvedContext, ns := route.KubeContext, route.Namespace
 
 			ref := runResultRef{}
 			if pathOverride == "" || pvcOverride == "" {

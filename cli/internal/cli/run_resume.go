@@ -123,11 +123,13 @@ Requirements:
 }
 
 type resumeRouting struct {
-	ConfigPath    string
-	ConfigName    string
-	KubeContext   string
-	Namespace     string
-	TargetOptions unresolvedRunOptions
+	ConfigPath            string
+	ConfigName            string
+	KubeContext           string
+	Namespace             string
+	SystemNamespace       string
+	SystemNamespacePinned bool
+	TargetOptions         unresolvedRunOptions
 }
 
 func resolveResumeRouting(
@@ -180,12 +182,23 @@ func resolveResumeRoutingWithEnv(
 		if err != nil {
 			return resumeRouting{}, nil, err
 		}
+		systemNamespaceTarget, err := resolveSystemNamespaceForSource(
+			cmd,
+			kubeContext,
+			workspaceconnection.ActiveConnection{},
+			resolution.Connection,
+		)
+		if err != nil {
+			return resumeRouting{}, nil, err
+		}
 		return resumeRouting{
-			ConfigPath:    resolution.Input.ConfigPath,
-			ConfigName:    configName,
-			KubeContext:   kubeContext,
-			Namespace:     resolvedNamespace,
-			TargetOptions: targetOptions,
+			ConfigPath:            resolution.Input.ConfigPath,
+			ConfigName:            configName,
+			KubeContext:           kubeContext,
+			Namespace:             resolvedNamespace,
+			SystemNamespace:       systemNamespaceTarget.Namespace,
+			SystemNamespacePinned: systemNamespaceTarget.Pinned,
+			TargetOptions:         targetOptions,
 		}, func() {}, nil
 	}
 	resolvedOptions := targetOptions
@@ -222,6 +235,10 @@ func resolveResumeRoutingWithEnv(
 		}
 	}
 	resolvedContext := firstNonEmpty(resolvedOptions.kubeContext, kubeContext)
+	systemNamespaceTarget, err := resolveSystemNamespaceForSource(cmd, resolvedContext, connection, resolution.Connection)
+	if err != nil {
+		return resumeRouting{}, nil, err
+	}
 	resolvedNamespace := namespace
 	restore, err := useKubeconfig(connection.KubeconfigPath)
 	if err != nil {
@@ -231,7 +248,7 @@ func resolveResumeRoutingWithEnv(
 		placement, placementErr := fetchReadyWorkspacePlacement(
 			cmd,
 			resolvedContext,
-			systemNamespaceForConnection(cmd, connection),
+			systemNamespaceTarget,
 			workspaceName,
 			connectionForWorkspaceSelection(connection, workspaceName),
 		)
@@ -250,6 +267,12 @@ func resolveResumeRoutingWithEnv(
 				placement.Namespace,
 			)
 		}
+		if placementNS := strings.TrimSpace(placement.SystemNamespace); placementNS != "" {
+			systemNamespaceTarget = resolvedSystemNamespace{
+				Namespace: placementNS,
+				Pinned:    true,
+			}
+		}
 		resolvedNamespace = placement.Namespace
 	} else if !namespaceExplicit && connection.Namespace != "" {
 		resolvedNamespace = connection.Namespace
@@ -260,11 +283,13 @@ func resolveResumeRoutingWithEnv(
 		return resumeRouting{}, nil, err
 	}
 	return resumeRouting{
-		ConfigPath:    resolution.Input.ConfigPath,
-		ConfigName:    configName,
-		KubeContext:   resolvedContext,
-		Namespace:     resolvedNamespace,
-		TargetOptions: resolvedOptions,
+		ConfigPath:            resolution.Input.ConfigPath,
+		ConfigName:            configName,
+		KubeContext:           resolvedContext,
+		Namespace:             resolvedNamespace,
+		SystemNamespace:       systemNamespaceTarget.Namespace,
+		SystemNamespacePinned: systemNamespaceTarget.Pinned,
+		TargetOptions:         resolvedOptions,
 	}, restore, nil
 }
 
@@ -361,12 +386,24 @@ func (h resumeCommandHooks) fetch(
 
 func (h resumeCommandHooks) workspace(
 	cmd *cobra.Command,
-	kubeContext, name string,
+	routing resumeRouting,
+	name string,
 ) (tauworkspace.Workspace, error) {
-	if h.fetchWorkspace != nil {
-		return h.fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+	target := resolvedSystemNamespace{
+		Namespace: strings.TrimSpace(routing.SystemNamespace),
+		Pinned:    routing.SystemNamespacePinned,
 	}
-	return fetchWorkspace(cmd, kubeContext, systemNamespaceFromCommand(cmd), name)
+	if target.Namespace == "" {
+		var err error
+		target, err = resolveSystemNamespaceForContext(cmd, routing.KubeContext)
+		if err != nil {
+			return tauworkspace.Workspace{}, err
+		}
+	}
+	if h.fetchWorkspace != nil {
+		return h.fetchWorkspace(cmd, routing.KubeContext, target.Namespace, name)
+	}
+	return fetchWorkspaceForTarget(cmd, routing.KubeContext, "", target, name)
 }
 
 func (h resumeCommandHooks) delete(
@@ -522,7 +559,7 @@ func runResumeCommand(
 	targetOptions.nameFromConfig = true
 
 	if targetOptions.workspace != "" {
-		currentWorkspace, err := hooks.workspace(cmd, routing.KubeContext, targetOptions.workspace)
+		currentWorkspace, err := hooks.workspace(cmd, routing, targetOptions.workspace)
 		if err != nil {
 			return fmt.Errorf("refreshing TauWorkspace %q before resume: %w", targetOptions.workspace, err)
 		}

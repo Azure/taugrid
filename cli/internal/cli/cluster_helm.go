@@ -145,8 +145,11 @@ func tauGridReleaseValues(cmd *cobra.Command, kubeContext, release, namespace st
 		[]string{"get", "values", release, "--namespace", namespace, "--all", "--output", "json"},
 		kubeContext,
 	)
-	var values bytes.Buffer
-	if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &values, io.Discard, args); err != nil {
+	var values, stderr bytes.Buffer
+	if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &values, &stderr, args); err != nil {
+		if detail := strings.TrimSpace(stderr.String()); detail != "" && !strings.Contains(err.Error(), detail) {
+			return nil, fmt.Errorf("%w: %s", err, detail)
+		}
 		return nil, err
 	}
 	return values.Bytes(), nil

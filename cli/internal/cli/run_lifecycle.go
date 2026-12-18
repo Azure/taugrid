@@ -55,7 +55,7 @@ For RayJobs, Tau also tracks RayCluster creation and RayJob terminal status.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			resolvedContext, ns, restore, err := resolveRunStatusConnection(
+			route, restore, err := resolveRunStatusConnection(
 				cmd,
 				output,
 				connection.resolve,
@@ -65,8 +65,8 @@ For RayJobs, Tau also tracks RayCluster creation and RayJob terminal status.`,
 			}
 			defer restore()
 			opts := statusRunOptions{
-				Namespace:       ns,
-				KubeContext:     resolvedContext,
+				Namespace:       route.Namespace,
+				KubeContext:     route.KubeContext,
 				Kubeconfig:      activeKubeconfigPath(),
 				RunProfile:      runProfile,
 				Watch:           watch,
@@ -88,21 +88,21 @@ For RayJobs, Tau also tracks RayCluster creation and RayJob terminal status.`,
 	return cmd
 }
 
-type runStatusConnectionResolver func(*cobra.Command) (string, string, func(), error)
+type runStatusConnectionResolver func(*cobra.Command) (runLifecycleRoute, func(), error)
 
 func resolveRunStatusConnection(
 	cmd *cobra.Command,
 	output string,
 	resolve runStatusConnectionResolver,
-) (string, string, func(), error) {
+) (runLifecycleRoute, func(), error) {
 	if output != "json" {
 		return resolve(cmd)
 	}
 	stdout := cmd.OutOrStdout()
 	cmd.SetOut(cmd.ErrOrStderr())
-	resolvedContext, namespace, restore, err := resolve(cmd)
+	route, restore, err := resolve(cmd)
 	cmd.SetOut(stdout)
-	return resolvedContext, namespace, restore, err
+	return route, restore, err
 }
 
 func activeKubeconfigPath() string {
@@ -441,14 +441,14 @@ Kubernetes job-name=<name> label selector.`,
 					defaultRunLogsDiscoveryHooks(cmd, &connection),
 				)
 			}
-			resolvedContext, ns, restore, err := connection.resolve(cmd)
+			route, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return err
 			}
 			defer restore()
-			r := kube.New(resolvedContext)
-			opts.Namespace = ns
-			opts.SystemNamespace = connection.systemNamespace
+			r := kube.New(route.KubeContext)
+			opts.Namespace = route.Namespace
+			opts.SystemNamespace = route.SystemNamespace
 			return runLogsCommandWithHooks(cmd.Context(), cmd.OutOrStdout(), r, name, opts, runLogsHooks{})
 		},
 	}
@@ -731,13 +731,13 @@ clusters directly during cancel.`,
   tau run cancel lora-7b-001 -n ray --wait=false`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			resolvedContext, ns, restore, err := connection.resolve(cmd)
+			route, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return err
 			}
 			defer restore()
-			r := kube.New(resolvedContext)
-			return cancelWorkload(cmd.Context(), r, name, ns, cmd.OutOrStdout(), cancelWorkloadOptions{
+			r := kube.New(route.KubeContext)
+			return cancelWorkload(cmd.Context(), r, name, route.Namespace, cmd.OutOrStdout(), cancelWorkloadOptions{
 				Timeout:  timeout,
 				Interval: interval,
 				Release: computeReleaseOptions{
@@ -746,7 +746,7 @@ clusters directly during cancel.`,
 					Timeout:  teardownTimeout,
 					Interval: interval,
 				},
-			}, newManagerCleanupHooks(r, ns, name))
+			}, newManagerCleanupHooks(r, route.Namespace, name))
 		},
 	}
 	connection.add(cmd)

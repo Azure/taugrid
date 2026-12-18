@@ -194,20 +194,23 @@ func resolveRepoScaffoldAuthorization(
 	if workspaceName == "" || kubeContext == "" {
 		return nil
 	}
-	systemNamespace := strings.TrimSpace(opts.SystemNamespace)
-	if systemNamespace == "" {
-		systemNamespace = defaultSystemNamespace()
+	systemNamespaceTarget, err := resolveRepoScaffoldSystemNamespace(cmd, opts, kubeContext)
+	if err != nil {
+		return fmt.Errorf(
+			"resolve authorization for TauWorkspace %q: %w; for offline generation, pass --authorization-mode",
+			workspaceName,
+			err,
+		)
 	}
 	var workspace tauworkspace.Workspace
-	var err error
 	if strings.TrimSpace(opts.AzureSubscriptionID) == "" {
-		workspace, err = fetchWorkspace(cmd, kubeContext, systemNamespace, workspaceName)
+		workspace, err = fetchWorkspaceForTarget(cmd, kubeContext, "", systemNamespaceTarget, workspaceName)
 	} else {
 		workspace, err = fetchRepoScaffoldAKSWorkspace(
 			cmd,
 			opts,
 			kubeContext,
-			systemNamespace,
+			systemNamespaceTarget,
 			workspaceName,
 			credentials,
 		)
@@ -218,6 +221,9 @@ func resolveRepoScaffoldAuthorization(
 			workspaceName,
 			err,
 		)
+	}
+	if resolvedNamespace := firstNonEmpty(workspace.Metadata.Namespace, systemNamespaceTarget.Namespace); resolvedNamespace != "" {
+		opts.SystemNamespace = resolvedNamespace
 	}
 	opts.AuthorizationMode = tauworkspace.AuthorizationModeWorkspaceRBAC
 	if workspace.Spec.Authorization != nil && strings.TrimSpace(workspace.Spec.Authorization.Mode) != "" {
@@ -232,10 +238,36 @@ func resolveRepoScaffoldAuthorization(
 	return nil
 }
 
+func resolveRepoScaffoldSystemNamespace(
+	cmd *cobra.Command,
+	opts *reposcaffold.Options,
+	kubeContext string,
+) (resolvedSystemNamespace, error) {
+	if flagNS, ok := explicitSystemNamespaceFlag(cmd); ok {
+		return resolvedSystemNamespace{
+			Namespace: firstNonEmpty(flagNS, defaultSystemNamespace()),
+			Pinned:    true,
+		}, nil
+	}
+	if cmd == nil || cmd.Flag("system-namespace") == nil {
+		if configured := strings.TrimSpace(opts.SystemNamespace); configured != "" &&
+			configured != tauworkspace.SystemNamespace &&
+			configured != defaultSystemNamespace() {
+			return resolvedSystemNamespace{
+				Namespace: configured,
+				Pinned:    true,
+			}, nil
+		}
+	}
+	return resolveSystemNamespaceForContext(cmd, kubeContext)
+}
+
 func fetchRepoScaffoldAKSWorkspace(
 	cmd *cobra.Command,
 	opts *reposcaffold.Options,
-	kubeContext, systemNamespace, workspaceName string,
+	kubeContext string,
+	systemNamespaceTarget resolvedSystemNamespace,
+	workspaceName string,
 	credentials workspaceconnection.CredentialProvider,
 ) (tauworkspace.Workspace, error) {
 	if credentials == nil {
@@ -244,7 +276,7 @@ func fetchRepoScaffoldAKSWorkspace(
 	descriptor := workspaceconnection.Descriptor{
 		Cluster: workspaceconnection.ClusterDescriptor{
 			ContextName:     kubeContext,
-			SystemNamespace: systemNamespace,
+			SystemNamespace: systemNamespaceTarget.Namespace,
 		},
 		Access: workspaceconnection.AccessDescriptor{
 			Method: workspaceconnection.AccessMethodAKS,
@@ -281,7 +313,7 @@ func fetchRepoScaffoldAKSWorkspace(
 	if err := file.Close(); err != nil {
 		return tauworkspace.Workspace{}, fmt.Errorf("close temporary AKS kubeconfig: %w", err)
 	}
-	return fetchWorkspaceWithKubeconfig(cmd, kubeContext, path, systemNamespace, workspaceName)
+	return fetchWorkspaceForTarget(cmd, kubeContext, path, systemNamespaceTarget, workspaceName)
 }
 
 func newWorkspaceListCmd() *cobra.Command {
@@ -316,6 +348,13 @@ json for machine-readable output when scripting.`,
 			list, err := tauworkspace.ParseList([]byte(raw))
 			if err != nil {
 				return err
+			}
+			if len(list.Items) == 0 {
+				if _, discovered, err := discoverSystemWorkspaces(cmd, r, resolvedContext, namespace); err != nil {
+					return err
+				} else if len(discovered.Items) > 0 {
+					list = discovered
+				}
 			}
 			if output == "json" {
 				return writeJSON(cmd.OutOrStdout(), list)
@@ -560,19 +599,61 @@ owner reviews and applies the request out of band.`,
 }
 
 func fetchWorkspace(cmd *cobra.Command, kubeContext, namespace, name string) (tauworkspace.Workspace, error) {
-	return fetchWorkspaceWithKubeconfig(cmd, kubeContext, "", namespace, name)
+	return fetchWorkspaceUsingDiscover(cmd, kubeContext, "", namespace, name, func(r kubeRawRunner) (string, tauworkspace.WorkspaceList, error) {
+		return discoverSystemWorkspaces(cmd, r, kubeContext, namespace)
+	})
 }
 
-func fetchWorkspaceWithKubeconfig(
+func fetchWorkspaceWithOverride(
+	override runLifecycleWorkspaceFetcher,
+	cmd *cobra.Command,
+	kubeContext string,
+	target resolvedSystemNamespace,
+	name string,
+) (tauworkspace.Workspace, error) {
+	if override != nil {
+		return override(cmd, kubeContext, target.Namespace, name)
+	}
+	return fetchWorkspaceForTarget(cmd, kubeContext, "", target, name)
+}
+
+func fetchWorkspaceForTarget(
+	cmd *cobra.Command,
+	kubeContext, kubeconfigPath string,
+	target resolvedSystemNamespace,
+	name string,
+) (tauworkspace.Workspace, error) {
+	return fetchWorkspaceUsingDiscover(cmd, kubeContext, kubeconfigPath, target.Namespace, name, func(r kubeRawRunner) (string, tauworkspace.WorkspaceList, error) {
+		if target.Pinned || strings.TrimSpace(target.Namespace) != tauworkspace.SystemNamespace {
+			return "", tauworkspace.WorkspaceList{}, nil
+		}
+		return discoverSystemWorkspacesUnpinned(cmd, r, kubeContext)
+	})
+}
+
+func fetchWorkspaceUsingDiscover(
 	cmd *cobra.Command,
 	kubeContext, kubeconfigPath, namespace, name string,
+	discover func(kubeRawRunner) (string, tauworkspace.WorkspaceList, error),
 ) (tauworkspace.Workspace, error) {
 	r := kube.NewWithKubeconfig(kubeContext, kubeconfigPath)
 	raw, err := r.Raw(cmd.Context(), []string{"-n", namespace, "get", "workspaces.tau.azure.com", name, "-o", "json"}, nil)
-	if err != nil {
-		return tauworkspace.Workspace{}, describeWorkspaceLookupError(err, kubeContext)
+	if err == nil {
+		return tauworkspace.Parse([]byte(raw))
 	}
-	return tauworkspace.Parse([]byte(raw))
+	if text := strings.ToLower(err.Error()); !isMissingTauCRDError(err) && (strings.Contains(text, "notfound") || strings.Contains(text, "not found")) {
+		if discoveredNS, discovered, err := discover(r); err != nil {
+			return tauworkspace.Workspace{}, err
+		} else if discoveredNS != "" {
+			for _, item := range discovered.Items {
+				if item.Metadata.Name == name {
+					return item, nil
+				}
+			}
+			return tauworkspace.Workspace{}, fmt.Errorf("TauWorkspace %q not found in namespace %q", name, discoveredNS)
+		}
+	}
+	return tauworkspace.Workspace{}, describeWorkspaceLookupError(err, kubeContext)
 }
 
 func describeWorkspaceLookupError(err error, kubeContext string) error {
