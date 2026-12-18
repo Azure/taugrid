@@ -141,6 +141,16 @@ tauCluster:
   extraNodeLabelRules: []
   queues:
     ownership: External
+  workspaceDefaults:
+    defaultQueue: jobqueue
+    metricsOffload:
+      enabled: false
+      image: ""
+      adxClusterURI: ""
+      adxDatabase: ""
+      adxTable: ""
+      adxMapping: ""
+      out: ""
   defaultWorkloadProfileNamespace: taugrid-default
   workloadProfiles:
     - name: azure.workspace.cpu

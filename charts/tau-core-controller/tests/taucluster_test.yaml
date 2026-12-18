@@ -176,3 +176,68 @@ tests:
           value:
             kueue.azure.com/gpu-series: nd-h200-v5
             tau.azure.com/site: test-site
+
+  - it: omits metricsOffload defaults until enabled or configured
+    asserts:
+      - equal:
+          path: spec.workspaceDefaults.defaultQueue
+          value: jobqueue
+      - notExists:
+          path: spec.workspaceDefaults.metricsOffload
+
+  - it: inherits global ADX endpoint and database without copying Portal viewer clientID
+    set:
+      global.adx.queryConnection.endpoint: https://aksairadxv2.westus2.kusto.windows.net
+      global.adx.queryConnection.database: Metrics
+      global.adx.queryConnection.clientID: b167f044-2566-44ef-9669-50befdfa8c5b
+      tauCluster.workspaceDefaults.metricsOffload.enabled: true
+    asserts:
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.enabled
+          value: true
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.image
+          value: mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxClusterURI
+          value: https://aksairadxv2.westus2.kusto.windows.net
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxDatabase
+          value: Metrics
+      - notExists:
+          path: spec.workspaceDefaults.metricsOffload.adxClientID
+
+  - it: prefers explicit metricsOffload values over global ADX queryConnection
+    set:
+      global.adx.queryConnection.endpoint: https://global.westus2.kusto.windows.net
+      global.adx.queryConnection.database: GlobalMetrics
+      tauCluster.workspaceDefaults.metricsOffload:
+        enabled: true
+        image: mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        adxClusterURI: https://explicit.westus2.kusto.windows.net
+        adxDatabase: ExplicitMetrics
+        adxTable: CustomMetricEventsV1
+        adxMapping: CustomMetricEventsV1Json
+        out: /var/run/tau/metrics-offload
+    asserts:
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.enabled
+          value: true
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.image
+          value: mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxClusterURI
+          value: https://explicit.westus2.kusto.windows.net
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxDatabase
+          value: ExplicitMetrics
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxTable
+          value: CustomMetricEventsV1
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.adxMapping
+          value: CustomMetricEventsV1Json
+      - equal:
+          path: spec.workspaceDefaults.metricsOffload.out
+          value: /var/run/tau/metrics-offload

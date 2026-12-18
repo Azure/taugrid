@@ -303,6 +303,33 @@ func TestTauClusterCRDContract(t *testing.T) {
 	if got := string(workspaceDefaults["defaultQueue"].Default.Raw); got != `"jobqueue"` {
 		t.Fatalf("workspaceDefaults.defaultQueue default = %s, want jobqueue", got)
 	}
+	metricsOffload, ok := workspaceDefaults["metricsOffload"]
+	if !ok {
+		t.Fatal("TauCluster workspaceDefaults missing metricsOffload")
+	}
+	for _, field := range []string{"enabled", "image", "adxClusterURI", "adxDatabase", "adxTable", "adxMapping", "out"} {
+		if _, ok := metricsOffload.Properties[field]; !ok {
+			t.Fatalf("TauCluster workspaceDefaults.metricsOffload missing %q", field)
+		}
+	}
+	if _, ok := metricsOffload.Properties["adxClientID"]; ok {
+		t.Fatal("TauCluster workspaceDefaults.metricsOffload must not expose cluster-wide adxClientID")
+	}
+	if len(metricsOffload.XValidations) != 1 || strings.Contains(metricsOffload.XValidations[0].Rule, "size(") {
+		t.Fatalf("metricsOffload CEL validation = %#v", metricsOffload.XValidations)
+	}
+
+	wsCRD := readCRD(t, "tau.azure.com_workspaces.yaml")
+	wsDefaults := wsCRD.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties["defaults"].Properties
+	wsOffload, ok := wsDefaults["metricsOffload"]
+	if !ok {
+		t.Fatal("TauWorkspace spec.defaults missing metricsOffload")
+	}
+	for _, field := range []string{"enabled", "image", "adxClusterURI", "adxDatabase", "adxTable", "adxMapping", "adxClientID", "out"} {
+		if _, ok := wsOffload.Properties[field]; !ok {
+			t.Fatalf("TauWorkspace spec.defaults.metricsOffload missing %q", field)
+		}
+	}
 	profiles := specProps["workloadProfiles"]
 	if profiles.XListType == nil || *profiles.XListType != "map" ||
 		len(profiles.XListMapKeys) != 1 || profiles.XListMapKeys[0] != "name" {

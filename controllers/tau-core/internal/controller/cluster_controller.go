@@ -509,6 +509,9 @@ func tauClusterStatus(
 		),
 		condition(tauv1alpha1.ConditionDeletionBlocked, metav1.ConditionFalse, "NoDeletionBlock", "node labels are retained when TauCluster is deleted", generation),
 	}
+	if metricsCondition := metricsOffloadReadinessCondition(cluster); metricsCondition != nil {
+		conditions = append(conditions, *metricsCondition)
+	}
 	phase := tauv1alpha1.ClusterPhasePending
 	if nodes.reconciliationFailed || topology.reconciliationFailed {
 		phase = tauv1alpha1.ClusterPhaseDegraded
@@ -585,5 +588,6 @@ func normalizeClusterSpec(spec tauv1alpha1.TauClusterSpec) tauv1alpha1.TauCluste
 	if spec.WorkspaceDefaults.DefaultQueue == "" {
 		spec.WorkspaceDefaults.DefaultQueue = "jobqueue"
 	}
+	spec.WorkspaceDefaults.MetricsOffload = normalizeMetricsOffloadDefaults(spec.WorkspaceDefaults.MetricsOffload)
 	return spec
 }

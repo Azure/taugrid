@@ -11,6 +11,7 @@ import (
 
 	tauv1alpha1 "github.com/Azure/taugrid/controllers/tau-core/api/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -129,7 +130,26 @@ func (r *TauWorkspaceReconciler) apiReader() client.Reader {
 
 func (r *TauWorkspaceReconciler) SetupWithManager(mgr ctrl.Manager, teamAPIAvailable bool) error {
 	controller := ctrl.NewControllerManagedBy(mgr).
-		For(&tauv1alpha1.TauWorkspace{})
+		For(&tauv1alpha1.TauWorkspace{}).
+		Watches(
+			&tauv1alpha1.TauCluster{},
+			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+				cluster, ok := obj.(*tauv1alpha1.TauCluster)
+				if !ok || cluster.Name != tauv1alpha1.TauClusterSingletonName {
+					return nil
+				}
+				var workspaces tauv1alpha1.TauWorkspaceList
+				if err := r.List(ctx, &workspaces, client.InNamespace(systemNamespace(r.SystemNamespace))); err != nil {
+					return nil
+				}
+				requests := make([]reconcile.Request, 0, len(workspaces.Items))
+				for i := range workspaces.Items {
+					requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&workspaces.Items[i])})
+				}
+				return requests
+			}),
+			builder.WithPredicates(metricsOffloadChangePredicate()),
+		)
 	for _, object := range workspaceWatchObjects(teamAPIAvailable) {
 		controller = controller.Watches(object, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 			team, ok := obj.(*tauv1alpha1.TauTeam)
