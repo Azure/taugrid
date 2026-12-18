@@ -16,12 +16,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/cli/internal/repository"
 	"github.com/Azure/taugrid/core/fileutil"
 )
 
 const AssignmentSchema = "tau.workspace.assignment.v1"
 
-var ErrAssignmentNotFound = errors.New("Tau workspace assignment not found")
+var (
+	ErrAssignmentNotFound        = errors.New("Tau workspace assignment not found")
+	ErrAssignmentScopeIneligible = errors.New("Tau workspace assignment scope is ineligible")
+)
 
 type AssignmentScope struct {
 	RepositoryRoot     string
@@ -266,4 +270,112 @@ func AssignmentDiscovery(configDir string, scope AssignmentScope) (Discovery, As
 		Descriptor:         assignment.Descriptor,
 		Digest:             digest,
 	}, assignment, path, nil
+}
+
+func AssignmentDiscoveryForBoundary(
+	configDir string,
+	boundary repository.Boundary,
+) (Discovery, Assignment, AssignmentScope, string, error) {
+	return AssignmentDiscoveryForBoundaryPath(configDir, boundary, "")
+}
+
+func AssignmentDiscoveryForBoundaryPath(
+	configDir string,
+	boundary repository.Boundary,
+	targetPath string,
+) (Discovery, Assignment, AssignmentScope, string, error) {
+	containmentTarget, err := resolveContainmentTarget(boundary, targetPath)
+	if err != nil {
+		return Discovery{}, Assignment{}, AssignmentScope{}, "", err
+	}
+	scope := AssignmentScope{
+		RepositoryRoot:     boundary.LexicalRoot,
+		RealRepositoryRoot: boundary.Root,
+		ProjectRoot:        boundary.LexicalRoot,
+		RealProjectRoot:    boundary.Root,
+	}
+	if !boundary.Git {
+		absoluteRoot, realRoot, rootInfo, rootErr := repository.ExistingPath(boundary.LexicalRoot)
+		if rootErr != nil {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"resolve Tau assignment root %s: %w",
+				boundary.LexicalRoot,
+				rootErr,
+			)
+		}
+		if !rootInfo.IsDir() {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"Tau assignment root %s is not a directory",
+				absoluteRoot,
+			)
+		}
+		scope = AssignmentScope{
+			RepositoryRoot:     absoluteRoot,
+			RealRepositoryRoot: realRoot,
+			ProjectRoot:        absoluteRoot,
+			RealProjectRoot:    realRoot,
+		}
+	}
+	checkScope := true
+	if !boundary.Git || strings.TrimSpace(targetPath) != "" {
+		contained, containErr := repository.PathContains(scope.RealRepositoryRoot, containmentTarget)
+		if containErr != nil {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"compare Tau assignment root %s to %s: %w",
+				scope.RealRepositoryRoot,
+				containmentTarget,
+				containErr,
+			)
+		}
+		checkScope = contained
+	}
+	var (
+		path      string
+		assignErr error = ErrAssignmentNotFound
+	)
+	if checkScope {
+		var discovery Discovery
+		var assignment Assignment
+		discovery, assignment, path, assignErr = AssignmentDiscovery(configDir, scope)
+		if assignErr == nil || !errors.Is(assignErr, ErrAssignmentNotFound) {
+			return discovery, assignment, scope, path, assignErr
+		}
+	}
+	lexicalParent, realParent, ok, parentErr := nonGitDescriptorDirParent(boundary, containmentTarget)
+	if parentErr != nil {
+		return Discovery{}, Assignment{}, AssignmentScope{}, "", parentErr
+	}
+	if !ok {
+		if !checkScope {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
+		}
+		return Discovery{}, Assignment{}, scope, path, assignErr
+	}
+	parentScope := AssignmentScope{
+		RepositoryRoot:     lexicalParent,
+		RealRepositoryRoot: realParent,
+		ProjectRoot:        lexicalParent,
+		RealProjectRoot:    realParent,
+	}
+	parentDiscovery, parentAssignment, parentPath, parentAssignErr := AssignmentDiscovery(configDir, parentScope)
+	if parentAssignErr != nil {
+		if errors.Is(parentAssignErr, ErrAssignmentNotFound) {
+			if !checkScope {
+				return Discovery{}, Assignment{}, AssignmentScope{}, "", ineligibleAssignmentScopeError(boundary)
+			}
+			return Discovery{}, Assignment{}, scope, path, assignErr
+		}
+		return Discovery{}, Assignment{}, parentScope, parentPath, parentAssignErr
+	}
+	return parentDiscovery, parentAssignment, parentScope, parentPath, nil
+}
+
+func ineligibleAssignmentScopeError(boundary repository.Boundary) error {
+	return fmt.Errorf(
+		"%w: %w: %s resolves to %s",
+		ErrAssignmentNotFound,
+		ErrAssignmentScopeIneligible,
+		boundary.LexicalRoot,
+		boundary.Root,
+	)
 }
