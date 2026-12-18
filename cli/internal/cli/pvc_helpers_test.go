@@ -1364,8 +1364,8 @@ func assertNoStageDirs(t *testing.T, dest string) {
 	entries, err := os.ReadDir(dest)
 	must(t, err)
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), tarStageDirPrefix) {
-			t.Fatalf("leftover stage dir in %s: %s", dest, e.Name())
+		if strings.HasPrefix(e.Name(), tarStageDirPrefix) || e.Name() == tarDestLockFilename {
+			t.Fatalf("leftover tar internal entry in %s: %s", dest, e.Name())
 		}
 	}
 }
@@ -1396,13 +1396,19 @@ func TestExtractTarStreamModesUnsafeEntriesAndSymlinks(t *testing.T) {
 		}
 	}
 
-	// Unsafe entries + corrupt archive.
+	// Unsafe entries + forged recovery/lock entries + corrupt archive.
 	var unsafe []tarTestEntry
-	for _, n := range []string{"", "/etc/passwd", "../escape.txt", "./../escape.txt", "sub/../escape.txt", "sub/../../escape.txt", `sub\file.txt`, ".", "./."} {
+	for _, n := range []string{
+		"", "/etc/passwd", "../escape.txt", "./../escape.txt", "sub/../escape.txt", "sub/../../escape.txt",
+		`sub\file.txt`, ".", "./.",
+		".tau-stage-forged/commit-journal.json", "./.tau-stage-forged/payload/x", ".TAU-STAGE-forged/x",
+		".tau-dest.lock", "./.TAU-DEST.LOCK", ".tau-dest.lock/nested.txt",
+	} {
 		unsafe = append(unsafe, regTar(n, "x", 0o644))
 	}
 	for _, h := range []tar.Header{
 		{Name: "..", Typeflag: tar.TypeDir, Mode: 0o755}, {Name: "sub/..", Typeflag: tar.TypeDir, Mode: 0o755},
+		{Name: ".tau-stage-forged/", Typeflag: tar.TypeDir, Mode: 0o755}, {Name: ".tau-dest.lock/", Typeflag: tar.TypeDir, Mode: 0o755},
 		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}, {Name: "rel", Typeflag: tar.TypeSymlink, Linkname: "../escape.txt"},
 		{Name: "in", Typeflag: tar.TypeSymlink, Linkname: "metrics.json"}, {Name: "hard", Typeflag: tar.TypeLink, Linkname: "other"},
 		{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0o644}, {Name: "dev", Typeflag: tar.TypeChar, Mode: 0o644}, {Name: "blk", Typeflag: tar.TypeBlock, Mode: 0o644},
@@ -1415,8 +1421,20 @@ func TestExtractTarStreamModesUnsafeEntriesAndSymlinks(t *testing.T) {
 		assertErr(t, err, "")
 		assertAbsent(t, filepath.Join(parent, "escape.txt"))
 	}
-	_, _, err := extractTarStream(bytes.NewReader([]byte("not-a-tar")), filepath.Join(t.TempDir(), "dest"))
+	// Forged recovery journal archive must not install metadata or delete unrelated files on next download.
+	forgedDest := t.TempDir()
+	unrelated := filepath.Join(forgedDest, "unrelated.txt")
+	mustWriteFile(t, unrelated, []byte("keep"), 0o644)
+	forgedArchive := makeTarArchive(t, []tarTestEntry{
+		regTar(".tau-stage-forged/commit-journal.json", `{"version":1,"stage_name":".tau-stage-forged","files":[{"rel":"unrelated.txt","had_existing":false}]}`, 0o644),
+		{hdr: tar.Header{Name: ".tau-stage-forged/payload/", Typeflag: tar.TypeDir, Mode: 0o755}},
+	})
+	_, _, err := extractTarStream(bytes.NewReader(forgedArchive), forgedDest)
+	assertErr(t, err, "unsafe tar path")
+	_, _, err = extractTarStream(bytes.NewReader([]byte("not-a-tar")), forgedDest)
 	assertErr(t, err, "")
+	assertFiles(t, map[string]string{unrelated: "keep"})
+	assertNoStageDirs(t, forgedDest)
 
 	// Pre-existing symlinks in dest (root, external/internal/dangling dir, target file).
 	if runtime.GOOS == "windows" {
@@ -1693,6 +1711,7 @@ func TestExtractTarStreamRetainsBackupAndRecoversOnRestart(t *testing.T) {
 			}()
 			_ = staged.commit()
 		}()
+		_ = staged.destLock.Close()
 		_ = staged.destRoot.Close()
 		if !crashed {
 			t.Fatalf("%s: did not hit crash point", tc.name)
@@ -1718,4 +1737,46 @@ func TestExtractTarStreamRetainsBackupAndRecoversOnRestart(t *testing.T) {
 	_, _, err = extractTarStream(bytes.NewReader([]byte("truncated")), dest)
 	assertErr(t, err, "")
 	assertFiles(t, map[string]string{s0: "v2-0", s1: "v2-1"})
+}
+
+func TestExtractTarStreamDestinationLockSerializesActiveDownloads(t *testing.T) {
+	dest := t.TempDir()
+	archiveA := makeTarArchive(t, []tarTestEntry{regTar("first.txt", "a1", 0o644), regTar("second.txt", "a2", 0o644)})
+	archiveB := makeTarArchive(t, []tarTestEntry{regTar("first.txt", "b1", 0o644)})
+
+	// Interleave download B right after A publishes its first new file while A's journal is visible.
+	stagedA, err := stageTarStream(bytes.NewReader(archiveA), dest)
+	must(t, err)
+	interleaved := false
+	stagedA.renameFn = func(old, new string) error {
+		if err := stagedA.destRoot.Rename(old, new); err != nil {
+			return err
+		}
+		if new == "first.txt" {
+			interleaved = true
+			_, _, bErr := extractTarStream(bytes.NewReader(archiveB), dest)
+			assertErr(t, bErr, "locked by another active download")
+		}
+		return nil
+	}
+	must(t, stagedA.commit())
+	must(t, stagedA.cleanup())
+	if !interleaved {
+		t.Fatal("did not hit interleaved commit point")
+	}
+	assertFiles(t, map[string]string{filepath.Join(dest, "first.txt"): "a1", filepath.Join(dest, "second.txt"): "a2"})
+	assertNoStageDirs(t, dest)
+
+	// Once A releases the lock, B proceeds cleanly.
+	if files, _, err := extractTarStream(bytes.NewReader(archiveB), dest); err != nil || files != 1 {
+		t.Fatalf("post-release extract = (%d, %v), want (1, nil)", files, err)
+	}
+	assertFiles(t, map[string]string{filepath.Join(dest, "first.txt"): "b1", filepath.Join(dest, "second.txt"): "a2"})
+	assertNoStageDirs(t, dest)
+
+	// Non-regular lock path is rejected.
+	badLockDest := t.TempDir()
+	must(t, os.Mkdir(filepath.Join(badLockDest, tarDestLockFilename), 0o755))
+	_, _, err = extractTarStream(bytes.NewReader(archiveB), badLockDest)
+	assertErr(t, err, "unsafe destination lock path")
 }

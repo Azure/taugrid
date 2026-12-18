@@ -53,6 +53,7 @@ const (
 	pvcHelperListFailedMarker          = "TAU_PVC_LIST_FAILED"
 	pvcHelperListSettleDelay           = 12 * time.Second
 	tarStageDirPrefix                  = ".tau-stage-"
+	tarDestLockFilename                = ".tau-dest.lock"
 	tarCommitJournalFilename           = "commit-journal.json"
 	tarCommitJournalVersion            = 1
 )
@@ -788,6 +789,7 @@ type stagedTarDownload struct {
 	destExisted   bool
 	stageName     string
 	destRoot      *os.Root
+	destLock      *os.File
 	dirs          []string
 	filePaths     []string
 	files         int
@@ -822,6 +824,11 @@ type tarCommitJournalFile struct {
 	HadExisting bool   `json:"had_existing"`
 }
 
+func isReservedTarDestTopLevel(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, tarStageDirPrefix) || lower == tarDestLockFilename
+}
+
 func isSafeJournalRelPath(p, stageName string) bool {
 	if p == "" || p == "." || !filepath.IsLocal(p) || filepath.Clean(p) != p {
 		return false
@@ -830,7 +837,84 @@ func isSafeJournalRelPath(p, stageName string) bool {
 	if idx := strings.IndexRune(p, os.PathSeparator); idx >= 0 {
 		first = p[:idx]
 	}
-	return first != stageName
+	return first != stageName && !isReservedTarDestTopLevel(first)
+}
+
+func acquireTarDestLock(destRoot *os.Root, cleanDest string) (*os.File, error) {
+	lockPath := filepath.Join(cleanDest, tarDestLockFilename)
+	for range 8 {
+		if fi, err := destRoot.Lstat(tarDestLockFilename); err == nil {
+			if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("unsafe destination lock path %s", lockPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat destination lock %s: %w", lockPath, err)
+		}
+
+		f, err := destRoot.OpenFile(tarDestLockFilename, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("open destination lock %s: %w", lockPath, err)
+		}
+
+		if err := tryTarDestFileLock(f); err != nil {
+			_ = f.Close()
+			if isTarDestLockBusy(err) {
+				return nil, fmt.Errorf("destination %s is locked by another active download", cleanDest)
+			}
+			return nil, fmt.Errorf("lock destination %s: %w", cleanDest, err)
+		}
+
+		ffi, fErr := f.Stat()
+		lfi, lErr := destRoot.Lstat(tarDestLockFilename)
+		if fErr != nil || lErr != nil || !ffi.Mode().IsRegular() || !lfi.Mode().IsRegular() {
+			_ = releaseTarDestFileLock(f)
+			_ = f.Close()
+			if errors.Is(lErr, os.ErrNotExist) {
+				continue
+			}
+			if lErr == nil && !lfi.Mode().IsRegular() {
+				return nil, fmt.Errorf("unsafe destination lock path %s", lockPath)
+			}
+			if fErr != nil {
+				return nil, fmt.Errorf("stat destination lock %s: %w", lockPath, fErr)
+			}
+			if lErr != nil {
+				return nil, fmt.Errorf("stat destination lock %s: %w", lockPath, lErr)
+			}
+			return nil, fmt.Errorf("unsafe destination lock path %s", lockPath)
+		}
+		if !os.SameFile(ffi, lfi) {
+			_ = releaseTarDestFileLock(f)
+			_ = f.Close()
+			continue
+		}
+		return f, nil
+	}
+	return nil, fmt.Errorf("destination %s is locked by another active download", cleanDest)
+}
+
+func (s *stagedTarDownload) releaseDestLock() error {
+	if s.destLock == nil {
+		return nil
+	}
+	f := s.destLock
+	s.destLock = nil
+	var errs []error
+	if runtime.GOOS != "windows" && s.destRoot != nil {
+		if err := s.destRoot.Remove(tarDestLockFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if err := releaseTarDestFileLock(f); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	if runtime.GOOS == "windows" && s.destRoot != nil {
+		_ = s.destRoot.Remove(tarDestLockFilename)
+	}
+	return errors.Join(errs...)
 }
 
 func syncDirInRoot(root *os.Root, rel string) {
@@ -1311,10 +1395,15 @@ func (s *stagedTarDownload) cleanup() error {
 				}
 			}
 		}
+		if err := s.releaseDestLock(); err != nil {
+			errs = append(errs, err)
+		}
 		if err := s.destRoot.Close(); err != nil {
 			errs = append(errs, err)
 		}
 		s.destRoot = nil
+	} else if err := s.releaseDestLock(); err != nil {
+		errs = append(errs, err)
 	}
 	if !s.destExisted && !s.retainBackups && s.cleanDest != "" {
 		_ = os.Remove(s.cleanDest)
@@ -1400,6 +1489,11 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 		return nil, err
 	}
 	s.destRoot = destRoot
+	destLock, err := acquireTarDestLock(destRoot, cleanDest)
+	if err != nil {
+		return nil, err
+	}
+	s.destLock = destLock
 	if err := recoverInterruptedTarCommits(destRoot, cleanDest); err != nil {
 		return nil, err
 	}
@@ -1458,7 +1552,7 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 			return nil, fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
 		}
 		parts := strings.Split(rel, "/")
-		if parts[0] == s.stageName {
+		if isReservedTarDestTopLevel(parts[0]) {
 			return nil, fmt.Errorf("unsafe tar path %q", hdr.Name)
 		}
 		cur := ""
