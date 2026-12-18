@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/queueresolve"
@@ -262,6 +264,8 @@ type renderedQueueContract struct {
 	QueueName       string
 	GPUClass        string
 	GPUCount        int
+	CPURequest      bool
+	CPUPodSets      []queueresolve.CPUPodSet
 	GPUResourceName string
 	NodeSelector    map[string]string
 	PodTolerations  [][]kueueapi.Toleration
@@ -290,6 +294,24 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 	if len(contract.NodeSelector) > 0 {
 		nodeSelector = contract.NodeSelector
 	}
+	cpuPodSets := contract.CPUPodSets
+	if len(opts.NodeSelector) > 0 && len(cpuPodSets) > 0 {
+		anyPodSelector := false
+		for _, ps := range cpuPodSets {
+			if len(ps.NodeSelector) > 0 {
+				anyPodSelector = true
+				break
+			}
+		}
+		if !anyPodSelector {
+			updated := make([]queueresolve.CPUPodSet, len(cpuPodSets))
+			for i, ps := range cpuPodSets {
+				ps.NodeSelector = opts.NodeSelector
+				updated[i] = ps
+			}
+			cpuPodSets = updated
+		}
+	}
 	gpuResourceName := opts.GPUResourceName
 	if contract.GPUResourceName != "" {
 		gpuResourceName = contract.GPUResourceName
@@ -308,6 +330,8 @@ func inspectRenderedQueue(ctx context.Context, r kubeRawRunner, namespace string
 		NodeSelector:            nodeSelector,
 		PodTolerations:          contract.PodTolerations,
 		GPUCount:                contract.GPUCount,
+		CPURequest:              contract.CPURequest,
+		CPUPodSets:              cpuPodSets,
 		GPUResourceName:         gpuResourceName,
 		TopologyRequest:         contract.TopologyRequest,
 		TopologyName:            policy.TopologyName,
@@ -350,14 +374,24 @@ func prepareGeneratedQueueTopology(
 	return rendered, nil
 }
 
+type renderedPodConstraints struct {
+	gpuTopologyRequest bool
+	gpuSelectors       []map[string]string
+	gpuTolerations     [][]kueueapi.Toleration
+	cpuPodSets         []queueresolve.CPUPodSet
+}
+
 func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(manifest))
 	var out renderedQueueContract
+	var gpuSelectors []map[string]string
+	var gpuTolerations [][]kueueapi.Toleration
+	var gpuTopologyRequest bool
 	for {
 		var obj map[string]any
 		err := dec.Decode(&obj)
 		if errors.Is(err, io.EOF) {
-			return out, nil
+			break
 		}
 		if err != nil {
 			return renderedQueueContract{}, fmt.Errorf("parse rendered manifest for queue validation: %w", err)
@@ -365,9 +399,14 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 		if len(obj) == 0 {
 			continue
 		}
-		if renderedGPUObjectsRequestTopology(obj) {
-			out.TopologyRequest = true
+		var docPods renderedPodConstraints
+		collectRenderedPodConstraints(obj, &docPods)
+		if docPods.gpuTopologyRequest {
+			gpuTopologyRequest = true
 		}
+		gpuSelectors = append(gpuSelectors, docPods.gpuSelectors...)
+		gpuTolerations = append(gpuTolerations, docPods.gpuTolerations...)
+
 		resourceNames := map[string]struct{}{}
 		collectRenderedGPUResourceNames(obj, resourceNames)
 		for resourceName := range resourceNames {
@@ -376,15 +415,6 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 			}
 			out.GPUResourceName = resourceName
 		}
-		var selectors []map[string]string
-		collectRenderedGPUNodeSelectors(obj, &selectors)
-		for _, selector := range selectors {
-			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
-			if err != nil {
-				return renderedQueueContract{}, fmt.Errorf("rendered GPU pod selectors: %w", err)
-			}
-		}
-		collectRenderedGPUTolerations(obj, &out.PodTolerations)
 
 		meta, _ := obj["metadata"].(map[string]any)
 		labels, _ := meta["labels"].(map[string]any)
@@ -400,40 +430,98 @@ func renderedQueueContractFromManifest(manifest []byte) (renderedQueueContract, 
 		}
 		if kind, _ := obj["kind"].(string); kind == "RayJob" {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedRayJobGPUCount(obj))
+			out.CPUPodSets = append(out.CPUPodSets, collectRenderedRayJobCPUPodSets(obj)...)
 		} else if kind == "Job" {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedJobGPUCount(obj))
+			out.CPUPodSets = append(out.CPUPodSets, collectRenderedJobCPUPodSets(obj)...)
 		} else {
 			out.GPUCount = maxInt(out.GPUCount, collectRenderedGPUCount(obj))
+			out.CPUPodSets = append(out.CPUPodSets, docPods.cpuPodSets...)
 		}
 	}
+	out.CPURequest = len(out.CPUPodSets) > 0
+	if out.GPUCount > 0 {
+		out.TopologyRequest = gpuTopologyRequest
+		for _, selector := range gpuSelectors {
+			var err error
+			out.NodeSelector, err = mergeNodeSelectors(out.NodeSelector, selector)
+			if err != nil {
+				return renderedQueueContract{}, fmt.Errorf("rendered GPU pod selectors: %w", err)
+			}
+		}
+		out.PodTolerations = gpuTolerations
+	} else if out.CPURequest {
+		for _, ps := range out.CPUPodSets {
+			if ps.TopologyRequest {
+				out.TopologyRequest = true
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
-func renderedGPUObjectsRequestTopology(value any) bool {
+func collectRenderedPodConstraints(value any, out *renderedPodConstraints) {
 	switch typed := value.(type) {
 	case map[string]any:
-		if renderedPodTemplateRequestsTopology(typed) {
-			return true
+		if spec, ok := typed["spec"].(map[string]any); ok {
+			if collectRenderedDirectPodGPUCount(spec) > 0 {
+				if renderedMetadataRequestsTopology(typed) {
+					out.gpuTopologyRequest = true
+				}
+				if selector := renderedNodeSelector(spec["nodeSelector"]); len(selector) > 0 {
+					out.gpuSelectors = append(out.gpuSelectors, selector)
+				}
+				out.gpuTolerations = append(out.gpuTolerations, renderedTolerations(spec["tolerations"]))
+			}
+			if podSet, ok := renderedCPUPodSet(typed, 1); ok {
+				out.cpuPodSets = append(out.cpuPodSets, podSet)
+			}
 		}
 		for _, child := range typed {
-			if renderedGPUObjectsRequestTopology(child) {
-				return true
-			}
+			collectRenderedPodConstraints(child, out)
 		}
 	case []any:
 		for _, child := range typed {
-			if renderedGPUObjectsRequestTopology(child) {
-				return true
-			}
+			collectRenderedPodConstraints(child, out)
 		}
 	}
-	return false
 }
 
-func renderedPodTemplateRequestsTopology(value map[string]any) bool {
-	spec, ok := value["spec"].(map[string]any)
-	if !ok || collectRenderedDirectPodGPUCount(spec) == 0 {
-		return false
+func renderedCPUPodSet(template map[string]any, replicas int) (queueresolve.CPUPodSet, bool) {
+	return renderedCPUPodSetWithEmpty(template, replicas, false)
+}
+
+func renderedCPUPodSetWithEmpty(template map[string]any, replicas int, allowEmptyRequests bool) (queueresolve.CPUPodSet, bool) {
+	spec, ok := template["spec"].(map[string]any)
+	if !ok {
+		return queueresolve.CPUPodSet{}, false
 	}
+	if replicas <= 0 {
+		replicas = 1
+	}
+	requests := collectRenderedDirectPodRequests(spec)
+	if len(requests) == 0 {
+		if !allowEmptyRequests || len(renderedContainerList(spec["containers"])) == 0 {
+			return queueresolve.CPUPodSet{}, false
+		}
+		requests = nil
+	}
+	if replicas > 1 {
+		for name, q := range requests {
+			requests[name] = scaleResourceQuantity(q, replicas)
+		}
+	}
+	return queueresolve.CPUPodSet{
+		Requests:        requests,
+		PodCount:        replicas,
+		NodeSelector:    renderedNodeSelector(spec["nodeSelector"]),
+		Tolerations:     renderedTolerations(spec["tolerations"]),
+		TopologyRequest: renderedMetadataRequestsTopology(template),
+	}, true
+}
+
+func renderedMetadataRequestsTopology(value map[string]any) bool {
 	metadata, _ := value["metadata"].(map[string]any)
 	annotations, _ := metadata["annotations"].(map[string]any)
 	for _, key := range []string{
@@ -446,6 +534,204 @@ func renderedPodTemplateRequestsTopology(value map[string]any) bool {
 		}
 	}
 	return false
+}
+
+func collectRenderedDirectPodRequests(spec map[string]any) map[string]resource.Quantity {
+	totals := map[string]resource.Quantity{}
+	for _, container := range renderedContainerList(spec["containers"]) {
+		for name, q := range renderedContainerResourceRequests(container) {
+			addResourceQuantity(totals, name, q)
+		}
+	}
+	sidecarTotals := map[string]resource.Quantity{}
+	maxInits := map[string]resource.Quantity{}
+	for _, container := range renderedContainerList(spec["initContainers"]) {
+		reqs := renderedContainerResourceRequests(container)
+		if len(reqs) == 0 {
+			continue
+		}
+		if renderedString(container, "restartPolicy") == "Always" {
+			for name, q := range reqs {
+				addResourceQuantity(sidecarTotals, name, q)
+				addResourceQuantity(totals, name, q)
+				sidecar := sidecarTotals[name]
+				if sidecar.Cmp(maxInits[name]) > 0 {
+					maxInits[name] = sidecar.DeepCopy()
+				}
+			}
+			continue
+		}
+		for name, q := range reqs {
+			candidate := sidecarTotals[name].DeepCopy()
+			candidate.Add(q)
+			if candidate.Cmp(maxInits[name]) > 0 {
+				maxInits[name] = candidate
+			}
+		}
+	}
+	for name, q := range maxInits {
+		if q.Cmp(totals[name]) > 0 {
+			totals[name] = q.DeepCopy()
+		}
+	}
+	return totals
+}
+
+func addResourceQuantity(dst map[string]resource.Quantity, name string, q resource.Quantity) {
+	if q.Sign() <= 0 {
+		return
+	}
+	if cur, ok := dst[name]; ok {
+		cur.Add(q)
+		dst[name] = cur
+		return
+	}
+	dst[name] = q.DeepCopy()
+}
+
+func renderedContainerList(value any) []map[string]any {
+	items, _ := value.([]any)
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if container, ok := item.(map[string]any); ok {
+			out = append(out, container)
+		}
+	}
+	return out
+}
+
+func renderedContainerResourceRequests(container map[string]any) map[string]resource.Quantity {
+	resources, _ := container["resources"].(map[string]any)
+	if len(resources) == 0 {
+		return nil
+	}
+	requests, _ := resources["requests"].(map[string]any)
+	limits, _ := resources["limits"].(map[string]any)
+	out := map[string]resource.Quantity{}
+	seenRequest := map[string]bool{}
+	for name, raw := range requests {
+		if isRenderedGPUResource(name) {
+			continue
+		}
+		if q, parsed := renderedResourceQuantity(raw); parsed {
+			seenRequest[name] = true
+			if q.Sign() > 0 {
+				out[name] = q
+			}
+		}
+	}
+	for name, raw := range limits {
+		if seenRequest[name] || isRenderedGPUResource(name) {
+			continue
+		}
+		if q, parsed := renderedResourceQuantity(raw); parsed && q.Sign() > 0 {
+			out[name] = q
+		}
+	}
+	return out
+}
+
+func renderedResourceQuantity(value any) (resource.Quantity, bool) {
+	if value == nil {
+		return resource.Quantity{}, false
+	}
+	var raw string
+	switch typed := value.(type) {
+	case string:
+		raw = strings.TrimSpace(typed)
+	case int:
+		raw = strconv.Itoa(typed)
+	case int64:
+		raw = strconv.FormatInt(typed, 10)
+	case uint64:
+		raw = strconv.FormatUint(typed, 10)
+	case float64:
+		raw = strconv.FormatFloat(typed, 'f', -1, 64)
+	default:
+		raw = strings.TrimSpace(fmt.Sprint(value))
+	}
+	if raw == "" {
+		return resource.Quantity{}, false
+	}
+	parsed, err := resource.ParseQuantity(raw)
+	if err != nil {
+		return resource.Quantity{}, false
+	}
+	return parsed, true
+}
+
+func renderedNodeSelector(value any) map[string]string {
+	rawSelector, ok := value.(map[string]any)
+	if !ok || len(rawSelector) == 0 {
+		return nil
+	}
+	selector := make(map[string]string, len(rawSelector))
+	for key, val := range rawSelector {
+		selector[key] = fmt.Sprint(val)
+	}
+	return selector
+}
+
+func collectRenderedJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSet {
+	spec, _ := obj["spec"].(map[string]any)
+	template, _ := spec["template"].(map[string]any)
+	parallelism := intFromYAMLScalar(spec["parallelism"])
+	if parallelism <= 0 {
+		parallelism = 1
+	}
+	podSet, ok := renderedCPUPodSet(template, parallelism)
+	if !ok {
+		return nil
+	}
+	return []queueresolve.CPUPodSet{podSet}
+}
+
+func collectRenderedRayJobCPUPodSets(obj map[string]any) []queueresolve.CPUPodSet {
+	spec, _ := obj["spec"].(map[string]any)
+	cluster, _ := spec["rayClusterSpec"].(map[string]any)
+	var out []queueresolve.CPUPodSet
+	hasRequests := false
+	appendTemplate := func(template map[string]any, replicas int) {
+		if podSet, ok := renderedCPUPodSetWithEmpty(template, replicas, true); ok {
+			if len(podSet.Requests) > 0 {
+				hasRequests = true
+			}
+			out = append(out, podSet)
+		}
+	}
+	if head, ok := cluster["headGroupSpec"].(map[string]any); ok {
+		if template, ok := head["template"].(map[string]any); ok {
+			appendTemplate(template, 1)
+		}
+	}
+	if groups, ok := cluster["workerGroupSpecs"].([]any); ok {
+		for _, raw := range groups {
+			group, _ := raw.(map[string]any)
+			replicas := intFromYAMLScalar(group["replicas"])
+			if replicas <= 0 {
+				replicas = 1
+			}
+			if template, ok := group["template"].(map[string]any); ok {
+				appendTemplate(template, replicas)
+			}
+		}
+	}
+	if submitter, ok := spec["submitterPodTemplate"].(map[string]any); ok {
+		appendTemplate(submitter, 1)
+	}
+	if !hasRequests {
+		return nil
+	}
+	return out
+}
+
+func scaleResourceQuantity(q resource.Quantity, factor int) resource.Quantity {
+	if factor <= 1 || q.Sign() <= 0 {
+		return q.DeepCopy()
+	}
+	scaled := q.DeepCopy()
+	scaled.Mul(int64(factor))
+	return scaled
 }
 
 func collectRenderedDirectPodGPUCount(spec map[string]any) int {
@@ -518,42 +804,6 @@ func collectRenderedGPUResourceNames(v any, names map[string]struct{}) {
 	case []any:
 		for _, child := range x {
 			collectRenderedGPUResourceNames(child, names)
-		}
-	}
-}
-
-func collectRenderedGPUNodeSelectors(v any, selectors *[]map[string]string) {
-	switch x := v.(type) {
-	case map[string]any:
-		if rawSelector, ok := x["nodeSelector"].(map[string]any); ok && collectRenderedGPUCount(x) > 0 {
-			selector := make(map[string]string, len(rawSelector))
-			for key, value := range rawSelector {
-				selector[key] = fmt.Sprint(value)
-			}
-			*selectors = append(*selectors, selector)
-		}
-		for _, child := range x {
-			collectRenderedGPUNodeSelectors(child, selectors)
-		}
-	case []any:
-		for _, child := range x {
-			collectRenderedGPUNodeSelectors(child, selectors)
-		}
-	}
-}
-
-func collectRenderedGPUTolerations(value any, podTolerations *[][]kueueapi.Toleration) {
-	switch typed := value.(type) {
-	case map[string]any:
-		if spec, ok := typed["spec"].(map[string]any); ok && collectRenderedDirectPodGPUCount(spec) > 0 {
-			*podTolerations = append(*podTolerations, renderedTolerations(spec["tolerations"]))
-		}
-		for _, child := range typed {
-			collectRenderedGPUTolerations(child, podTolerations)
-		}
-	case []any:
-		for _, child := range typed {
-			collectRenderedGPUTolerations(child, podTolerations)
 		}
 	}
 }

@@ -46,13 +46,25 @@ func (q *Quantity) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (q Quantity) Int64() int64 {
+func (q Quantity) IsSet() bool {
+	return strings.TrimSpace(q.raw) != ""
+}
+
+func (q Quantity) Parse() (resource.Quantity, bool) {
 	v := strings.TrimSpace(q.raw)
 	if v == "" {
-		return 0
+		return resource.Quantity{}, false
 	}
 	parsed, err := resource.ParseQuantity(v)
 	if err != nil {
+		return resource.Quantity{}, false
+	}
+	return parsed, true
+}
+
+func (q Quantity) Int64() int64 {
+	parsed, ok := q.Parse()
+	if !ok {
 		return 0
 	}
 	return parsed.Value()
