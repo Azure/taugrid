@@ -422,7 +422,13 @@ default `Standard_NC24ads_A100_v4` has one. Terraform then:
    privileged containers outside system namespaces, such as the Azure Policy
    built-in for AKS, must exclude `local-csi-driver`. The node DaemonSet runs
    only on the GPU pool and never on AKS Flex nodes. The driver stripes each
-   node's NVMe disks into one LVM volume group.
+   node's NVMe disks into one LVM volume group. Each volume create or delete
+   runs LVM commands in the driver container, so the provisioner sends at
+   most 10 at a time and the driver's memory limit is 2Gi. With the chart's
+   defaults of 100 and 600Mi, a burst of about 85 deletes on a node holding
+   hundreds of deleted volumes that were still being wiped made the driver
+   OOM on every restart, and the volumes were never deleted
+   ([Azure/local-csi-driver#755](https://github.com/Azure/local-csi-driver/issues/755)).
 3. Creates the StorageClass `local` with `WaitForFirstConsumer`.
 
 Each GPU node then publishes a `CSIStorageCapacity` object for `local`, which
