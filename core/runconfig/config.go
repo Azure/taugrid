@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"regexp"
@@ -739,11 +740,30 @@ func (s *Source) ValidatePushTargetAgainst(role, targetImage string) error {
 
 func normalizedPushTargetRepo(named reference.Named) string {
 	domain := strings.ToLower(reference.Domain(named))
-	if host, port, err := net.SplitHostPort(domain); err == nil && port == "443" {
-		if strings.Contains(host, ":") {
-			domain = "[" + host + "]"
-		} else {
-			domain = host
+	if domain != "" {
+		host, port := domain, ""
+		if h, p, err := net.SplitHostPort(domain); err == nil {
+			host, port = h, p
+		} else if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+			host = domain[1 : len(domain)-1]
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			host = addr.String()
+			switch {
+			case port != "" && port != "443":
+				domain = net.JoinHostPort(host, port)
+			case addr.Is6():
+				domain = "[" + host + "]"
+			default:
+				domain = host
+			}
+		} else if port == "443" {
+			if strings.Contains(host, ":") {
+				domain = "[" + host + "]"
+			} else {
+				domain = host
+			}
 		}
 	}
 	repoPath := reference.Path(named)

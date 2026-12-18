@@ -1472,6 +1472,12 @@ func TestRunSourceDirRejectsMetricsCollectorImageCollisionBeforePush(t *testing.
 			envImage:    "example.azurecr.io/taugrid/collector:v2.0.0",
 			sourceImage: "example.azurecr.io:443/taugrid/collector:v2.0.0",
 		},
+		{
+			name:        "ipv6 explicit 443 source matches expanded ipv6 env override collector image",
+			configImage: "example.azurecr.io/taugrid/collector:v0.9.0",
+			envImage:    "[2001:db8:0:0:0:0:0:1]/taugrid/collector:v2.0.0",
+			sourceImage: "[2001:db8::1]:443/taugrid/collector:v2.0.0",
+		},
 	}
 
 	for _, tt := range tests {

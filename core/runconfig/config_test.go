@@ -680,6 +680,42 @@ func TestSourceDirRejectsRuntimeImageCollision(t *testing.T) {
 			wantErr:      true,
 		},
 		{
+			name:         "ipv6 explicit 443 matches expanded ipv6 omitted port",
+			sourceImage:  "[2001:db8::1]:443/rl-app:dev",
+			runtimeImage: "[2001:db8:0:0:0:0:0:1]/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 expanded matches compressed on same non-default port",
+			sourceImage:  "[2001:db8:0:0:0:0:0:1]:5000/rl-app:dev",
+			runtimeImage: "[2001:db8::1]:5000/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 non-default port stays distinct from expanded ipv6 omitted port",
+			sourceImage:  "[2001:db8::1]:5000/rl-app:dev",
+			runtimeImage: "[2001:db8:0:0:0:0:0:1]/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "ipv6 distinct addresses stay distinct",
+			sourceImage:  "[2001:db8::1]/rl-app:dev",
+			runtimeImage: "[2001:db8::2]/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "ipv4-mapped ipv6 explicit 443 matches ipv4 omitted port",
+			sourceImage:  "[::ffff:c000:0201]:443/rl-app:dev",
+			runtimeImage: "192.0.2.1/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv4-mapped ipv6 expanded form matches ipv4 explicit 443",
+			sourceImage:  "[0:0:0:0:0:ffff:c000:0201]/rl-app:dev",
+			runtimeImage: "192.0.2.1:443/rl-app:dev",
+			wantErr:      true,
+		},
+		{
 			name:         "non-default port stays distinct from omitted port",
 			sourceImage:  "example.azurecr.io:5000/rl-app:dev",
 			runtimeImage: "example.azurecr.io/rl-app:dev",
@@ -771,6 +807,13 @@ func TestSourceDirRejectsMetricsCollectorImageCollision(t *testing.T) {
 			enabled:        true,
 			sourceImage:    "example.azurecr.io/collector:v1",
 			collectorImage: "example.azurecr.io:443/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "ipv6 explicit 443 on source matches expanded ipv6 on collector",
+			enabled:        true,
+			sourceImage:    "[2001:db8::1]:443/collector:v1",
+			collectorImage: "[2001:db8:0:0:0:0:0:1]/collector:v1",
 			wantErr:        true,
 		},
 		{
