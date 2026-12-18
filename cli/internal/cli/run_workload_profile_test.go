@@ -988,6 +988,82 @@ func TestRunSelectionAllowsRetainedWorkspaceQueueWithOriginalClusterQueue(t *tes
 	}
 }
 
+func TestRunSelectionRejectsObservedClusterQueueMismatchOnMatchingLocalQueueName(t *testing.T) {
+	for _, executionTarget := range []profile.ExecutionTarget{
+		profile.ExecutionTargetSingleCluster,
+		profile.ExecutionTargetMultiKueue,
+	} {
+		t.Run(string(executionTarget), func(t *testing.T) {
+			resolved := testRunResolvedProfile(executionTarget, 2, 4, 11)
+			resolved.Name = "azure.research.training.l"
+			resolved.Applicability.Namespaces = []string{"team-alpha"}
+			resolved.LocalQueues = []profile.ResolvedLocalQueue{{
+				Namespace: "team-alpha", Name: "jobqueue", ClusterQueue: "legacy-cq",
+			}}
+			workspace := readyWorkspace()
+			workspace.Metadata.Name = "training"
+			workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+			workspace.Spec.Queue = "jobqueue"
+			workspace.Spec.Target.Namespace = "team-alpha"
+			workspace.Status.Target.ResolvedNamespace = "team-alpha"
+			workspace.Status.Queue.LocalQueue = "tau-ws-training"
+			workspace.Status.Queue.ClusterQueue = "tau-ws-training"
+
+			driftedConn := workspaceconnection.ActiveConnection{
+				Workspace:     "training",
+				Namespace:     "team-alpha",
+				Queue:         "jobqueue",
+				ClusterQueue:  "drifted-cq",
+				QueueVerified: true,
+			}
+			options := defaultRunDispatchOptions()
+			options.engine = runconfig.EngineRayJob
+			options.profileName = resolved.Name
+			options.profileNameExplicit = true
+			options.team = "research"
+			options.lane = "training"
+			options, err := applyWorkspaceDefaultsWithConnection(options, workspace, "train", driftedConn)
+			if err != nil {
+				t.Fatalf("apply workspace defaults: %v", err)
+			}
+			if _, err := selectRunWorkloadProfile(
+				context.Background(),
+				options,
+				testRunProviderForResolved(t, 11, resolved),
+			); err == nil ||
+				!strings.Contains(err.Error(), `"drifted-cq"`) ||
+				!strings.Contains(err.Error(), `"legacy-cq"`) {
+				t.Fatalf("expected observed ClusterQueue mismatch rejection, got %v", err)
+			}
+
+			managedConn := driftedConn
+			managedConn.ClusterQueue = "tau-ws-training"
+			managedOptions := defaultRunDispatchOptions()
+			managedOptions.engine = runconfig.EngineRayJob
+			managedOptions.profileName = resolved.Name
+			managedOptions.profileNameExplicit = true
+			managedOptions.team = "research"
+			managedOptions.lane = "training"
+			managedOptions, err = applyWorkspaceDefaultsWithConnection(managedOptions, workspace, "train", managedConn)
+			if err != nil {
+				t.Fatalf("apply workspace defaults for managed exception: %v", err)
+			}
+			selected, err := selectRunWorkloadProfile(
+				context.Background(),
+				managedOptions,
+				testRunProviderForResolved(t, 11, resolved),
+			)
+			if err != nil {
+				t.Fatalf("managed ClusterQueue exception rejected: %v", err)
+			}
+			if selected.selectedWorkloadProfile == nil ||
+				selected.selectedWorkloadProfile.ClusterQueue != "tau-ws-training" {
+				t.Fatalf("managed workspace selection = %#v", selected)
+			}
+		})
+	}
+}
+
 func TestRunSelectionAllowsWorkspaceQueueThatPreservesMultiKueueClusterQueue(t *testing.T) {
 	resolved := testRunResolvedProfile(profile.ExecutionTargetMultiKueue, 2, 4, 11)
 	resolved.Name = "azure.research.training.l"
@@ -1422,4 +1498,417 @@ func TestAwaitHotVolumeCapacity(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "does not authorize team") {
 		t.Fatalf("resolution error = %v", err)
 	}
+}
+
+func testLargeMemoryResolvedProfile(teams, lanes []string, namespace string) profile.ResolvedWorkloadProfile {
+	resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, 11)
+	resolved.Name = "azure.research.large-memory.xl"
+	resolved.Applicability = profile.ProfileApplicability{
+		Namespaces: []string{namespace},
+		Teams:      teams,
+		Lanes:      lanes,
+	}
+	resolved.DefaultLocalQueue = "jobqueue"
+	resolved.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace:    namespace,
+		Name:         "jobqueue",
+		ClusterQueue: "gpu-cq",
+	}}
+	return resolved
+}
+
+func TestLiveExplicitProfileInfersWorkspaceTeamAndUnambiguousLane(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.sh"), []byte("#!/bin/sh\necho train\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(dir, "tau.yaml")
+	if err := os.WriteFile(config, []byte(`name: large-memory-run
+engine: job
+entrypoint: train.sh
+runtime:
+  image: busybox:1.36
+compute:
+  gpus: 1
+policy:
+  profile: azure.research.large-memory.xl
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+	originalFetcher, originalClient := fetchRunWorkspace, newClusterProfileClient
+	t.Cleanup(func() { fetchRunWorkspace, newClusterProfileClient = originalFetcher, originalClient })
+	fetchRunWorkspace = func(_ *cobra.Command, _, _, name string) (tauworkspace.Workspace, error) {
+		w := readyWorkspace()
+		w.Metadata.Name = name
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		w.Spec.Target.Namespace, w.Status.Target.ResolvedNamespace = "development", "development"
+		w.Spec.Queue, w.Status.Queue.LocalQueue, w.Status.Queue.ClusterQueue = "jobqueue", "jobqueue", "gpu-cq"
+		return w, nil
+	}
+	newClusterProfileClient = func(string) (dynamic.Interface, error) {
+		return readyClusterProfileClientForProfiles(t, 11, false, resolved), nil
+	}
+
+	cmd := newRunCmdWithConnectionFactory(func(*cobra.Command) runConnectionEnsurer {
+		return &fakeRunConnectionEnsurer{}
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--config", config, "--workspace", "development", "--dry-run=client"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("live run with workspace team and unambiguous profile lane failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	for _, want := range []string{
+		"namespace: development",
+		workloadmeta.AnnotationWorkloadProfileName + ": azure.research.large-memory.xl",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("render missing %q:\n%s", want, stdout.String())
+		}
+	}
+}
+
+func TestLiveExplicitProfileScopeInferenceAndFailClosedGuards(t *testing.T) {
+	originalClient := newClusterProfileClient
+	t.Cleanup(func() { newClusterProfileClient = originalClient })
+
+	tests := []struct {
+		name     string
+		teams    []string
+		lanes    []string
+		mutate   func(*unresolvedRunOptions)
+		wantTeam string
+		wantLane string
+		wantErr  string
+	}{
+		{
+			name:     "infers unambiguous single team and lane on live named profile",
+			teams:    []string{"research"},
+			lanes:    []string{"large-memory"},
+			wantTeam: "research",
+			wantLane: "large-memory",
+		},
+		{
+			name:  "inherits workspace team and infers unambiguous single lane",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.workspaceTeam = "research"
+			},
+			wantTeam: "research",
+			wantLane: "large-memory",
+		},
+		{
+			name:  "workspace team mismatch fails closed against single-team profile",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.workspaceTeam = "other"
+			},
+			wantErr: `does not authorize team "other"`,
+		},
+		{
+			name:  "workspace team conflict with explicit policy.team fails closed",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.workspaceTeam = "research"
+				o.team = "other"
+			},
+			wantErr: `policy.team "other" conflicts with TauWorkspace team "research"`,
+		},
+		{
+			name:    "multi-team profile still fails closed when team is omitted",
+			teams:   []string{"ml", "research"},
+			lanes:   []string{"large-memory"},
+			wantErr: `does not authorize team ""`,
+		},
+		{
+			name:  "multi-lane profile still fails closed when lane is omitted",
+			teams: []string{"research"},
+			lanes: []string{"large-memory", "training"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.workspaceTeam = "research"
+			},
+			wantErr: `does not authorize lane ""`,
+		},
+		{
+			name:  "explicit unauthorized team fails closed",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.team = "other"
+			},
+			wantErr: `does not authorize team "other"`,
+		},
+		{
+			name:  "explicit unauthorized lane fails closed",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.team = "research"
+				o.lane = "training"
+			},
+			wantErr: `does not authorize lane "training"`,
+		},
+		{
+			name:  "implicit selection without explicit profile name does not infer lane",
+			teams: []string{"research"},
+			lanes: []string{"large-memory"},
+			mutate: func(o *unresolvedRunOptions) {
+				o.profileName = ""
+				o.profileNameExplicit = false
+				o.workspaceTeam = "research"
+			},
+			wantErr: "no ready workload profile matches",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolved := testLargeMemoryResolvedProfile(tt.teams, tt.lanes, "development")
+			newClusterProfileClient = func(string) (dynamic.Interface, error) {
+				return readyClusterProfileClientForProfiles(t, 11, false, resolved), nil
+			}
+			o := defaultRunDispatchOptions()
+			o.engine = runconfig.EngineJob
+			o.namespace = "development"
+			o.profileName = resolved.Name
+			o.profileNameExplicit = true
+			o.explicitPolicyFields = map[string]bool{}
+			if tt.mutate != nil {
+				tt.mutate(&o)
+			}
+			got, err := resolveClusterRunWorkloadProfile(context.Background(), o)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("resolveClusterRunWorkloadProfile() error = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveClusterRunWorkloadProfile() error = %v", err)
+			}
+			if got.team != tt.wantTeam || got.lane != tt.wantLane {
+				t.Fatalf("inferred scope team=%q lane=%q, want team=%q lane=%q", got.team, got.lane, tt.wantTeam, tt.wantLane)
+			}
+			if got.selectedWorkloadProfile == nil || got.selectedWorkloadProfile.Selection.Profile.Name != resolved.Name {
+				t.Fatalf("selected profile = %#v, want %q", got.selectedWorkloadProfile, resolved.Name)
+			}
+		})
+	}
+}
+
+func TestSnapshotProfileStillRequiresExplicitTeamAndLaneScope(t *testing.T) {
+	dir := t.TempDir()
+	resolved := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+	snapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{resolved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := yaml.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotPath := filepath.Join(dir, "profiles.yaml")
+	if err := os.WriteFile(snapshotPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		team string
+		lane string
+		want string
+	}{
+		{name: "missing team", team: "", lane: "large-memory", want: "policy.team is required with policy.workload_profile_snapshot"},
+		{name: "missing lane", team: "research", lane: "", want: "policy.lane is required with policy.workload_profile_snapshot"},
+	} {
+		t.Run("resolveSnapshot/"+tc.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = runconfig.EngineJob
+			o.dryRun = "client"
+			o.namespace = "development"
+			o.profileName = resolved.Name
+			o.profileNameExplicit = true
+			o.team = tc.team
+			o.lane = tc.lane
+			o.workloadProfileSnapshot = snapshotPath
+			_, err := resolveSnapshotRunWorkloadProfile(context.Background(), o)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("resolveSnapshotRunWorkloadProfile() error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+
+	provider := testRunProviderForResolved(t, 11, resolved)
+	for _, tc := range []struct {
+		name string
+		team string
+		lane string
+		want string
+	}{
+		{name: "missing team", team: "", lane: "large-memory", want: `does not authorize team ""`},
+		{name: "missing lane", team: "research", lane: "", want: `does not authorize lane ""`},
+	} {
+		t.Run("selectSnapshot/"+tc.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine = runconfig.EngineJob
+			o.namespace = "development"
+			o.profileName = resolved.Name
+			o.profileNameExplicit = true
+			o.team = tc.team
+			o.lane = tc.lane
+			_, err := selectRunWorkloadProfile(context.Background(), o, provider)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("selectRunWorkloadProfile(snapshot) error = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutomaticRetryReinfersChangedNamedProfileSingletonScopeWithoutOverridingExplicitOrWorkspaceScope(t *testing.T) {
+	originalClient := newClusterProfileClient
+	t.Cleanup(func() { newClusterProfileClient = originalClient })
+
+	t.Run("reinfers sole allowed lane after profile lane changes", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"research"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedLaunch.team != "research" || resolvedLaunch.lane != "large-memory" || !resolvedLaunch.laneInferred || resolvedLaunch.teamInferred {
+			t.Fatalf("initial scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedLaunch.team, resolvedLaunch.teamInferred, resolvedLaunch.lane, resolvedLaunch.laneInferred)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		retryDispatch := resolvedLaunch
+		resolvedRetry, err := resolveClusterRunWorkloadProfile(context.Background(), retryDispatch)
+		if err != nil {
+			t.Fatalf("retry resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedRetry.team != "research" || resolvedRetry.lane != "high-memory" || !resolvedRetry.laneInferred || resolvedRetry.teamInferred {
+			t.Fatalf("retry scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedRetry.team, resolvedRetry.teamInferred, resolvedRetry.lane, resolvedRetry.laneInferred)
+		}
+	})
+
+	t.Run("does not override explicit policy.lane on retry", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"research"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.lane = "large-memory"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+		if resolvedLaunch.laneInferred {
+			t.Fatalf("explicit lane was marked inferred: %#v", resolvedLaunch)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize lane "large-memory"`) {
+			t.Fatalf("expected explicit lane rejection on retry, got %v", err)
+		}
+	})
+
+	t.Run("does not override workspace team on retry", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updated := testLargeMemoryResolvedProfile([]string{"other"}, []string{"high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.workspaceTeam = "research"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updated), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize team "research"`) {
+			t.Fatalf("expected workspace team rejection on retry, got %v", err)
+		}
+	})
+
+	t.Run("reinfers sole team without workspace team and fails closed when lane becomes ambiguous", func(t *testing.T) {
+		initial := testLargeMemoryResolvedProfile([]string{"research"}, []string{"large-memory"}, "development")
+		updatedSingle := testLargeMemoryResolvedProfile([]string{"ai-research"}, []string{"high-memory"}, "development")
+		updatedAmbiguous := testLargeMemoryResolvedProfile([]string{"ai-research"}, []string{"large-memory", "high-memory"}, "development")
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 11, false, initial), nil
+		}
+		launch := defaultRunDispatchOptions()
+		launch.engine = runconfig.EngineJob
+		launch.namespace = "development"
+		launch.profileName = initial.Name
+		launch.profileNameExplicit = true
+		launch.explicitPolicyFields = map[string]bool{}
+
+		resolvedLaunch, err := resolveClusterRunWorkloadProfile(context.Background(), launch)
+		if err != nil {
+			t.Fatalf("initial resolveClusterRunWorkloadProfile() error = %v", err)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 12, false, updatedSingle), nil
+		}
+		resolvedRetry, err := resolveClusterRunWorkloadProfile(context.Background(), resolvedLaunch)
+		if err != nil {
+			t.Fatalf("retry with updated singleton team and lane failed: %v", err)
+		}
+		if resolvedRetry.team != "ai-research" || resolvedRetry.lane != "high-memory" || !resolvedRetry.teamInferred || !resolvedRetry.laneInferred {
+			t.Fatalf("retry scope = team:%q(inferred=%t) lane:%q(inferred=%t)", resolvedRetry.team, resolvedRetry.teamInferred, resolvedRetry.lane, resolvedRetry.laneInferred)
+		}
+
+		newClusterProfileClient = func(string) (dynamic.Interface, error) {
+			return readyClusterProfileClientForProfiles(t, 13, false, updatedAmbiguous), nil
+		}
+		_, err = resolveClusterRunWorkloadProfile(context.Background(), resolvedRetry)
+		if err == nil || !strings.Contains(err.Error(), `does not authorize lane ""`) {
+			t.Fatalf("expected ambiguous lane failure on retry, got %v", err)
+		}
+	})
 }

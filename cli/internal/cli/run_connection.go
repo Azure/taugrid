@@ -341,6 +341,8 @@ func connectionForWorkspaceSelection(
 	connection.WorkspaceUID = ""
 	connection.Namespace = ""
 	connection.Queue = ""
+	connection.ClusterQueue = ""
+	connection.QueueVerified = false
 	return connection
 }
 

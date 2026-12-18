@@ -256,6 +256,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.profileName = c.Policy.Profile
 	o.profileNameExplicit = strings.TrimSpace(c.Policy.Profile) != ""
 	o.queue = c.Policy.Queue
+	o.queueAuto = isAutoQueue(c.Policy.Queue)
 	o.team = c.Policy.Team
 	o.lane = c.Policy.Lane
 	o.gpuClass = c.Policy.GPUClass
@@ -270,7 +271,7 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.nodeSelectors = mapToKeyValueList(c.Policy.NodeSelector)
 	o.clearNodeSelector = c.Policy.ClearNodeSelector
 	o.explicitPolicyFields = map[string]bool{
-		"queue":                      strings.TrimSpace(c.Policy.Queue) != "",
+		"queue":                      strings.TrimSpace(c.Policy.Queue) != "" && !o.queueAuto,
 		"mode":                       strings.TrimSpace(c.Policy.Mode) != "",
 		"topology":                   strings.TrimSpace(c.Policy.Topology) != "",
 		"workload_priority_class":    strings.TrimSpace(c.Policy.WorkloadPriorityClass) != "",
