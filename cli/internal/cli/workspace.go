@@ -19,6 +19,7 @@ import (
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/kube"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/version"
 )
 
@@ -396,6 +397,12 @@ a storage-backed run fails fast with a clear diagnostic.`
 				); err != nil {
 					return err
 				}
+				reportWorkspaceMetricsOffloadReadiness(
+					cmd.Context(),
+					kube.New(resolvedContext),
+					out,
+					workspace,
+				)
 			}
 			return nil
 		},
@@ -447,6 +454,56 @@ func reportWorkspaceDataPVC(
 		fmt.Fprintf(out, "  Storage-backed configs will not start until it binds.\n")
 	}
 	return nil
+}
+
+func reportWorkspaceMetricsOffloadReadiness(
+	ctx context.Context,
+	runner validateNodesRunner,
+	out io.Writer,
+	w tauworkspace.Workspace,
+) {
+	raw, err := runner.Raw(ctx, []string{"get", "clusters.tau.azure.com", profile.TauClusterName, "-o", "json"}, nil)
+	if err != nil {
+		return
+	}
+	cluster, err := tauworkspace.ParseCluster([]byte(raw))
+	if err != nil {
+		return
+	}
+	effectiveEnabled := cluster.Spec.WorkspaceDefaults.MetricsOffload != nil && cluster.Spec.WorkspaceDefaults.MetricsOffload.Enabled
+	if w.Spec.Defaults.MetricsOffload != nil && w.Spec.Defaults.MetricsOffload.Enabled != nil {
+		effectiveEnabled = *w.Spec.Defaults.MetricsOffload.Enabled
+	}
+	if !effectiveEnabled {
+		return
+	}
+
+	var sa, clientID string
+	if w.Spec.WorkloadIdentity != nil {
+		sa = strings.TrimSpace(w.Spec.WorkloadIdentity.ServiceAccountName)
+		clientID = strings.TrimSpace(w.Spec.WorkloadIdentity.ClientID)
+	}
+	if sa == "" || clientID == "" {
+		fmt.Fprintf(out, "\nwarning: TauCluster enables metricsOffload defaults, but TauWorkspace %q is missing spec.workloadIdentity (serviceAccountName and clientId).\n", w.Metadata.Name)
+		fmt.Fprintf(out, "  Runs with metrics.history will not auto-enable Stellar metrics offload until workload identity is configured on this workspace.\n")
+		return
+	}
+
+	cond, ok := tauworkspace.FindCondition(w, tauworkspace.ConditionWorkloadIdentityReady)
+	if !ok || cond.Status != "True" {
+		detail := "condition is missing"
+		if ok {
+			detail = fmt.Sprintf("status=%s", dash(cond.Status))
+			if reason := strings.TrimSpace(cond.Reason); reason != "" {
+				detail += " (" + reason + ")"
+			}
+			if message := strings.TrimSpace(cond.Message); message != "" {
+				detail += ": " + message
+			}
+		}
+		fmt.Fprintf(out, "\nwarning: TauCluster enables metricsOffload defaults, but TauWorkspace %q WorkloadIdentityReady is not True (%s).\n", w.Metadata.Name, detail)
+		fmt.Fprintf(out, "  Verify the workspace ServiceAccount workload identity annotation and federated credential before relying on Stellar metrics offload.\n")
+	}
 }
 
 func isPVCNotFoundError(err error) bool {

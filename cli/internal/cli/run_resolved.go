@@ -99,6 +99,10 @@ func cloneRunContainerRuntime(o runContainerRuntime) runContainerRuntime {
 
 func cloneRunDirectMetrics(o runDirectMetrics) runDirectMetrics {
 	o.metricsHistory = slices.Clone(o.metricsHistory)
+	o.metricsOffloadEnabledExplicit = cloneBoolPtr(o.metricsOffloadEnabledExplicit)
+	o.workspaceMetricsOffload = cloneWorkspaceMetricsOffload(o.workspaceMetricsOffload)
+	o.workspaceWorkloadIdentity = cloneWorkspaceWorkloadIdentity(o.workspaceWorkloadIdentity)
+	o.clusterMetricsOffload = cloneClusterMetricsOffload(o.clusterMetricsOffload)
 	return o
 }
 
