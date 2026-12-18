@@ -68,7 +68,7 @@ type runNameCollisionError struct {
 func (e *runNameCollisionError) Error() string {
 	return fmt.Sprintf(
 		"%s %s/%s already exists from another submission; refusing to reuse it for this tau run. "+
-			"Choose a distinct config name, cancel the existing workload with `tau run cancel %s -n %s`, "+
+			"Choose a distinct config name (or end `name:` with `-` to auto-generate unique run names), cancel the existing workload with `tau run cancel %s -n %s`, "+
 			"or use `tau run resume %s --config <path>` when explicitly replacing a failed run",
 		e.Resource, e.Namespace, e.Name, e.Name, e.Namespace, e.Name,
 	)

@@ -29,6 +29,7 @@ import (
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
+	"gopkg.in/yaml.v3"
 )
 
 func failedJobSnapshot(name string) status.Snapshot {
@@ -1662,5 +1663,283 @@ policy:
 	want := "profile(deferred=true) validate delete profile(deferred=true) profile(deferred=false) execute"
 	if got := strings.Join(calls, " "); got != want {
 		t.Fatalf("resume calls = %q, want %q", got, want)
+	}
+}
+
+type resumeFixtureResult struct {
+	target                                   resolvedRunTarget
+	validateCalls, deleteCalls, executeCalls int
+	err                                      error
+}
+
+func runResumeFixture(t *testing.T, runName, configYAML string, snapshot status.Snapshot, withWorkspace bool) resumeFixtureResult {
+	t.Helper()
+	root := t.TempDir()
+	initRunRoutingRepo(t, root)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	writeRunRoutingFile(t, filepath.Join(root, "train.py"), "print('resume')\n")
+	config := filepath.Join(root, "tau.yaml")
+	writeRunRoutingFile(t, config, configYAML)
+
+	var res resumeFixtureResult
+	ensurer := &fakeRunConnectionEnsurer{}
+	hooks := resumeCommandHooks{
+		fetchStatus: func(context.Context, string, string, string) (status.Snapshot, error) { return snapshot, nil },
+		validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+			res.validateCalls++
+			return nil
+		},
+		deleteOld: func(context.Context, string, string, string, io.Writer) error {
+			res.deleteCalls++
+			return nil
+		},
+		executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+			res.executeCalls++
+			res.target = target
+			return nil
+		},
+	}
+	args := []string{"resume", runName, "--config", config}
+	if withWorkspace {
+		ensurer.connection = workspaceconnection.ActiveConnection{Workspace: "sample", ContextName: "catalog-context", Namespace: "catalog-namespace"}
+		ws := readyWorkspace()
+		ws.Spec.Queue, ws.Spec.Target.Namespace, ws.Spec.Defaults.OutputRoot = "jobqueue", "catalog-namespace", "/data/workspaces/sample"
+		ws.Status.Target.ResolvedNamespace, ws.Status.Queue.LocalQueue, ws.Status.Queue.ClusterQueue = "catalog-namespace", "tau-ws-sample", "legacy-cq"
+		rp := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, 11)
+		rp.Name = "test-routing"
+		rp.Applicability.Namespaces, rp.Applicability.Teams, rp.Applicability.Lanes = []string{"catalog-namespace"}, nil, nil
+		rp.LocalQueues = []profile.ResolvedLocalQueue{{Namespace: "catalog-namespace", Name: "jobqueue", ClusterQueue: "legacy-cq"}}
+		hooks.fetchWorkspace = func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) { return ws, nil }
+		hooks.resolveProfile = func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, options, testRunProviderForResolved(t, 11, rp))
+		}
+	} else {
+		args = append(args, "-n", "research")
+	}
+	cmd := newResumeTestCommand(func(*cobra.Command) runConnectionEnsurer { return ensurer }, hooks)
+	cmd.SetArgs(args)
+	res.err = cmd.Execute()
+	return res
+}
+
+func failedRayJobSnapshot(name string, anns map[string]string) status.Snapshot {
+	return status.Snapshot{
+		Name: name, Namespace: "research",
+		RayJob:      status.RayJob{Found: true, Name: name, UID: "rayjob-uid-1", JobDeploymentStatus: "Failed"},
+		RayJobFound: true,
+		Events:      []status.Event{{Reason: "Evicted"}},
+		Annotations: anns,
+	}
+}
+
+func TestValidateMetricsResumeStateLocationAndEngineParity(t *testing.T) {
+	t.Setenv("TAU_METRICS_OFFLOAD_OUT", "")
+	snapWith := func(resPath, resPVC, mounts string) status.Snapshot {
+		anns := map[string]string{
+			workloadmeta.AnnotationMetricsSession: "session-from-failed-job",
+			experiment.AnnotationResultPath:       resPath,
+			experiment.AnnotationResultPVC:        resPVC,
+		}
+		if mounts != "" {
+			anns[experiment.AnnotationStorageMounts] = mounts
+		}
+		return status.Snapshot{Annotations: anns}
+	}
+	jobOpts := func(output string, vols, mounts []string, offloadOut string) runDispatchOptions {
+		o := defaultRunDispatchOptions()
+		o.engine, o.output, o.volumeSpecs, o.mountSpecs, o.metricsOffloadEnabled, o.metricsOffloadOut = "job", output, vols, mounts, true, offloadOut
+		return o
+	}
+	const (
+		origDataMount = `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`
+		origRunsMount = `[{"source":"pvc","path":"/data/runs","source_ref":"original-pvc"}]`
+	)
+
+	for _, tc := range []struct {
+		name    string
+		runName string
+		snap    status.Snapshot
+		opts    runDispatchOptions
+		wantErr string
+	}{
+		{"different PVC via volumes+mounts", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("/data/runs/original", []string{"results=pvc:different-pvc"}, []string{"results:/data"}, ""), "cannot change the output PVC"},
+		{"different PVC via default /data volume", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("/data/runs/original", []string{"results=pvc:different-pvc"}, nil, ""), "cannot change the output PVC"},
+		{"different PVC via nested mount", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("/data/runs/original", []string{"base=pvc:original-pvc", "nested=pvc:different-pvc"}, []string{"base:/data", "nested:/data/runs"}, ""), "cannot change the output PVC"},
+		{"volume mounted away from output", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("/data/runs/original", []string{"results=pvc:original-pvc"}, []string{"results:/mnt/other"}, ""), "not under any mounted PVC path"},
+		{"missing backing PVC", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("", nil, nil, ""), "remain backed by PVC"},
+		{"matching volume PVC accepted", "resume-job", snapWith("/data/runs/original", "original-pvc", ""), jobOpts("/data/runs/original", []string{"results=pvc:original-pvc"}, []string{"results:/data"}, ""), ""},
+		{"same PVC moved /data -> /data/runs", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"}, ""), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`},
+		{"same PVC moved /data/runs -> /data", "exp", snapWith("/data/runs/exp", "original-pvc", origRunsMount), jobOpts("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data"}, ""), `from "exp" (mount "/data/runs") to "runs/exp" (mount "/data")`},
+		{"unchanged same PVC at /data/runs accepted", "exp", snapWith("/data/runs/exp", "original-pvc", origRunsMount), jobOpts("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"}, ""), ""},
+		{"no recorded storage-mounts falls back to /data", "exp", snapWith("/data/runs/exp", "original-pvc", ""), jobOpts("/data/runs/exp", []string{"results=pvc:original-pvc"}, []string{"results:/data/runs"}, ""), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`},
+		{"collector --out different PVC at <output>/.tau", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"base=pvc:original-pvc", "spool=pvc:other-pvc"}, []string{"base:/data", "spool:/data/runs/exp/.tau"}, ""), `cannot change the metrics collector --out PVC from "original-pvc" to "other-pvc"`},
+		{"collector --out same PVC claim-relative drift at <output>/.tau", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"base=pvc:original-pvc", "spool=pvc:original-pvc"}, []string{"base:/data", "spool:/data/runs/exp/.tau"}, ""), "cannot change the metrics collector --out path on PVC"},
+		{"collector --out read-only at <output>/.tau", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"base=pvc:original-pvc", "spool=pvc:original-pvc"}, []string{"base:/data", "spool:/data/runs/exp/.tau:ro"}, ""), "to be writable"},
+		{"explicit non-PVC metrics.offload.out accepted", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"base=pvc:original-pvc"}, []string{"base:/data"}, "/var/run/tau/metrics-offload"), ""},
+		{"explicit PVC metrics.offload.out shadowed by new PVC", "exp", snapWith("/data/runs/exp", "original-pvc", origDataMount), jobOpts("/data/runs/exp", []string{"base=pvc:original-pvc", "spool=pvc:other-pvc"}, []string{"base:/data", "spool:/data/spool"}, "/data/spool"), `cannot change the metrics collector --out PVC from "original-pvc" to "other-pvc"`},
+		{
+			name: "conflicting engine and workload_kind rejected", runName: "exp",
+			snap: snapWith("/data/runs/exp", "workspace-data", ""),
+			opts: func() runDispatchOptions {
+				o := defaultRunDispatchOptions()
+				o.engine, o.workloadKind, o.dataPVC, o.metricsOffloadEnabled = "job", "rayjob", "workspace-data", true
+				return o
+			}(),
+			wantErr: "conflicts with workload_kind",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateMetricsResumeStateLocation(tc.snap, tc.opts, tc.runName)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("implicit CPU RayJob matches resolveDirectRunEngine and RayJob default output", func(t *testing.T) {
+		o := defaultRunDispatchOptions()
+		o.gpusPerWorker, o.dataPVC, o.metricsOffloadEnabled = 0, "workspace-data", true
+		if eng, err := resolveDirectRunEngine(o); err != nil || eng != directRunEngineRayJob {
+			t.Fatalf("resolveDirectRunEngine = (%q, %v), want rayjob", eng, err)
+		}
+		out, err := resolveRunOutputForOptions(o, "cpu-ray-run")
+		if err != nil || out.location.path != "/data/cpu-ray-run" || out.location.pvc != "workspace-data" {
+			t.Fatalf("resolveRunOutputForOptions = (%+v, %v)", out.location, err)
+		}
+		snap := snapWith("/data/cpu-ray-run", "workspace-data", `[{"source":"pvc","path":"/data","source_ref":"workspace-data"}]`)
+		if err := validateMetricsResumeStateLocation(snap, o, "cpu-ray-run"); err != nil {
+			t.Fatalf("matching CPU RayJob rejected: %v", err)
+		}
+	})
+}
+
+func TestResumePreflightRejectsAmbiguousJobAndRayJob(t *testing.T) {
+	for _, snap := range []status.Snapshot{
+		{Name: "shared-run", Namespace: "research", JobFound: true, RayJob: status.RayJob{Found: true, JobDeploymentStatus: "Failed"}},
+		{Name: "shared-run", Namespace: "research", JobFound: true, RayJobFound: true},
+	} {
+		if _, err := resumePreflight(snap, "shared-run", "", "", false); err == nil || !strings.Contains(err.Error(), "both Job and RayJob exist") {
+			t.Fatalf("resumePreflight(%+v) = %v, want ambiguous error", snap, err)
+		}
+	}
+}
+
+func resumeConfigYAML(name, engine, storageYAML, extra string, withMetrics bool) string {
+	metrics := ""
+	if withMetrics {
+		metrics = "experiment:\n  project: sample\n  name: exp-1\nmetrics:\n  history:\n    - metrics.jsonl\n  offload:\n    enabled: true\n"
+	}
+	return testRunConfigYAML(name, engine, storageYAML, metrics+extra+"policy:\n  profile: test-routing\n")
+}
+
+func TestResumeReusesRecordedOutputAndCheckpointDir(t *testing.T) {
+	const (
+		runName     = "puffer5-breakout-a1b2c3"
+		recordedRel = runName + "/20261216t080000z-0123456789abcdef01234567"
+		recordedDir = "/data/checkpoints/finetunes/" + recordedRel
+		wsOutput    = "/data/workspaces/sample/" + recordedRel
+		wfOutput    = "/data/checkpoints/workflows/" + recordedRel
+		rayOutput   = "/data/" + recordedRel
+		pvc         = "  data_pvc: workspace-data\n"
+	)
+	jobSnap := func(name string, anns map[string]string) status.Snapshot {
+		s := failedJobSnapshot(name)
+		s.Events, s.Annotations = []status.Event{{Reason: "Evicted"}}, anns
+		return s
+	}
+
+	for _, tc := range []struct {
+		name, runName, cfg, wantOutput, wantCkpt, wantEnv string
+		snap                                              status.Snapshot
+		withWS, isRay, verifyNsys                         bool
+	}{
+		{"job workspace + nsys", runName, resumeConfigYAML("puffer5-breakout-", "job", pvc, "profiler:\n  mode: nsys\n", false) + "  workspace: sample\n", wsOutput, "", "", jobSnap(runName, map[string]string{workloadmeta.AnnotationResultPath: wsOutput, workloadmeta.AnnotationResultPVC: "workspace-data"}), true, false, true},
+		{"job without workspace", runName, resumeConfigYAML("puffer5-breakout-", "job", pvc, "", false), wfOutput, "", "", jobSnap(runName, map[string]string{workloadmeta.AnnotationResultPath: wfOutput, workloadmeta.AnnotationResultPVC: "workspace-data"}), false, false, false},
+		{"explicit output preserved", runName, resumeConfigYAML("puffer5-breakout-", "job", pvc+"  output: /data/explicit-resume-output\n", "", false), "/data/explicit-resume-output", "", "", jobSnap(runName, map[string]string{workloadmeta.AnnotationResultPath: wfOutput, workloadmeta.AnnotationResultPVC: "workspace-data"}), false, false, false},
+		{"rayjob output reused", runName, resumeConfigYAML("puffer5-breakout-", "rayjob", pvc, "", false), rayOutput, "", "", failedRayJobSnapshot(runName, map[string]string{workloadmeta.AnnotationResultPath: rayOutput, workloadmeta.AnnotationResultPVC: "workspace-data"}), false, true, false},
+		{"nested-mount job named runs", "runs", resumeConfigYAML("runs", "job", "  volumes:\n    - outer=pvc:outer-pvc\n    - inner=pvc:inner-pvc\n  mounts:\n    - outer:/data\n    - inner:/data/runs\n", "", true), "/data/runs", "", "", jobSnap("runs", map[string]string{workloadmeta.AnnotationMetricsSession: "session-from-failed-job", workloadmeta.AnnotationResultPath: "/data/runs", workloadmeta.AnnotationResultPVC: "inner-pvc", workloadmeta.AnnotationStorageMounts: `[{"source":"pvc","path":"/data","source_ref":"outer-pvc"},{"source":"pvc","path":"/data/runs","source_ref":"inner-pvc"}]`}), false, false, false},
+		{"job checkpoint dir", runName, resumeConfigYAML("puffer5-breakout-", "job", pvc+"  checkpoint: last.safetensors\n", "", false), wfOutput, recordedRel, "TAU_RESUME_FROM=" + recordedDir, jobSnap(runName, map[string]string{workloadmeta.AnnotationResultPath: wfOutput, workloadmeta.AnnotationResultPVC: "workspace-data", workloadmeta.AnnotationCheckpointArtifact: "last.safetensors", workloadmeta.AnnotationCheckpointDir: recordedDir}), false, false, false},
+		{"rayjob checkpoint dir", runName, resumeConfigYAML("puffer5-breakout-", "rayjob", pvc+"  checkpoint: last.safetensors\n", "", false), rayOutput, recordedRel, "TAU_RESUME_FROM=" + recordedDir, failedRayJobSnapshot(runName, map[string]string{workloadmeta.AnnotationResultPath: rayOutput, workloadmeta.AnnotationResultPVC: "workspace-data", workloadmeta.AnnotationCheckpointArtifact: "last.safetensors", workloadmeta.AnnotationCheckpointDir: recordedDir}), false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runResumeFixture(t, tc.runName, tc.cfg, tc.snap, tc.withWS)
+			if res.err != nil || res.executeCalls != 1 {
+				t.Fatalf("resume = (exec=%d, err=%v)", res.executeCalls, res.err)
+			}
+			var gotOut, gotCkpt string
+			var gotEnv []string
+			if tc.isRay {
+				rj := resolvedRayJobRequestForTest(res.target)
+				if rj == nil {
+					t.Fatalf("expected rayjob target, got %#v", res.target)
+				}
+				gotOut, gotCkpt, gotEnv = rj.Options.output, rj.Options.checkpointRunDir, rj.Options.env
+			} else {
+				job := resolvedJobRequestForTest(res.target)
+				if job == nil || job.Name != tc.runName {
+					t.Fatalf("unexpected job target: %#v", res.target)
+				}
+				gotOut, gotCkpt, gotEnv = job.Options.output, job.Options.checkpointRunDir, job.Options.env
+				if tc.verifyNsys {
+					dry := *job
+					dry.Options.dryRun = "client"
+					var rendered, stderr bytes.Buffer
+					if err := executeRunJob(t.Context(), &rendered, &stderr, &dry, "tau run resume"); err != nil {
+						t.Fatal(err)
+					}
+					var obj map[string]any
+					if err := yaml.Unmarshal(rendered.Bytes(), &obj); err != nil {
+						t.Fatal(err)
+					}
+					anns, env := obj["metadata"].(map[string]any)["annotations"].(map[string]any), renderedManifestContainerEnvForTest(t, obj)
+					if anns[workloadmeta.AnnotationResultPath] != tc.wantOutput || anns[workloadmeta.AnnotationProfilerPath] != tc.wantOutput+"/profile" ||
+						env["TAU_OUTPUT_DIR"] != tc.wantOutput || env["TAU_PROFILE_OUT_DIR"] != tc.wantOutput+"/profile" || env["TAU_PROFILE_OUT"] != tc.wantOutput+"/profile/rank-0.nsys-rep" {
+						t.Fatalf("resumed nsys mismatch: anns=%v env=%v", anns, env)
+					}
+				}
+			}
+			if gotOut != tc.wantOutput || (tc.wantCkpt != "" && gotCkpt != tc.wantCkpt) {
+				t.Fatalf("got (out=%q, ckpt=%q), want (%q, %q)", gotOut, gotCkpt, tc.wantOutput, tc.wantCkpt)
+			}
+			if tc.wantEnv != "" && !strings.Contains("\n"+strings.Join(gotEnv, "\n")+"\n", "\n"+tc.wantEnv+"\n") {
+				t.Fatalf("env %v missing %q", gotEnv, tc.wantEnv)
+			}
+		})
+	}
+}
+
+func TestResumeFailsBeforeValidationOrDelete(t *testing.T) {
+	t.Setenv("TAU_METRICS_OFFLOAD_OUT", "")
+	jobSnap := func(name string, anns map[string]string) status.Snapshot {
+		s := failedJobSnapshot(name)
+		s.Namespace, s.Events, s.Annotations = "research", []status.Event{{Reason: "Evicted"}}, anns
+		return s
+	}
+	ambiguousSnap := jobSnap("puffer5-breakout-a1b2c3", map[string]string{
+		workloadmeta.AnnotationResultPath: "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/20261214t153045z-jobdir",
+		workloadmeta.AnnotationResultPVC:  "shared-pvc",
+	})
+	ambiguousSnap.RayJob, ambiguousSnap.RayJobFound = status.RayJob{Found: true, Name: "puffer5-breakout-a1b2c3", UID: "rayjob-uid-1", JobDeploymentStatus: "Failed"}, true
+	const origDataMount = `[{"source":"pvc","path":"/data","source_ref":"original-pvc"}]`
+
+	for _, tc := range []struct {
+		name, runName, cfg, wantErr string
+		snap                        status.Snapshot
+	}{
+		{"metrics volumes different PVC", "puffer5-breakout-a1b2c3", resumeConfigYAML("puffer5-breakout-", "job", "  volumes:\n    - results=pvc:replacement-pvc\n  mounts:\n    - results:/data\n", "", true), `cannot change the output PVC from "original-pvc" to "replacement-pvc"`, jobSnap("puffer5-breakout-a1b2c3", map[string]string{workloadmeta.AnnotationMetricsSession: "session-from-failed-job", workloadmeta.AnnotationResultPath: "/data/workspaces/sample/puffer5-breakout-a1b2c3/20261214t153045z-0123456789abcdef01234567", workloadmeta.AnnotationResultPVC: "original-pvc"})},
+		{"metrics moving same PVC mount", "exp", resumeConfigYAML("exp", "job", "  volumes:\n    - results=pvc:original-pvc\n  mounts:\n    - results:/data/runs\n", "", true), `from "runs/exp" (mount "/data") to "exp" (mount "/data/runs")`, jobSnap("exp", map[string]string{workloadmeta.AnnotationMetricsSession: "session-from-failed-job", workloadmeta.AnnotationResultPath: "/data/runs/exp", workloadmeta.AnnotationResultPVC: "original-pvc", workloadmeta.AnnotationStorageMounts: origDataMount})},
+		{"metrics spool mount at .tau", "exp", resumeConfigYAML("exp", "job", "  volumes:\n    - base=pvc:original-pvc\n    - spool=pvc:spool-pvc\n  mounts:\n    - base:/data\n    - spool:/data/runs/exp/.tau\n", "", true), `cannot change the metrics collector --out PVC from "original-pvc" to "spool-pvc"`, jobSnap("exp", map[string]string{workloadmeta.AnnotationMetricsSession: "session-from-failed-job", workloadmeta.AnnotationResultPath: "/data/runs/exp", workloadmeta.AnnotationResultPVC: "original-pvc", workloadmeta.AnnotationStorageMounts: origDataMount})},
+		{"ambiguous Job and RayJob", "puffer5-breakout-a1b2c3", resumeConfigYAML("puffer5-breakout-", "rayjob", "  data_pvc: shared-pvc\n", "", false), "both Job and RayJob exist", ambiguousSnap},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runResumeFixture(t, tc.runName, tc.cfg, tc.snap, false)
+			if res.err == nil || !strings.Contains(res.err.Error(), tc.wantErr) || res.validateCalls != 0 || res.deleteCalls != 0 || res.executeCalls != 0 {
+				t.Fatalf("got (err=%v, v=%d, d=%d, e=%d), want %q and 0 calls", res.err, res.validateCalls, res.deleteCalls, res.executeCalls, tc.wantErr)
+			}
+		})
 	}
 }

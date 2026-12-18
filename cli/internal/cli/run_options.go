@@ -138,8 +138,10 @@ type runDirectStorage struct {
 	dataPVC               string
 	resultPVC             string
 	output                string
+	defaultOutputName     string
 	outputPublish         string
 	checkpointArtifact    string
+	checkpointRunDir      string
 	hotSize               string
 	artifactPublicationID string
 }

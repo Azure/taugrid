@@ -20,7 +20,11 @@ import (
 	runtopology "github.com/Azure/taugrid/core/topology"
 )
 
-var fetchRunWorkspace = fetchWorkspace
+var (
+	fetchRunWorkspace      = fetchWorkspace
+	expandRunGenerateName  = runconfig.ExpandGenerateName
+	newGeneratedOutputName = runconfig.NewRunOutputDirName
+)
 
 func newRunCmd() *cobra.Command {
 	return newRunCmdWithConnectionFactory(defaultRunConnectionEnsurer)
@@ -116,6 +120,26 @@ See: tau run explain-config`,
 			if name == "" {
 				name = configName
 				targetOptions.nameFromConfig = name != ""
+			}
+			if targetOptions.file == "" && runconfig.IsGenerateName(name) {
+				name, err = expandRunGenerateName(name)
+				if err != nil {
+					return err
+				}
+				needsOutputDir := strings.TrimSpace(targetOptions.output) == ""
+				needsCheckpointDir := strings.TrimSpace(targetOptions.checkpointArtifact) != ""
+				if needsOutputDir || needsCheckpointDir {
+					generatedRunDir, err := newGeneratedOutputName(name)
+					if err != nil {
+						return err
+					}
+					if needsOutputDir {
+						targetOptions.defaultOutputName = generatedRunDir
+					}
+					if needsCheckpointDir {
+						targetOptions.checkpointRunDir = generatedRunDir
+					}
+				}
 			}
 			if cmd.Flags().Changed("namespace") {
 				targetOptions.namespace = namespace
