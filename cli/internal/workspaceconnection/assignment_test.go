@@ -357,6 +357,64 @@ func TestAssignmentDiscoveryForBoundaryNoGitInternalConfigSymlink(t *testing.T) 
 			t.Fatalf("AssignmentDiscoveryForBoundaryPath(%s, escaping) = (%#v, %v), want ErrAssignmentNotFound+ErrAssignmentScopeIneligible", b.LexicalStartDir, scope, err)
 		}
 	}
+
+	// A symlink inside tau/ whose target stays within tau/ uses tau/'s own scope
+	// for both file-based and search-root-plus-target discovery, while a symlink
+	// to another directory inside the project keeps falling back to the parent.
+	realTauDir, err := filepath.EvalSymlinks(tauDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauScope := AssignmentScope{
+		RepositoryRoot:     tauDir,
+		RealRepositoryRoot: realTauDir,
+		ProjectRoot:        tauDir,
+		RealProjectRoot:    realTauDir,
+	}
+	if _, _, err := SaveAssignment(
+		configDir,
+		tauScope,
+		assignmentTestDescriptor("child-ws", "aks-east"),
+		"child-uid",
+		"cached",
+		false,
+		time.Now(),
+	); err != nil {
+		t.Fatal(err)
+	}
+	presetsDir := filepath.Join(tauDir, "presets")
+	if err := os.MkdirAll(presetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	presetConfig := filepath.Join(presetsDir, "train.yaml")
+	if err := os.WriteFile(presetConfig, []byte("name: train\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tauPresetLink := filepath.Join(tauDir, "train.yaml")
+	if err := os.Symlink(presetConfig, tauPresetLink); err != nil {
+		t.Fatal(err)
+	}
+	tauPresetBoundary, err := repository.Resolve(tauPresetLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		boundary  repository.Boundary
+		target    string
+		wantScope AssignmentScope
+		wantWS    string
+	}{
+		{name: "file symlink within tau", boundary: tauPresetBoundary, wantScope: tauScope, wantWS: "child-ws"},
+		{name: "tau boundary + symlink within tau", boundary: tauBoundary, target: tauPresetLink, wantScope: tauScope, wantWS: "child-ws"},
+		{name: "file symlink outside tau within project", boundary: linkBoundary, wantScope: rootScope, wantWS: "parent-ws"},
+		{name: "tau boundary + symlink outside tau within project", boundary: tauBoundary, target: linkConfig, wantScope: rootScope, wantWS: "parent-ws"},
+	} {
+		got, _, scope, _, err := AssignmentDiscoveryForBoundaryPath(configDir, tc.boundary, tc.target)
+		if err != nil || scope != tc.wantScope || got.Descriptor.Workspace != tc.wantWS {
+			t.Fatalf("%s: got (%q, %#v, %v), want (%q, %#v, nil)", tc.name, got.Descriptor.Workspace, scope, err, tc.wantWS, tc.wantScope)
+		}
+	}
 }
 
 func assignmentTestDescriptor(workspace, contextName string) Descriptor {

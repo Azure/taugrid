@@ -294,25 +294,35 @@ func AssignmentDiscoveryForBoundaryPath(
 		ProjectRoot:        boundary.LexicalRoot,
 		RealProjectRoot:    boundary.Root,
 	}
-	checkScope := true
 	if !boundary.Git {
-		sameRoot, sameErr := repository.SamePath(boundary.LexicalRoot, boundary.Root)
-		if sameErr != nil {
+		absoluteRoot, realRoot, rootInfo, rootErr := repository.ExistingPath(boundary.LexicalRoot)
+		if rootErr != nil {
 			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
-				"compare Tau assignment root %s to %s: %w",
+				"resolve Tau assignment root %s: %w",
 				boundary.LexicalRoot,
-				boundary.Root,
-				sameErr,
+				rootErr,
 			)
 		}
-		checkScope = sameRoot
+		if !rootInfo.IsDir() {
+			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
+				"Tau assignment root %s is not a directory",
+				absoluteRoot,
+			)
+		}
+		scope = AssignmentScope{
+			RepositoryRoot:     absoluteRoot,
+			RealRepositoryRoot: realRoot,
+			ProjectRoot:        absoluteRoot,
+			RealProjectRoot:    realRoot,
+		}
 	}
-	if checkScope && (!boundary.Git || strings.TrimSpace(targetPath) != "") {
-		contained, containErr := repository.PathContains(boundary.Root, containmentTarget)
+	checkScope := true
+	if !boundary.Git || strings.TrimSpace(targetPath) != "" {
+		contained, containErr := repository.PathContains(scope.RealRepositoryRoot, containmentTarget)
 		if containErr != nil {
 			return Discovery{}, Assignment{}, AssignmentScope{}, "", fmt.Errorf(
 				"compare Tau assignment root %s to %s: %w",
-				boundary.Root,
+				scope.RealRepositoryRoot,
 				containmentTarget,
 				containErr,
 			)

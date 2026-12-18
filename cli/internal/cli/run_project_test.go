@@ -1117,6 +1117,157 @@ func TestNoGitShadowedChildTauAssignmentPreservesParentOnClear(t *testing.T) {
 	}
 }
 
+func TestNoGitLinkedConfigInsideTauMatchesRunAndMutations(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tauDir := filepath.Join(root, "tau")
+	presetTarget := filepath.Join(tauDir, "presets", "train.yaml")
+	writeRunRoutingFile(t, presetTarget, "name: train\n")
+	tauLink := filepath.Join(tauDir, "train.yaml")
+	if err := os.Symlink(presetTarget, tauLink); err != nil {
+		t.Fatal(err)
+	}
+	implicitLink := filepath.Join(tauDir, "tau.yaml")
+	if err := os.Symlink(presetTarget, implicitLink); err != nil {
+		t.Fatal(err)
+	}
+	otherTarget := filepath.Join(root, "other", "train.yaml")
+	writeRunRoutingFile(t, otherTarget, "name: other\n")
+	projectLink := filepath.Join(tauDir, "internal.yaml")
+	if err := os.Symlink(otherTarget, projectLink); err != nil {
+		t.Fatal(err)
+	}
+	realTauDir, err := filepath.EvalSymlinks(tauDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootScope := workspaceconnection.AssignmentScope{
+		RepositoryRoot:     root,
+		RealRepositoryRoot: realRoot,
+		ProjectRoot:        root,
+		RealProjectRoot:    realRoot,
+	}
+	tauScope := workspaceconnection.AssignmentScope{
+		RepositoryRoot:     tauDir,
+		RealRepositoryRoot: realTauDir,
+		ProjectRoot:        tauDir,
+		RealProjectRoot:    realTauDir,
+	}
+
+	fixture := setupNoGitLocalAssignmentTestFixture(t)
+	if _, err := fixture.run("assign", "sample", "--path", tauDir); err != nil {
+		t.Fatalf("assign tau/: %v", err)
+	}
+	if _, err := fixture.run("assign", "other", "--path", root); err != nil {
+		t.Fatalf("assign root: %v", err)
+	}
+	_, childPath, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, parentPath, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit run, implicit run, and file-based inspect agree on tau/'s scope
+	// for tau/train.yaml -> tau/presets/train.yaml, and fall back to root for
+	// tau/internal.yaml -> other/train.yaml.
+	for _, tc := range []struct {
+		name      string
+		cwd       string
+		explicit  string
+		wantScope workspaceconnection.AssignmentScope
+		wantWS    string
+	}{
+		{name: "explicit tau preset symlink", cwd: root, explicit: "tau/train.yaml", wantScope: tauScope, wantWS: "sample"},
+		{name: "implicit tau preset symlink", cwd: tauDir, wantScope: tauScope, wantWS: "sample"},
+		{name: "explicit project-internal symlink", cwd: root, explicit: "tau/internal.yaml", wantScope: rootScope, wantWS: "other"},
+	} {
+		res, err := resolveRunRequest(tc.cwd, "", tc.explicit, "")
+		if err != nil {
+			t.Fatalf("%s: resolveRunRequest: %v", tc.name, err)
+		}
+		target, discovery, _, err := effectiveWorkspaceConnectionForPath(res.Connection.StartDir, res.Connection.ConfigPath, "")
+		if err != nil || target.Scope != tc.wantScope || discovery.Descriptor.Workspace != tc.wantWS {
+			t.Fatalf("%s: got (%q, %#v, %v), want (%q, %#v, nil)", tc.name, discovery.Descriptor.Workspace, target.Scope, err, tc.wantWS, tc.wantScope)
+		}
+	}
+	if got := fixture.inspect(tauLink); got.Workspace != "sample" || got.WorkspaceUID != "uid-sample" {
+		t.Fatalf("inspect(tau/train.yaml) = %#v, want sample", got)
+	}
+	if got := fixture.inspect(projectLink); got.Workspace != "other" || got.WorkspaceUID != "uid-other" {
+		t.Fatalf("inspect(tau/internal.yaml) = %#v, want other", got)
+	}
+
+	// Replace via tau/train.yaml mutates tau/ (A) without disturbing root (B).
+	if _, err := fixture.run("assign", "other", "--replace", "--path", tauLink); err != nil {
+		t.Fatalf("replace tau/train.yaml -> other: %v", err)
+	}
+	if got, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); err != nil || got.Descriptor.Workspace != "other" {
+		t.Fatalf("tau/ assignment after first replace = (%#v, %v), want other", got, err)
+	}
+	if _, err := fixture.run("assign", "sample", "--replace", "--path", tauLink); err != nil {
+		t.Fatalf("replace tau/train.yaml -> sample: %v", err)
+	}
+	if got, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); err != nil || got.Descriptor.Workspace != "sample" {
+		t.Fatalf("tau/ assignment after second replace = (%#v, %v), want sample", got, err)
+	}
+	if got, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope); err != nil || got.Descriptor.Workspace != "other" {
+		t.Fatalf("root assignment after replace = (%#v, %v), want other", got, err)
+	}
+
+	// Shadow both with a checked-in descriptor: inspect and clear via tau/train.yaml
+	// target shadowed A, while tau/internal.yaml sees shadowed B.
+	descriptorPath := filepath.Join(root, workspaceconnection.DescriptorRelativePath)
+	writeRunRoutingFile(t, descriptorPath, runRoutingDescriptor)
+
+	if got := fixture.inspect(tauLink); got.Source != "checked-in" || !got.LocalShadowed || got.ShadowedLocation != childPath || got.WorkspaceUID != "uid-sample" {
+		t.Fatalf("shadowed inspect(tau/train.yaml) = %#v, want shadowed child %q", got, childPath)
+	}
+	if got := fixture.inspect(projectLink); got.Source != "checked-in" || !got.LocalShadowed || got.ShadowedLocation != parentPath || got.WorkspaceUID != "uid-other" {
+		t.Fatalf("shadowed inspect(tau/internal.yaml) = %#v, want shadowed parent %q", got, parentPath)
+	}
+	if _, err := fixture.run("clear", "--yes", "--path", tauLink); err != nil {
+		t.Fatalf("shadowed clear tau/train.yaml: %v", err)
+	}
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+		t.Fatalf("shadowed tau/ assignment after clear = %v, want ErrAssignmentNotFound", err)
+	}
+	if got, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope); err != nil || got.Descriptor.Workspace != "other" {
+		t.Fatalf("shadowed root assignment after clear = (%#v, %v), want other", got, err)
+	}
+
+	// Without a descriptor, clearing via tau/train.yaml also clears tau/ (A) and preserves root (B).
+	if err := os.Remove(descriptorPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.run("clear", "--yes", "--path", root); err != nil {
+		t.Fatalf("clear root: %v", err)
+	}
+	if _, err := fixture.run("assign", "sample", "--path", tauDir); err != nil {
+		t.Fatalf("re-assign tau/: %v", err)
+	}
+	if _, err := fixture.run("assign", "other", "--path", root); err != nil {
+		t.Fatalf("re-assign root: %v", err)
+	}
+	if _, err := fixture.run("clear", "--yes", "--path", tauLink); err != nil {
+		t.Fatalf("clear tau/train.yaml: %v", err)
+	}
+	if _, _, err := workspaceconnection.LoadAssignment(fixture.configDir, tauScope); !errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
+		t.Fatalf("tau/ assignment after clear = %v, want ErrAssignmentNotFound", err)
+	}
+	if got, _, err := workspaceconnection.LoadAssignment(fixture.configDir, rootScope); err != nil || got.Descriptor.Workspace != "other" {
+		t.Fatalf("root assignment after clear = (%#v, %v), want other", got, err)
+	}
+}
+
 func TestNoGitLocalAssignmentRejectsIneligibleLinkedConfigScope(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink setup requires elevated privileges on Windows")
