@@ -825,8 +825,18 @@ type retryPlacementTestFixture struct {
 
 type retryHookSpec struct {
 	workspace   tauworkspace.Workspace
-	profile     *profile.ResolvedWorkloadProfile
+	profiles    []profile.ResolvedWorkloadProfile
 	verifyQueue compatibleQueueVerifyFunc
+	onProfile   func(unresolvedRunOptions)
+}
+
+type retryLaunchSpec struct {
+	explicitTeam    string
+	explicitQueue   string
+	implicitProfile bool
+	launchProfile   *profile.ResolvedWorkloadProfile
+	clearConnQueue  bool
+	noWorkspace     bool
 }
 
 func newRetryPlacementTestFixture() retryPlacementTestFixture {
@@ -854,36 +864,65 @@ func newRetryPlacementTestFixture() retryPlacementTestFixture {
 }
 
 func (f retryPlacementTestFixture) profile(generation int64, clusterQueue string, teams ...string) profile.ResolvedWorkloadProfile {
+	return f.namedProfile("azure.research.training.s", "jobqueue", generation, clusterQueue, teams...)
+}
+
+func (f retryPlacementTestFixture) namedProfile(
+	name, localQueue string,
+	generation int64,
+	clusterQueue string,
+	teams ...string,
+) profile.ResolvedWorkloadProfile {
 	if len(teams) == 0 {
 		teams = []string{"research"}
 	}
 	resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, generation)
-	resolved.Name = "azure.research.training.s"
+	resolved.Name = name
 	resolved.Applicability.Namespaces = []string{"team-alpha"}
 	resolved.Applicability.Teams = teams
 	resolved.Applicability.Lanes = []string{"training"}
 	resolved.LocalQueues = []profile.ResolvedLocalQueue{{
 		Namespace:    "team-alpha",
-		Name:         "jobqueue",
+		Name:         localQueue,
 		ClusterQueue: clusterQueue,
 	}}
 	return resolved
 }
 
-func (f retryPlacementTestFixture) retryOpts(t *testing.T, explicitTeam string) retryLoopOptions {
+func (f retryPlacementTestFixture) retryOpts(t *testing.T, spec retryLaunchSpec) retryLoopOptions {
 	t.Helper()
 	launchProfile := f.profile(11, "old-cq")
-	launchOptions := defaultRunDispatchOptions()
-	launchOptions.engine = runconfig.EngineJob
-	launchOptions.profileName = launchProfile.Name
-	launchOptions.profileNameExplicit = true
-	launchOptions.team = explicitTeam
-	launchOptions.lane = "training"
-	launchOptions.explicitPolicyFields = map[string]bool{}
-	var err error
-	launchOptions, err = applyWorkspaceDefaultsWithConnection(launchOptions, f.launchWorkspace, "train", f.launchConnection)
+	if spec.launchProfile != nil {
+		launchProfile = *spec.launchProfile
+	}
+	profileName := launchProfile.Name
+	if spec.implicitProfile {
+		profileName = ""
+	}
+	launchOptions, err := configToDispatch(runconfig.Config{
+		Run: runconfig.Run{Engine: runconfig.EngineJob},
+		Policy: runconfig.Policy{
+			Namespace: "team-alpha",
+			Profile:   profileName,
+			Queue:     spec.explicitQueue,
+			Team:      spec.explicitTeam,
+			Lane:      "training",
+		},
+	}, "tau.yaml")
 	if err != nil {
-		t.Fatalf("applyWorkspaceDefaultsWithConnection: %v", err)
+		t.Fatalf("configToDispatch: %v", err)
+	}
+	conn := f.launchConnection
+	if spec.clearConnQueue {
+		conn.Queue = ""
+		conn.ClusterQueue = ""
+		conn.QueueVerified = false
+	}
+	if !spec.noWorkspace {
+		launchOptions, err = applyWorkspaceDefaultsWithConnection(launchOptions, f.launchWorkspace, "train", conn)
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaultsWithConnection: %v", err)
+		}
 	}
 	launchOptions, err = selectRunWorkloadProfile(
 		context.Background(),
@@ -898,7 +937,7 @@ func (f retryPlacementTestFixture) retryOpts(t *testing.T, explicitTeam string) 
 	opts.namespace = "team-alpha"
 	opts.kubeContext = "retry-context"
 	opts.systemNamespace = "custom-tau-system"
-	opts.connection = f.launchConnection
+	opts.connection = conn
 	opts.dispatch = launchOptions
 	return opts
 }
@@ -919,10 +958,21 @@ func (f retryPlacementTestFixture) hooks(t *testing.T, spec retryHookSpec) retry
 			return spec.verifyQueue(ctx, kubeContext, kubeconfigPath, namespace, queue)
 		},
 		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
-			if spec.profile == nil {
+			if len(spec.profiles) == 0 {
 				t.Fatalf("unexpected resolveProfile call for team=%q queue=%q", dispatch.team, dispatch.queue)
 			}
-			return selectRunWorkloadProfile(ctx, dispatch, testRunProviderForResolved(t, 12, *spec.profile))
+			if spec.onProfile != nil {
+				spec.onProfile(dispatch)
+			}
+			snapshot, err := profile.NewProfileSetSnapshot(12, spec.profiles)
+			if err != nil {
+				t.Fatalf("NewProfileSetSnapshot: %v", err)
+			}
+			provider, err := profile.NewSnapshotProvider(snapshot)
+			if err != nil {
+				t.Fatalf("NewSnapshotProvider: %v", err)
+			}
+			return selectRunWorkloadProfile(ctx, dispatch, provider)
 		},
 	}
 }
@@ -949,13 +999,21 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 	newCQProfile := f.profile(12, "new-cq")
 	oldCQProfile := f.profile(12, "old-cq")
 	multiTeamProfile := f.profile(12, "old-cq", "research", "platform")
+	researchAutoProfile := f.namedProfile("azure.research.training.s", "research-queue", 11, "old-cq", "research")
+	researchAutoProfileRetry := f.namedProfile("azure.research.training.s", "research-queue", 12, "old-cq", "research")
+	platformAutoProfile := f.namedProfile("azure.platform.training.s", "platform-queue", 12, "old-cq", "platform")
+	renamedResearchProfile := f.namedProfile("azure.research.training.s", "platform-queue", 12, "old-cq", "research")
 
 	placementCases := []struct {
 		name              string
-		explicitTeam      string
+		launch            retryLaunchSpec
 		workspace         tauworkspace.Workspace
-		profile           *profile.ResolvedWorkloadProfile
+		profiles          []profile.ResolvedWorkloadProfile
 		verifiedQueueCQ   string
+		wantProfileInputQ string
+		wantQueue         string
+		wantQueueAuto     bool
+		wantProfileName   string
 		wantClusterQueue  string
 		wantTeam          string
 		wantWorkspaceTeam string
@@ -965,8 +1023,9 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		{
 			name:              "refreshes compatible team queue alias backing",
 			workspace:         aliasWorkspace,
-			profile:           &newCQProfile,
+			profiles:          []profile.ResolvedWorkloadProfile{newCQProfile},
 			verifiedQueueCQ:   "new-cq",
+			wantQueue:         "jobqueue",
 			wantClusterQueue:  "new-cq",
 			wantTeam:          "research",
 			wantWorkspaceTeam: "research",
@@ -975,7 +1034,7 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		{
 			name:              "rejects compatible team queue alias backing drift",
 			workspace:         aliasWorkspace,
-			profile:           &newCQProfile,
+			profiles:          []profile.ResolvedWorkloadProfile{newCQProfile},
 			verifiedQueueCQ:   "drifted-cq",
 			wantErrSubstrings: []string{`"drifted-cq"`, `"new-cq"`},
 		},
@@ -987,7 +1046,8 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		{
 			name:              "preserves managed workspace ClusterQueue exception on retry",
 			workspace:         managedWorkspace,
-			profile:           &oldCQProfile,
+			profiles:          []profile.ResolvedWorkloadProfile{oldCQProfile},
+			wantQueue:         "jobqueue",
 			wantClusterQueue:  "tau-ws-training",
 			wantTeam:          "research",
 			wantWorkspaceTeam: "research",
@@ -996,7 +1056,8 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		{
 			name:              "follows moved workspace team when policy.team was omitted",
 			workspace:         movedTeamWorkspace,
-			profile:           &multiTeamProfile,
+			profiles:          []profile.ResolvedWorkloadProfile{multiTeamProfile},
+			wantQueue:         "jobqueue",
 			wantClusterQueue:  "old-cq",
 			wantTeam:          "platform",
 			wantWorkspaceTeam: "platform",
@@ -1004,29 +1065,69 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		},
 		{
 			name:              "keeps explicit policy.team pinned when workspace moves to another team",
-			explicitTeam:      "research",
+			launch:            retryLaunchSpec{explicitTeam: "research"},
 			workspace:         movedTeamWorkspace,
 			wantErrSubstrings: []string{`policy.team "research" conflicts with TauWorkspace team "platform"`},
 		},
 		{
 			name:              "clears inherited workspace team when workspace becomes teamless",
 			workspace:         teamlessWorkspace,
-			profile:           &multiTeamProfile,
+			profiles:          []profile.ResolvedWorkloadProfile{multiTeamProfile},
 			wantErrSubstrings: []string{`does not authorize team ""`},
 		},
 		{
 			name:             "preserves explicit policy.team when workspace becomes teamless",
-			explicitTeam:     "research",
+			launch:           retryLaunchSpec{explicitTeam: "research"},
 			workspace:        teamlessWorkspace,
-			profile:          &multiTeamProfile,
+			profiles:         []profile.ResolvedWorkloadProfile{multiTeamProfile},
+			wantQueue:        "jobqueue",
 			wantClusterQueue: "old-cq",
 			wantTeam:         "research",
+		},
+		{
+			name: "preserves policy.queue auto when moved workspace implicit profile selects another LocalQueue on same ClusterQueue",
+			launch: retryLaunchSpec{
+				explicitQueue:   "auto",
+				implicitProfile: true,
+				launchProfile:   &researchAutoProfile,
+			},
+			workspace:         movedTeamWorkspace,
+			profiles:          []profile.ResolvedWorkloadProfile{researchAutoProfileRetry, platformAutoProfile},
+			wantProfileInputQ: "auto",
+			wantQueue:         "platform-queue",
+			wantQueueAuto:     true,
+			wantProfileName:   "azure.platform.training.s",
+			wantClusterQueue:  "old-cq",
+			wantTeam:          "platform",
+			wantWorkspaceTeam: "platform",
+			wantTeamFromWS:    true,
+		},
+		{
+			name: "keeps explicit policy.queue pinned when workspace switches LocalQueue",
+			launch: retryLaunchSpec{
+				explicitQueue:  "jobqueue",
+				clearConnQueue: true,
+			},
+			workspace:         switchedWorkspace,
+			wantErrSubstrings: []string{`queue "jobqueue" conflicts with TauWorkspace "training" LocalQueue "queue-b"`},
+		},
+		{
+			name: "keeps explicit policy.queue pinned when profile selects another LocalQueue on same ClusterQueue",
+			launch: retryLaunchSpec{
+				explicitTeam:    "research",
+				explicitQueue:   "research-queue",
+				implicitProfile: true,
+				launchProfile:   &researchAutoProfile,
+				noWorkspace:     true,
+			},
+			profiles:          []profile.ResolvedWorkloadProfile{renamedResearchProfile},
+			wantErrSubstrings: []string{`policy.queue="research-queue" conflicts with authoritative workload profile "azure.research.training.s" value "platform-queue"`},
 		},
 	}
 
 	for _, tc := range placementCases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := f.retryOpts(t, tc.explicitTeam)
+			opts := f.retryOpts(t, tc.launch)
 			verifyCalls := 0
 			var verifyQueue compatibleQueueVerifyFunc
 			if tc.verifiedQueueCQ != "" {
@@ -1038,6 +1139,14 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 					return tc.verifiedQueueCQ, nil
 				}
 			}
+			var onProfile func(unresolvedRunOptions)
+			if tc.wantProfileInputQ != "" {
+				onProfile = func(dispatch unresolvedRunOptions) {
+					if dispatch.queue != tc.wantProfileInputQ {
+						t.Fatalf("profile input queue = %q, want %q", dispatch.queue, tc.wantProfileInputQ)
+					}
+				}
+			}
 
 			got, err := resolveRetryDispatch(
 				context.Background(),
@@ -1046,8 +1155,9 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 				opts.dispatch,
 				f.hooks(t, retryHookSpec{
 					workspace:   tc.workspace,
-					profile:     tc.profile,
+					profiles:    tc.profiles,
 					verifyQueue: verifyQueue,
+					onProfile:   onProfile,
 				}),
 			)
 			if tc.verifiedQueueCQ != "" && verifyCalls != 1 {
@@ -1067,7 +1177,13 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 			if err != nil {
 				t.Fatalf("resolveRetryDispatch() unexpected error: %v", err)
 			}
-			if got.queue != "jobqueue" ||
+			wantProfileName := tc.wantProfileName
+			if wantProfileName == "" {
+				wantProfileName = "azure.research.training.s"
+			}
+			if got.queue != tc.wantQueue ||
+				got.queueAuto != tc.wantQueueAuto ||
+				got.profileName != wantProfileName ||
 				got.workspaceClusterQueue != tc.wantClusterQueue ||
 				got.selectedWorkloadProfile == nil ||
 				got.selectedWorkloadProfile.ClusterQueue != tc.wantClusterQueue ||
@@ -1076,8 +1192,10 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 				got.teamFromWorkspace != tc.wantTeamFromWS ||
 				got.teamInferred {
 				t.Fatalf(
-					"refreshed dispatch = queue:%q workspaceCQ:%q profileCQ:%v team:%q workspaceTeam:%q fromWS:%t inferred:%t",
+					"refreshed dispatch = queue:%q auto:%t profile:%q workspaceCQ:%q profileCQ:%v team:%q workspaceTeam:%q fromWS:%t inferred:%t",
 					got.queue,
+					got.queueAuto,
+					got.profileName,
 					got.workspaceClusterQueue,
 					got.selectedWorkloadProfile,
 					got.team,
@@ -1089,8 +1207,64 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 		})
 	}
 
+	t.Run("preserves policy.queue auto across capacity wait when workspace moves teams", func(t *testing.T) {
+		opts := f.retryOpts(t, retryLaunchSpec{
+			explicitQueue:   "auto",
+			implicitProfile: true,
+			launchProfile:   &researchAutoProfile,
+		})
+		// Ensure queueAuto still overrides an explicit queue mark from callers that bypass configToDispatch.
+		opts.dispatch.explicitPolicyFields["queue"] = true
+
+		var out bytes.Buffer
+		polls := 0
+		got, err := awaitHotVolumeCapacity(
+			context.Background(),
+			&out,
+			func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				ws := f.launchWorkspace
+				if polls >= 2 {
+					ws = movedTeamWorkspace
+				}
+				resolved, err := resolveRetryDispatch(ctx, f.cmd, opts, dispatch, f.hooks(t, retryHookSpec{
+					workspace: ws,
+					profiles:  []profile.ResolvedWorkloadProfile{researchAutoProfileRetry, platformAutoProfile},
+					onProfile: func(in unresolvedRunOptions) {
+						if in.queue != "auto" {
+							t.Fatalf("poll %d profile input queue = %q, want auto", polls, in.queue)
+						}
+					},
+				}))
+				if err != nil {
+					return resolved, err
+				}
+				if polls == 1 {
+					selected := *resolved.selectedWorkloadProfile
+					selected.Selection.HotVolumeCapacityDeferred = true
+					resolved.selectedWorkloadProfile = &selected
+				}
+				return resolved, nil
+			},
+			opts.dispatch,
+			time.Minute,
+			time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("awaitHotVolumeCapacity() unexpected error: %v", err)
+		}
+		if polls != 2 || hotVolumeCapacityDeferred(got) ||
+			got.queue != "platform-queue" || !got.queueAuto ||
+			got.profileName != "azure.platform.training.s" ||
+			got.team != "platform" ||
+			got.selectedWorkloadProfile.ClusterQueue != "old-cq" {
+			t.Fatalf("capacity wait result = polls:%d queue:%q auto:%t profile:%q team:%q deferred:%t",
+				polls, got.queue, got.queueAuto, got.profileName, got.team, hotVolumeCapacityDeferred(got))
+		}
+	})
+
 	t.Run("accepts recreated LocalQueue when workspace and profile both report new ClusterQueue", func(t *testing.T) {
-		opts := f.retryOpts(t, "")
+		opts := f.retryOpts(t, retryLaunchSpec{})
 		updatedWorkspace := f.launchWorkspace
 		updatedWorkspace.Status.Queue.ClusterQueue = "new-cq"
 		updatedProfile := f.profile(12, "new-cq")
@@ -1116,7 +1290,7 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 					opts.dispatch,
 					f.hooks(t, retryHookSpec{
 						workspace: updatedWorkspace,
-						profile:   &updatedProfile,
+						profiles:  []profile.ResolvedWorkloadProfile{updatedProfile},
 					}),
 				)
 				if err != nil {
@@ -1150,7 +1324,7 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 	})
 
 	t.Run("rejects genuine ClusterQueue mismatch before deleting failed workload", func(t *testing.T) {
-		opts := f.retryOpts(t, "")
+		opts := f.retryOpts(t, retryLaunchSpec{})
 		driftedWorkspace := f.launchWorkspace
 		driftedWorkspace.Status.Queue.ClusterQueue = "drifted-cq"
 
@@ -1168,7 +1342,7 @@ func TestResolveRetryDispatchRefreshesWorkspacePlacementBeforeProfileSelection(t
 					opts.dispatch,
 					f.hooks(t, retryHookSpec{
 						workspace: driftedWorkspace,
-						profile:   &oldCQProfile,
+						profiles:  []profile.ResolvedWorkloadProfile{oldCQProfile},
 					}),
 				)
 				return err

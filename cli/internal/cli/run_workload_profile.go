@@ -151,6 +151,7 @@ func selectRunWorkloadProfile(
 	if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
 		profileName = ""
 	}
+	restoreRequestedQueue(&o)
 	set, err := provider.ProfileSet(ctx)
 	if err != nil {
 		return o, err
@@ -292,6 +293,9 @@ func applySelectedWorkloadProfile(
 			"priority tier cannot be combined with explicit priority classes or disabled default priorities",
 		)
 	}
+	if !o.workspaceQueueResolved && isAutoQueue(o.queue) {
+		o.queueAuto = true
+	}
 	conflicts := []struct {
 		field    string
 		key      string
@@ -306,7 +310,7 @@ func applySelectedWorkloadProfile(
 	}
 	for _, conflict := range conflicts {
 		explicit := strings.TrimSpace(conflict.explicit)
-		if conflict.key == "queue" && !o.workspaceQueueResolved && strings.EqualFold(explicit, "auto") {
+		if conflict.key == "queue" && !o.workspaceQueueResolved && (o.queueAuto || isAutoQueue(explicit)) {
 			continue
 		}
 		wasExplicit := policyFieldWasExplicit(o, conflict.key, explicit != "")
@@ -428,6 +432,17 @@ func applySelectedWorkloadProfile(
 		ClusterQueue: clusterQueue,
 	}
 	return o, nil
+}
+
+func isAutoQueue(queue string) bool {
+	return strings.EqualFold(strings.TrimSpace(queue), "auto")
+}
+
+func restoreRequestedQueue(o *unresolvedRunOptions) {
+	if !o.workspaceQueueResolved && (o.queueAuto || isAutoQueue(o.queue)) {
+		o.queue = "auto"
+		o.queueAuto = true
+	}
 }
 
 func policyFieldWasExplicit(o unresolvedRunOptions, field string, fallback bool) bool {

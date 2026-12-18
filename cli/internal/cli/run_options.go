@@ -40,6 +40,7 @@ type runPlacement struct {
 	profileName               string
 	profileNameExplicit       bool
 	queue                     string
+	queueAuto                 bool
 	workloadProfileSnapshot   string
 	selectedWorkloadProfile   *selectedWorkloadProfile
 	deferHotVolumeCapacity    bool

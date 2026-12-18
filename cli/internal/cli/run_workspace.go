@@ -204,7 +204,7 @@ func applyWorkspaceDefaultsWithConnection(
 	}
 	o.namespace = workspaceNamespace
 	workspaceQueue := placement.LocalQueue
-	queueAuto := strings.EqualFold(strings.TrimSpace(o.queue), "auto")
+	queueAuto := o.queueAuto || isAutoQueue(o.queue)
 	if o.queue != "" && !queueAuto && o.queue != workspaceQueue {
 		return o, fmt.Errorf("queue %q conflicts with TauWorkspace %q LocalQueue %q", o.queue, w.Metadata.Name, workspaceQueue)
 	}
@@ -212,6 +212,8 @@ func applyWorkspaceDefaultsWithConnection(
 		o.queue = workspaceQueue
 		o.workspaceQueueResolved = workspaceQueue != ""
 		o.workspaceClusterQueue = placement.ClusterQueue
+	} else {
+		o.queueAuto = true
 	}
 	if o.priorityTier == "" {
 		o.priorityTier = workspacePriorityTier(w.Spec.Defaults.Priority)

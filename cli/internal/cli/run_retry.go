@@ -90,6 +90,7 @@ func refreshRetryWorkspacePlacement(
 	dispatch unresolvedRunOptions,
 	hooks retryResolutionHooks,
 ) (unresolvedRunOptions, error) {
+	restoreRequestedQueue(&dispatch)
 	workspaceName := strings.TrimSpace(dispatch.workspace)
 	if workspaceName == "" || strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
 		return dispatch, nil
