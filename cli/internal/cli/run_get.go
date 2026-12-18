@@ -29,6 +29,7 @@ type runResultRef struct {
 	Publication        string
 	PublicationID      string
 	CheckpointArtifact string
+	StorageMounts      []mountedPVC
 }
 
 func cleanRelativeArtifact(artifact string) (string, error) {
@@ -93,6 +94,7 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 					return err
 				}
 			}
+			recordedPVC := ref.PVC
 			if pathOverride != "" {
 				ref.Path = pathOverride
 			}
@@ -112,6 +114,10 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 			}
 			if ref.Publication == artifactpublish.ModeStaged && strings.TrimSpace(ref.PublicationID) == "" {
 				return fmt.Errorf("staged artifact publication has no generation ID")
+			}
+			helperPath, err := resolveRunGetHelperPath(ref, recordedPVC, pathOverride, pvcOverride)
+			if err != nil {
+				return err
 			}
 
 			r := kube.New(resolvedContext)
@@ -136,7 +142,7 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 							return execStreamPVCDirectoryToDest(ctx, resolvedContext, ns, podName, ref.PVC, dirPath, destPath)
 						},
 					}
-					return executeRunGet(cmd.Context(), cmd, output, ref, artifact, dest, client)
+					return executeRunGet(cmd.Context(), cmd, output, ref, helperPath, artifact, dest, client)
 				},
 			)
 		},
@@ -148,6 +154,37 @@ or already deleted workload with no Tau result annotations, pass both flags.`,
 	cmd.Flags().StringVar(&pvcOverride, "pvc", "", "override the recorded result PVC")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or raw (human-readable), or json (machine-readable)")
 	return cmd
+}
+
+func resolveRunGetHelperPath(ref runResultRef, recordedPVC, pathOverride, pvcOverride string) (string, error) {
+	if len(ref.StorageMounts) == 0 {
+		return ref.Path, nil
+	}
+	if pvcOverride != "" && recordedPVC != "" && pvcOverride != recordedPVC {
+		return ref.Path, nil
+	}
+	cleanPath := path.Clean(strings.TrimSpace(ref.Path))
+	if !path.IsAbs(cleanPath) {
+		return ref.Path, nil
+	}
+	match, ok := matchLongestPVCMount(cleanPath, ref.StorageMounts)
+	if !ok {
+		if pathOverride != "" || pvcOverride != "" {
+			return ref.Path, nil
+		}
+		return "", fmt.Errorf("result path %q is not under any recorded PVC mount in %s", ref.Path, workloadmeta.AnnotationStorageMounts)
+	}
+	if match.pvc != ref.PVC {
+		if pathOverride != "" || pvcOverride != "" {
+			return ref.Path, nil
+		}
+		return "", fmt.Errorf("recorded result PVC %q conflicts with effective mount PVC %q at %q", ref.PVC, match.pvc, path.Clean(match.path))
+	}
+	translated, ok := translatePathToHelperMount(cleanPath, match.path)
+	if !ok {
+		return ref.Path, nil
+	}
+	return translated, nil
 }
 
 func runResultRefFor(ctx context.Context, kubeContext, namespace, name string) (runResultRef, error) {
@@ -205,12 +242,17 @@ func parseRunResultRef(raw []byte, resource string) (runResultRef, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return runResultRef{}, fmt.Errorf("parse run %s json: %w", resource, err)
 	}
+	mounts, err := parseRecordedMountedPVCs(obj.Metadata.Annotations[workloadmeta.AnnotationStorageMounts])
+	if err != nil {
+		return runResultRef{}, fmt.Errorf("parse %s annotation on %s: %w", workloadmeta.AnnotationStorageMounts, resource, err)
+	}
 	return runResultRef{
 		Path:               obj.Metadata.Annotations[workloadmeta.AnnotationResultPath],
 		PVC:                obj.Metadata.Annotations[workloadmeta.AnnotationResultPVC],
 		Publication:        obj.Metadata.Annotations[workloadmeta.AnnotationArtifactPublication],
 		PublicationID:      obj.Metadata.Annotations[workloadmeta.AnnotationArtifactPublicationID],
 		CheckpointArtifact: obj.Metadata.Annotations[workloadmeta.AnnotationCheckpointArtifact],
+		StorageMounts:      mounts,
 	}, nil
 }
 
@@ -227,6 +269,7 @@ func executeRunGet(
 	cmd *cobra.Command,
 	output string,
 	ref runResultRef,
+	helperPath string,
 	artifact, dest string,
 	client runGetPVCClient,
 ) error {
@@ -239,13 +282,21 @@ func executeRunGet(
 		}
 	}
 
-	resultPath := ref.Path
+	displayPath := ref.Path
+	if helperPath == "" {
+		var err error
+		helperPath, err = resolveRunGetHelperPath(ref, ref.PVC, "", "")
+		if err != nil {
+			return err
+		}
+	}
 	if ref.Publication == artifactpublish.ModeStaged {
 		if strings.TrimSpace(ref.PublicationID) == "" {
 			return fmt.Errorf("staged artifact publication has no generation ID")
 		}
-		resultPath = path.Join(ref.Path, artifactpublish.GenerationsDir, ref.PublicationID)
-		marker := path.Join(resultPath, artifactpublish.CompletionMarker)
+		displayPath = path.Join(displayPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		helperPath = path.Join(helperPath, artifactpublish.GenerationsDir, ref.PublicationID)
+		marker := path.Join(helperPath, artifactpublish.CompletionMarker)
 		raw, err := client.fetchFile(ctx, marker)
 		if err != nil {
 			return fmt.Errorf("staged artifacts are not completely published: %w", err)
@@ -255,53 +306,55 @@ func executeRunGet(
 		}
 	}
 
-	resultType, err := client.probeType(ctx, resultPath)
+	resultType, err := client.probeType(ctx, helperPath)
 	if err != nil {
 		return err
 	}
 
-	targetPath := resultPath
+	targetDisplayPath := displayPath
+	targetHelperPath := helperPath
 	targetType := resultType
 	if artifact != "" {
 		switch resultType {
 		case pvcObjectTypeDir:
-			targetPath = path.Join(resultPath, cleanArtifact)
-			targetType, err = client.probeType(ctx, targetPath)
+			targetDisplayPath = path.Join(displayPath, cleanArtifact)
+			targetHelperPath = path.Join(helperPath, cleanArtifact)
+			targetType, err = client.probeType(ctx, targetHelperPath)
 			if err != nil {
 				return err
 			}
 		case pvcObjectTypeFile:
-			return fmt.Errorf("--artifact %q requires a directory result path, but %s on PVC %s is a file", artifact, resultPath, ref.PVC)
+			return fmt.Errorf("--artifact %q requires a directory result path, but %s on PVC %s is a file", artifact, displayPath, ref.PVC)
 		case pvcObjectTypeMissing:
-			return fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", resultPath, ref.PVC)
+			return fmt.Errorf("result directory not found at %s on PVC %s — has the run finished?", displayPath, ref.PVC)
 		default:
-			return fmt.Errorf("result path %s on PVC %s is neither a regular file nor a directory", resultPath, ref.PVC)
+			return fmt.Errorf("result path %s on PVC %s is neither a regular file nor a directory", displayPath, ref.PVC)
 		}
 	}
 
 	switch targetType {
 	case pvcObjectTypeFile:
 		if dest != "" {
-			savedPath, totalBytes, err := client.streamFile(ctx, targetPath, dest)
+			savedPath, totalBytes, err := client.streamFile(ctx, targetHelperPath, dest)
 			if err != nil {
 				return err
 			}
-			return writeRunGetSaved(cmd, output, targetPath, ref.PVC, savedPath, 0, totalBytes, false)
+			return writeRunGetSaved(cmd, output, targetDisplayPath, ref.PVC, savedPath, 0, totalBytes, false)
 		}
-		raw, err := client.fetchFile(ctx, targetPath)
+		raw, err := client.fetchFile(ctx, targetHelperPath)
 		if err != nil {
 			return err
 		}
-		return writeRunGet(cmd, output, raw, nil, targetPath, ref.PVC, "")
+		return writeRunGet(cmd, output, raw, nil, targetDisplayPath, ref.PVC, "")
 	case pvcObjectTypeDir:
 		if dest != "" {
-			fileCount, totalBytes, err := client.streamDir(ctx, targetPath, dest)
+			fileCount, totalBytes, err := client.streamDir(ctx, targetHelperPath, dest)
 			if err != nil {
 				return err
 			}
-			return writeRunGetSaved(cmd, output, targetPath, ref.PVC, dest, fileCount, totalBytes, true)
+			return writeRunGetSaved(cmd, output, targetDisplayPath, ref.PVC, dest, fileCount, totalBytes, true)
 		}
-		entries, err := client.listDir(ctx, targetPath)
+		entries, err := client.listDir(ctx, targetHelperPath)
 		if err != nil {
 			return err
 		}
@@ -309,11 +362,11 @@ func executeRunGet(
 		if artifact != "" {
 			checkpointArtifact = ""
 		}
-		return writeRunGet(cmd, output, nil, entries, targetPath, ref.PVC, checkpointArtifact)
+		return writeRunGet(cmd, output, nil, entries, targetDisplayPath, ref.PVC, checkpointArtifact)
 	case pvcObjectTypeMissing:
-		return fmt.Errorf("result artifact not found at %s on PVC %s — has the run finished?", targetPath, ref.PVC)
+		return fmt.Errorf("result artifact not found at %s on PVC %s — has the run finished?", targetDisplayPath, ref.PVC)
 	default:
-		return fmt.Errorf("result artifact %s on PVC %s is neither a regular file nor a directory", targetPath, ref.PVC)
+		return fmt.Errorf("result artifact %s on PVC %s is neither a regular file nor a directory", targetDisplayPath, ref.PVC)
 	}
 }
 

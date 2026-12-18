@@ -28,6 +28,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/Azure/taugrid/cli/internal/artifactindex"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/kube"
 )
@@ -111,19 +112,189 @@ func fetchManagedWorkflowArtifacts(ctx context.Context, kubeContext, namespace, 
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
-	path := storage.DurableFinetuneArtifactsFile(runName)
-	raw, err := fetchPVCFile(ctx, kubeContext, namespace, runName, pvcName, path)
+	reader := kube.New(kubeContext)
+	return resolveManagedWorkflowArtifactsWithDeps(
+		ctx,
+		runName,
+		pvcName,
+		func(ctx context.Context, name string) (string, bool, error) {
+			return lookupWorkloadCheckpointRunDir(ctx, reader, namespace, name)
+		},
+		func(ctx context.Context, dirPath string) ([]string, error) {
+			return fetchPVCArtifactIndexEntries(ctx, kubeContext, namespace, runName, pvcName, dirPath)
+		},
+		func(ctx context.Context, filePath string) ([]byte, error) {
+			return fetchPVCFile(ctx, kubeContext, namespace, runName, pvcName, filePath)
+		},
+	)
+}
+
+func resolveManagedWorkflowArtifactsWithDeps(
+	ctx context.Context,
+	runName, pvcName string,
+	lookupWorkload func(context.Context, string) (string, bool, error),
+	listIndexes func(context.Context, string) ([]string, error),
+	readFile func(context.Context, string) ([]byte, error),
+) ([]byte, string, error) {
+	runName = strings.TrimSpace(runName)
+	if runName == "" {
+		return nil, "", fmt.Errorf("finetune run name is required")
+	}
+	if err := artifactindex.ValidateRunDir(runName); err != nil {
+		return nil, "", err
+	}
+	if pvcName == "" {
+		pvcName = defaultTauPVCName
+	}
+	readIndex := func(indexPath string) ([]byte, string, error) {
+		raw, err := readFile(ctx, indexPath)
+		if err != nil {
+			if strings.Contains(err.Error(), "result artifact not found at ") {
+				return nil, indexPath, fmt.Errorf(
+					"artifact index not found at %s on PVC %s — has the run finished durable checkpoint finalization?",
+					indexPath,
+					pvcName,
+				)
+			}
+			return nil, indexPath, err
+		}
+		return raw, indexPath, nil
+	}
+
+	if strings.Contains(runName, "/") {
+		return readIndex(storage.DurableFinetuneArtifactsFile(runName))
+	}
+
+	if lookupWorkload != nil {
+		recordedRunDir, found, err := lookupWorkload(ctx, runName)
+		if err != nil {
+			return nil, "", err
+		}
+		if found {
+			return readIndex(storage.DurableFinetuneArtifactsFile(recordedRunDir))
+		}
+	}
+
+	runDir := storage.DurableFinetuneDir(runName)
+	entries, err := listIndexes(ctx, runDir)
 	if err != nil {
-		if strings.Contains(err.Error(), "result artifact not found at ") {
-			return nil, path, fmt.Errorf(
-				"artifact index not found at %s on PVC %s — has the run finished durable checkpoint finalization?",
-				path,
+		if isPVCNotFound(err) {
+			return nil, storage.DurableFinetuneArtifactsFile(runName), fmt.Errorf(
+				"artifact index not found at %s (or %s/<generation>/%s) on PVC %s — has the run finished durable checkpoint finalization?",
+				storage.DurableFinetuneArtifactsFile(runName),
+				runDir,
+				storage.FinetuneArtifactsFile,
 				pvcName,
 			)
 		}
-		return nil, path, err
+		return nil, "", err
 	}
-	return raw, path, nil
+	indexPath, err := selectManagedWorkflowArtifactIndexPath(runName, pvcName, entries)
+	if err != nil {
+		return nil, "", err
+	}
+	return readIndex(indexPath)
+}
+
+func selectManagedWorkflowArtifactIndexPath(runName, pvcName string, entries []string) (string, error) {
+	type candidate struct {
+		ref  string
+		path string
+	}
+	seen := map[string]bool{}
+	var matches []candidate
+	for _, rawEntry := range entries {
+		entry := path.Clean(strings.TrimPrefix(strings.TrimSpace(rawEntry), "./"))
+		switch {
+		case entry == storage.FinetuneArtifactsFile:
+			if !seen[runName] {
+				seen[runName] = true
+				matches = append(matches, candidate{
+					ref:  runName,
+					path: storage.DurableFinetuneArtifactsFile(runName),
+				})
+			}
+		case strings.Contains(entry, "/"):
+			parts := strings.Split(entry, "/")
+			if len(parts) != 2 || parts[0] == storage.FinetuneArtifactsDir || parts[1] != storage.FinetuneArtifactsFile {
+				continue
+			}
+			if err := artifactindex.ValidateRunDir(parts[0]); err != nil {
+				continue
+			}
+			ref := runName + "/" + parts[0]
+			if !seen[ref] {
+				seen[ref] = true
+				matches = append(matches, candidate{
+					ref:  ref,
+					path: storage.DurableFinetuneArtifactsFile(ref),
+				})
+			}
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].ref < matches[j].ref })
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf(
+			"artifact index not found at %s (or %s/<generation>/%s) on PVC %s — has the run finished durable checkpoint finalization?",
+			storage.DurableFinetuneArtifactsFile(runName),
+			storage.DurableFinetuneDir(runName),
+			storage.FinetuneArtifactsFile,
+			pvcName,
+		)
+	case 1:
+		return matches[0].path, nil
+	default:
+		refs := make([]string, 0, len(matches))
+		for _, m := range matches {
+			refs = append(refs, m.ref)
+		}
+		return "", fmt.Errorf(
+			"finetune run %q is ambiguous on PVC %s: found multiple artifact indexes (%s); specify %s/<generation> or pass --checkpoint explicitly",
+			runName,
+			pvcName,
+			strings.Join(refs, ", "),
+			runName,
+		)
+	}
+}
+
+func lookupWorkloadCheckpointRunDir(ctx context.Context, reader runResultReader, namespace, runName string) (string, bool, error) {
+	if reader == nil || strings.TrimSpace(namespace) == "" {
+		return "", false, nil
+	}
+	var matches []string
+	for _, resource := range []string{"job", "rayjob.ray.io"} {
+		out, err := reader.Raw(ctx, []string{"get", resource, runName, "-n", namespace, "-o", "json", "--ignore-not-found"}, nil)
+		if err != nil {
+			if isUnknownResourceError(err) || helperPlacementDiscoveryDenied(err) {
+				continue
+			}
+			return "", false, fmt.Errorf("lookup %s %s/%s checkpoint directory: %w", resource, namespace, runName, err)
+		}
+		if strings.TrimSpace(out) == "" {
+			continue
+		}
+		var obj struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			return "", false, fmt.Errorf("parse %s %s/%s json: %w", resource, namespace, runName, err)
+		}
+		matches = append(matches, recordedCheckpointRunDir(obj.Metadata.Annotations))
+	}
+	if len(matches) > 1 {
+		return "", false, fmt.Errorf("run workload %s/%s is ambiguous: both Job and RayJob exist; specify %s/<generation> or delete the stale resource", namespace, runName, runName)
+	}
+	if len(matches) == 1 {
+		recorded := matches[0]
+		if recorded == runName || strings.HasPrefix(recorded, runName+"/") {
+			return recorded, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func fetchFirstPVCFile(ctx context.Context, kubeContext, namespace, runName, pvcName string, paths []string) ([]byte, string, error) {
@@ -1649,6 +1820,14 @@ func stageTarStreamWithCaseSensitivity(r io.Reader, dest string, forceCaseInsens
 }
 
 func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
+	return fetchPVCListWithScript(ctx, kubeContext, namespace, runName, pvcName, dirPath, pvcListHelperScript(false))
+}
+
+func fetchPVCArtifactIndexEntries(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath string) ([]string, error) {
+	return fetchPVCListWithScript(ctx, kubeContext, namespace, runName, pvcName, dirPath, pvcArtifactIndexListScript())
+}
+
+func fetchPVCListWithScript(ctx context.Context, kubeContext, namespace, runName, pvcName, dirPath, script string) ([]string, error) {
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
@@ -1665,7 +1844,7 @@ func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName,
 		Image:     pvcHelperImage,
 		PVCName:   pvcName,
 		TTLSec:    int(pvcHelperPodTTL.Seconds()),
-		Script:    pvcListHelperScript(false),
+		Script:    script,
 		ScriptArgs: []string{
 			dirPath,
 			completionMarker,
@@ -1713,10 +1892,20 @@ func fetchPVCList(ctx context.Context, kubeContext, namespace, runName, pvcName,
 }
 
 func pvcListHelperScript(recursive bool) string {
-	maxDepth := "-maxdepth 1"
-	lockSetup := "lock_file=\"\"\n"
+	findFilter := "-maxdepth 1"
 	if recursive {
-		maxDepth = ""
+		findFilter = ""
+	}
+	return pvcListHelperScriptWithFilter(findFilter, recursive)
+}
+
+func pvcArtifactIndexListScript() string {
+	return pvcListHelperScriptWithFilter("-maxdepth 2 -type f -name "+shellSingleQuote(storage.FinetuneArtifactsFile), false)
+}
+
+func pvcListHelperScriptWithFilter(findFilter string, useLock bool) string {
+	lockSetup := "lock_file=\"\"\n"
+	if useLock {
 		lockSetup = "lock_file=${4:-}\n"
 	}
 	return "dir=$1\ncompletion_marker=$2\nsettle_seconds=$3\n" +
@@ -1761,7 +1950,7 @@ if ! find "$root" -mindepth 1 %s -exec sh -c '
   exit 3
 fi
 printf '%%s\n' "$completion_marker"
-`, pvcHelperNotFoundMarker, pvcHelperBase64MissingMarker, pvcHelperListFailedMarker, maxDepth, pvcHelperListFailedMarker)
+`, pvcHelperNotFoundMarker, pvcHelperBase64MissingMarker, pvcHelperListFailedMarker, findFilter, pvcHelperListFailedMarker)
 }
 
 func decodePVCListLogs(dirPath, pvcName, completionMarker, logs string) ([]string, error) {
@@ -1803,9 +1992,9 @@ func validatePVCArtifactVisible(ctx context.Context, kubeContext, namespace, run
 	if pvcName == "" {
 		pvcName = defaultTauPVCName
 	}
-	podName := fmt.Sprintf("tau-artifact-probe-%s-%d", sanitizePodName(runName), time.Now().Unix())
-	if len(podName) > 60 {
-		podName = podName[:60]
+	podName, err := pvcHelperPodName("tau-artifact-probe", runName)
+	if err != nil {
+		return err
 	}
 	script := fmt.Sprintf(`path=%s
 expected=%d

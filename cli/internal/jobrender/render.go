@@ -62,6 +62,7 @@ type Options struct {
 	ScriptArgs []string
 
 	CheckpointArtifact string
+	CheckpointRunDir   string
 
 	HotSize string
 
@@ -268,9 +269,13 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 		if !storagePlan.HasWritableDurableData {
 			return nil, fmt.Errorf("storage.checkpoint requires writable durable PVC storage to write the artifact index")
 		}
+		if err := artifactindex.ValidateRunDir(o.CheckpointRunDir); err != nil {
+			return nil, err
+		}
 		cmd = artifactindex.WrapCommand(cmd, artifactindex.Config{
 			Artifact:     o.CheckpointArtifact,
 			Run:          o.Name,
+			RunDir:       strings.TrimSpace(o.CheckpointRunDir),
 			ResourceName: o.Name,
 			Namespace:    o.Namespace,
 		})
@@ -979,6 +984,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		annotations := map[string]any{}
 		if checkpointArtifact != "" {
 			annotations[workloadmeta.AnnotationCheckpointArtifact] = checkpointArtifact
+			if checkpointRunDir := strings.TrimSpace(o.CheckpointRunDir); checkpointRunDir != "" {
+				annotations[workloadmeta.AnnotationCheckpointDir] = storage.DurableFinetuneDir(checkpointRunDir)
+			}
 		}
 		for k, v := range o.Annotations {
 			if k != "" && v != "" {

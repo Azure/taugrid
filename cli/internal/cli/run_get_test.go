@@ -101,7 +101,7 @@ func TestExecuteRunGetDispatchesByPVCObjectType(t *testing.T) {
 		cmd := &cobra.Command{}
 		var out bytes.Buffer
 		cmd.SetOut(&out)
-		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, tc.artifact, tc.dest, client)
+		err := executeRunGet(context.Background(), cmd, tc.output, tc.ref, "", tc.artifact, tc.dest, client)
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.wantErr)
@@ -340,6 +340,214 @@ func TestRunGetStaysQuietWhenArtifactsPresent(t *testing.T) {
 	}
 	if got := out.String(); strings.Contains(got, "storage.checkpoint") {
 		t.Errorf("missing-checkpoint diagnostic shown for a run with artifacts:\n%s", got)
+	}
+}
+
+func TestExecuteRunGetTranslatesPathsRelativeToSelectedMount(t *testing.T) {
+	const nestedMounts = `[{"source":"pvc","path":"/data","source_ref":"outer"},{"source":"pvc","path":"/data/runs","source_ref":"inner"}]`
+	makeRef := func(t *testing.T, anns map[string]string) runResultRef {
+		t.Helper()
+		var parts []string
+		for k, v := range anns {
+			parts = append(parts, `"`+k+`":"`+strings.ReplaceAll(v, `"`, `\"`)+`"`)
+		}
+		ref, err := parseRunResultRef([]byte(`{"metadata":{"annotations":{`+strings.Join(parts, ",")+`}}}`), "job")
+		if err != nil {
+			t.Fatalf("parseRunResultRef: %v", err)
+		}
+		return ref
+	}
+
+	for _, tc := range []struct {
+		name               string
+		anns               map[string]string
+		artifact           string
+		dest               string
+		output             string
+		types              map[string]pvcObjectType
+		fileBody           string
+		wantFilePath       string
+		wantStreamFilePath string
+		wantListPath       string
+		wantStreamDirPath  string
+		wantOut            string
+		wantErr            string
+		forbidRead         bool
+	}{
+		{
+			name:         "single file under nested mount",
+			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1/metrics.json": pvcObjectTypeFile},
+			fileBody:     `{"loss":0.1}`,
+			wantFilePath: "/data/j1/metrics.json",
+		},
+		{
+			name:               "single file --dest under nested mount",
+			anns:               map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			dest:               "./out",
+			output:             "json",
+			types:              map[string]pvcObjectType{"/data/j1/metrics.json": pvcObjectTypeFile},
+			fileBody:           `{"loss":0.1}`,
+			wantStreamFilePath: "/data/j1/metrics.json",
+			wantOut:            `"path": "/data/runs/j1/metrics.json"`,
+		},
+		{
+			name:         "directory listing under nested mount",
+			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			output:       "table",
+			types:        map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir},
+			wantListPath: "/data/j1",
+			wantOut:      "PATH: /data/runs/j1 (directory)",
+		},
+		{
+			name:              "directory --dest under nested mount",
+			anns:              map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			dest:              "./out",
+			output:            "json",
+			types:             map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir},
+			wantStreamDirPath: "/data/j1",
+			wantOut:           `"path": "/data/runs/j1"`,
+		},
+		{
+			name:         "artifact under nested mount",
+			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			artifact:     "metrics.json",
+			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir, "/data/j1/metrics.json": pvcObjectTypeFile},
+			fileBody:     "ok",
+			wantFilePath: "/data/j1/metrics.json",
+		},
+		{
+			name:               "artifact file --dest under nested mount",
+			anns:               map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			artifact:           "metrics.json",
+			dest:               "./out",
+			output:             "json",
+			types:              map[string]pvcObjectType{"/data/j1": pvcObjectTypeDir, "/data/j1/metrics.json": pvcObjectTypeFile},
+			fileBody:           "ok",
+			wantStreamFilePath: "/data/j1/metrics.json",
+			wantOut:            `"path": "/data/runs/j1/metrics.json"`,
+		},
+		{
+			name:         "mount root directory translates to /data",
+			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data/runs", workloadmeta.AnnotationResultPVC: "inner", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			output:       "raw",
+			types:        map[string]pvcObjectType{"/data": pvcObjectTypeDir},
+			wantListPath: "/data",
+		},
+		{
+			name: "staged publication translates marker and listing",
+			anns: map[string]string{
+				workloadmeta.AnnotationResultPath:            "/data/runs/j1",
+				workloadmeta.AnnotationResultPVC:             "inner",
+				workloadmeta.AnnotationArtifactPublication:   "staged",
+				workloadmeta.AnnotationArtifactPublicationID: "pub-1",
+				workloadmeta.AnnotationStorageMounts:         nestedMounts,
+			},
+			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/j1/" + artifactpublish.GenerationsDir + "/pub-1": pvcObjectTypeDir},
+			fileBody:     "complete pub-1\n",
+			wantFilePath: "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1/" + artifactpublish.CompletionMarker,
+			wantListPath: "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1",
+		},
+		{
+			name: "staged publication --dest translates marker and tar directory",
+			anns: map[string]string{
+				workloadmeta.AnnotationResultPath:            "/data/runs/j1",
+				workloadmeta.AnnotationResultPVC:             "inner",
+				workloadmeta.AnnotationArtifactPublication:   "staged",
+				workloadmeta.AnnotationArtifactPublicationID: "pub-1",
+				workloadmeta.AnnotationStorageMounts:         nestedMounts,
+			},
+			dest:              "./out",
+			output:            "json",
+			types:             map[string]pvcObjectType{"/data/j1/" + artifactpublish.GenerationsDir + "/pub-1": pvcObjectTypeDir},
+			fileBody:          "complete pub-1\n",
+			wantFilePath:      "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1/" + artifactpublish.CompletionMarker,
+			wantStreamDirPath: "/data/j1/" + artifactpublish.GenerationsDir + "/pub-1",
+			wantOut:           `"path": "/data/runs/j1/` + artifactpublish.GenerationsDir + `/pub-1"`,
+		},
+		{
+			name:         "custom non-/data mount translates into helper /data root",
+			anns:         map[string]string{workloadmeta.AnnotationResultPath: "/data-nfs/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "training-nfs", workloadmeta.AnnotationStorageMounts: `[{"source":"pvc","path":"/data-nfs","source_ref":"training-nfs"}]`},
+			output:       "raw",
+			types:        map[string]pvcObjectType{"/data/runs/j1/metrics.json": pvcObjectTypeFile},
+			fileBody:     "ok",
+			wantFilePath: "/data/runs/j1/metrics.json",
+		},
+		{
+			name:       "conflicting result-pvc rejected before reading",
+			anns:       map[string]string{workloadmeta.AnnotationResultPath: "/data/runs/j1/metrics.json", workloadmeta.AnnotationResultPVC: "outer", workloadmeta.AnnotationStorageMounts: nestedMounts},
+			output:     "raw",
+			wantErr:    "conflicts with effective mount PVC",
+			forbidRead: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := makeRef(t, tc.anns)
+			var gotFilePath, gotStreamFilePath, gotListPath, gotStreamDirPath string
+			var readCalled bool
+			cmd := &cobra.Command{}
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			err := executeRunGet(context.Background(), cmd, tc.output, ref, "", tc.artifact, tc.dest, runGetPVCClient{
+				probeType: func(_ context.Context, p string) (pvcObjectType, error) {
+					readCalled = true
+					if k, ok := tc.types[p]; ok {
+						return k, nil
+					}
+					return pvcObjectTypeMissing, nil
+				},
+				fetchFile: func(_ context.Context, p string) ([]byte, error) {
+					readCalled = true
+					gotFilePath = p
+					return []byte(tc.fileBody), nil
+				},
+				streamFile: func(_ context.Context, p, dest string) (string, int64, error) {
+					readCalled = true
+					gotStreamFilePath = p
+					return filepath.Join(dest, filepath.Base(p)), int64(len(tc.fileBody)), nil
+				},
+				listDir: func(_ context.Context, p string) ([]string, error) {
+					readCalled = true
+					gotListPath = p
+					return []string{"metrics.json"}, nil
+				},
+				streamDir: func(_ context.Context, p, _ string) (int, int64, error) {
+					readCalled = true
+					gotStreamDirPath = p
+					return 1, 128, nil
+				},
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				if tc.forbidRead && readCalled {
+					t.Fatal("PVC client called despite conflict")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("executeRunGet: %v", err)
+			}
+			if gotFilePath != tc.wantFilePath {
+				t.Fatalf("file = %q, want %q", gotFilePath, tc.wantFilePath)
+			}
+			if gotStreamFilePath != tc.wantStreamFilePath {
+				t.Fatalf("streamFile = %q, want %q", gotStreamFilePath, tc.wantStreamFilePath)
+			}
+			if gotListPath != tc.wantListPath {
+				t.Fatalf("list = %q, want %q", gotListPath, tc.wantListPath)
+			}
+			if gotStreamDirPath != tc.wantStreamDirPath {
+				t.Fatalf("streamDir = %q, want %q", gotStreamDirPath, tc.wantStreamDirPath)
+			}
+			if tc.wantOut != "" && !strings.Contains(out.String(), tc.wantOut) {
+				t.Fatalf("output = %q, want substring %q", out.String(), tc.wantOut)
+			}
+		})
 	}
 }
 
