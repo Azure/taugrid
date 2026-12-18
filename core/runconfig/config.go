@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path"
 	"regexp"
@@ -92,11 +94,15 @@ type Run struct {
 	WorkingDirExcludes []string `yaml:"working_dir_excludes"`
 }
 
-const SourceMountPath = "/tau/source"
+const (
+	SourceMountPath   = "/tau/source"
+	DefaultSourcePath = "/workspace"
+)
 
 type Source struct {
 	Image string `yaml:"image"`
 	Path  string `yaml:"path"`
+	Dir   string `yaml:"dir"`
 }
 
 type Workflow struct {
@@ -476,6 +482,9 @@ func parseWithDiagnostics(raw []byte, source string) (Config, []string, error) {
 		}
 		return Config{}, nil, fmt.Errorf("parse %s: %w", source, err)
 	}
+	if cfg.Run.Source != nil && cfg.Run.Source.Dir != "" && cfg.Run.Source.Path == "" {
+		cfg.Run.Source.Path = DefaultSourcePath
+	}
 	if err := cfg.ValidateDirect(); err != nil {
 		return Config{}, nil, fmt.Errorf("validate %s: %w", source, err)
 	}
@@ -534,6 +543,17 @@ func (c Config) ValidateDirect() error {
 	}
 	if err := c.Run.Source.Validate(); err != nil {
 		return err
+	}
+	if err := validateSourceDirExcludes(c.Run.Source, c.Run.WorkingDirExcludes); err != nil {
+		return err
+	}
+	if err := c.Run.Source.ValidatePushTarget(firstNonEmpty(c.Runtime.Image, c.Run.Image, c.Image)); err != nil {
+		return err
+	}
+	if c.Metrics.Offload.Enabled {
+		if err := c.Run.Source.ValidatePushTargetAgainst("metrics collector image", c.Metrics.Offload.Image); err != nil {
+			return err
+		}
 	}
 	if err := c.Runtime.ValidateEnvSecrets(); err != nil {
 		return err
@@ -611,16 +631,158 @@ func (s *Source) Validate() error {
 	if s == nil {
 		return nil
 	}
-	if err := validatePinnedImage("run.source.image", s.Image); err != nil {
+	sourcePath := s.Path
+	if s.Dir != "" {
+		if strings.TrimSpace(s.Dir) == "" || strings.TrimSpace(s.Dir) != s.Dir || strings.ContainsAny(s.Dir, "\r\n\x00") {
+			return fmt.Errorf("run.source.dir %q must be a non-empty clean path", s.Dir)
+		}
+		named, err := reference.ParseNormalizedNamed(s.Image)
+		if err != nil || named.String() != s.Image || named.Name() != strings.ToLower(named.Name()) {
+			return fmt.Errorf("run.source.image must be a valid OCI image reference without an @sha256 digest when run.source.dir is set")
+		}
+		if _, pinned := named.(reference.Digested); pinned {
+			return fmt.Errorf("run.source.image must not include an @sha256 digest when run.source.dir is set")
+		}
+		if sourcePath == "" {
+			sourcePath = DefaultSourcePath
+		}
+	} else if err := validatePinnedImage("run.source.image", s.Image); err != nil {
 		return err
 	}
-	if err := validateImageAssetPath("run.source.path", s.Path); err != nil {
+	if s.Dir != "" {
+		return ValidateLocalSourcePath(sourcePath)
+	}
+	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
 		return err
 	}
-	if s.Path == "/tau-source" || strings.HasPrefix(s.Path, "/tau-source/") {
-		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", s.Path)
+	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
+		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
 	}
 	return nil
+}
+
+// ValidateLocalSourcePath validates a container destination path used in a
+// generated Dockerfile COPY when building a local run.source.dir image.
+func ValidateLocalSourcePath(sourcePath string) error {
+	if err := validateImageAssetPath("run.source.path", sourcePath); err != nil {
+		return err
+	}
+	if strings.ContainsAny(sourcePath, " \t\r\n\v\f\\\x00") {
+		return fmt.Errorf("run.source.path %q must not contain whitespace, backslashes, or null bytes when run.source.dir is set", sourcePath)
+	}
+	if strings.Contains(sourcePath, "$") {
+		return fmt.Errorf("run.source.path %q must not contain '$' variable expansion when run.source.dir is set", sourcePath)
+	}
+	if strings.ContainsAny(sourcePath, `"'`) {
+		return fmt.Errorf("run.source.path %q must not contain quotes when run.source.dir is set", sourcePath)
+	}
+	for _, reserved := range []string{"/bin", "/sbin", "/usr", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys"} {
+		if imageAssetPathsOverlap(sourcePath, reserved) {
+			return fmt.Errorf("run.source.path %q overlaps source image system path %s when run.source.dir is set", sourcePath, reserved)
+		}
+	}
+	if sourcePath == "/tau-source" || strings.HasPrefix(sourcePath, "/tau-source/") {
+		return fmt.Errorf("run.source.path %q is hidden by Tau's staging volume", sourcePath)
+	}
+	return nil
+}
+
+func validateSourceDirExcludes(source *Source, excludes []string) error {
+	if source == nil || source.Dir == "" || len(excludes) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"run.source.dir cannot be combined with run.working_dir_excludes; " +
+			"run.working_dir_excludes applies only to Ray run.working_dir packaging; " +
+			"exclude files from local source image builds with a .dockerignore file in run.source.dir instead",
+	)
+}
+
+func (s *Source) ValidatePushTarget(runtimeImage string) error {
+	return s.ValidatePushTargetAgainst("Job runtime image", runtimeImage)
+}
+
+func (s *Source) ValidatePushTargetAgainst(role, targetImage string) error {
+	if s == nil || s.Dir == "" {
+		return nil
+	}
+	targetImage = strings.TrimSpace(targetImage)
+	if targetImage == "" {
+		return nil
+	}
+	srcNamed, err := reference.ParseNormalizedNamed(s.Image)
+	if err != nil {
+		return fmt.Errorf("run.source.image %q: %w", s.Image, err)
+	}
+	targetNamed, err := reference.ParseNormalizedNamed(targetImage)
+	if err != nil {
+		return nil
+	}
+	srcTagged, srcHasTag := reference.TagNameOnly(srcNamed).(reference.NamedTagged)
+	targetTagged, targetHasTag := reference.TagNameOnly(targetNamed).(reference.NamedTagged)
+	if srcHasTag && targetHasTag {
+		srcRepo := normalizedPushTargetRepo(srcTagged)
+		targetRepo := normalizedPushTargetRepo(targetTagged)
+		if srcRepo == targetRepo && srcTagged.Tag() == targetTagged.Tag() {
+			return fmt.Errorf(
+				"run.source.image %q targets the same image tag (%s:%s) as the %s %q; pushing the source image would overwrite the %s; use a dedicated source repository or tag",
+				s.Image,
+				srcRepo,
+				srcTagged.Tag(),
+				role,
+				targetImage,
+				role,
+			)
+		}
+	}
+	return nil
+}
+
+func normalizedPushTargetRepo(named reference.Named) string {
+	domain := strings.ToLower(reference.Domain(named))
+	if domain != "" {
+		host, port := domain, ""
+		if h, p, err := net.SplitHostPort(domain); err == nil {
+			host, port = h, p
+		} else if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+			host = domain[1 : len(domain)-1]
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			host = addr.String()
+			switch {
+			case port != "" && port != "443":
+				domain = net.JoinHostPort(host, port)
+			case addr.Is6():
+				domain = "[" + host + "]"
+			default:
+				domain = host
+			}
+		} else if port == "443" {
+			if strings.Contains(host, ":") {
+				domain = "[" + host + "]"
+			} else {
+				domain = host
+			}
+		}
+	}
+	repoPath := reference.Path(named)
+	if domain == "" {
+		return repoPath
+	}
+	return domain + "/" + repoPath
+}
+
+func (s Source) PinDigest(digest string) (string, error) {
+	named, err := reference.ParseNormalizedNamed(s.Image)
+	if err != nil {
+		return "", fmt.Errorf("run.source.image %q: %w", s.Image, err)
+	}
+	pinned := named.Name() + "@" + strings.TrimSpace(digest)
+	if err := validatePinnedImage("run.source.image", pinned); err != nil {
+		return "", err
+	}
+	return pinned, nil
 }
 
 func (s *Source) ValidateEntrypoint(entrypoint string) error {
@@ -1059,6 +1221,9 @@ func (c Config) ValidateExecution(engine string) error {
 		}
 		if strings.TrimSpace(c.Run.WorkingDir) != "" {
 			return fmt.Errorf("run.source and run.working_dir cannot be used together")
+		}
+		if err := validateSourceDirExcludes(c.Run.Source, c.Run.WorkingDirExcludes); err != nil {
+			return err
 		}
 		entrypoint := firstNonEmpty(c.Run.Entrypoint, c.Run.Script, c.Entrypoint, c.Script)
 		if err := c.Run.Source.ValidateEntrypoint(entrypoint); err != nil {

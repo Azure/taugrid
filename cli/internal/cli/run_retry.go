@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/taugrid/cli/internal/resume"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	"github.com/Azure/taugrid/core/kube"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 )
 
@@ -30,6 +31,7 @@ type retryLoopOptions struct {
 	backoffMax     time.Duration
 	cleanup        managerCleanupOptions
 	dispatch       unresolvedRunOptions
+	preparedSource *runconfig.Source
 }
 
 type retryHooks struct {
@@ -86,14 +88,10 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			if err != nil {
 				return fmt.Errorf("resolving current workload profile for retry: %w", err)
 			}
-			if err := validateRunDispatchOptions(retryDispatch); err != nil {
-				return fmt.Errorf("validating retry dispatch: %w", err)
-			}
-			preparedTarget, err = resolveRunTarget(retryDispatch, opts.name)
+			preparedTarget, preparedExperiment, err = finalizeRetryTarget(retryDispatch, opts.name, opts.preparedSource)
 			if err != nil {
 				return err
 			}
-			preparedExperiment = retryDispatch.experiment
 			preparedDeferred = hotVolumeCapacityDeferred(retryDispatch)
 			return nil
 		},
@@ -106,15 +104,8 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 			if err != nil {
 				return err
 			}
-			if err := validateRunDispatchOptions(retryDispatch); err != nil {
-				return fmt.Errorf("validating retry dispatch: %w", err)
-			}
-			preparedTarget, err = resolveRunTarget(retryDispatch, opts.name)
-			if err != nil {
-				return err
-			}
-			preparedExperiment = retryDispatch.experiment
-			return nil
+			preparedTarget, preparedExperiment, err = finalizeRetryTarget(retryDispatch, opts.name, opts.preparedSource)
+			return err
 		},
 		resubmit: func(attempt int, _ string) error {
 			if preparedTarget == nil {
@@ -141,6 +132,21 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 	}
 
 	return retryLoopWithHooks(w, opts, hooks)
+}
+
+func finalizeRetryTarget(
+	dispatch unresolvedRunOptions,
+	name string,
+	preparedSource *runconfig.Source,
+) (resolvedRunTarget, runExperimentMetadata, error) {
+	if err := validateRunDispatchOptions(dispatch); err != nil {
+		return nil, runExperimentMetadata{}, fmt.Errorf("validating retry dispatch: %w", err)
+	}
+	target, err := resolveRunTargetWithSource(dispatch, name, preparedSource)
+	if err != nil {
+		return nil, runExperimentMetadata{}, err
+	}
+	return target, dispatch.experiment, nil
 }
 
 func retryLoopWithHooks(w io.Writer, opts retryLoopOptions, hooks retryHooks) error {
