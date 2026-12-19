@@ -1066,6 +1066,14 @@ experiment:
 			want: "must not use the unpinned :latest tag",
 		},
 		{
+			name: "truncated offload image digest",
+			yaml: `metrics:
+  offload:
+    image: mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11@sha256:d8546669
+`,
+			want: "invalid digest",
+		},
+		{
 			name: "relative offload out",
 			yaml: `metrics:
   offload:
@@ -1087,6 +1095,153 @@ experiment:
 			_, err := parse([]byte(tt.yaml), "tau.yaml")
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("expected %q, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestValidateMetricsOffloadImage(t *testing.T) {
+	validDigest := strings.Repeat("0123456789abcdef", 4)
+	validImages := []string{
+		"mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11",
+		"localhost:5000/taugrid/metrics:v1",
+		"mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + validDigest,
+		"mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11@sha256:" + validDigest,
+		"mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:latest@sha256:" + validDigest,
+		"localhost:5000/taugrid/metrics@sha256:" + validDigest,
+	}
+	for _, image := range validImages {
+		if err := ValidateMetricsOffloadImage(image); err != nil {
+			t.Fatalf("ValidateMetricsOffloadImage(%q) = %v, want nil", image, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name  string
+		image string
+		want  string
+	}{
+		{
+			name:  "empty",
+			image: "",
+			want:  "is required",
+		},
+		{
+			name:  "whitespace only",
+			image: "   ",
+			want:  "is required",
+		},
+		{
+			name:  "internal whitespace",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11 extra",
+			want:  "must not contain whitespace",
+		},
+		{
+			name:  "untagged",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector",
+			want:  "explicit non-latest tag or @sha256 digest",
+		},
+		{
+			name:  "port without tag",
+			image: "localhost:5000/taugrid/metrics",
+			want:  "explicit non-latest tag or @sha256 digest",
+		},
+		{
+			name:  "trailing colon",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:",
+			want:  "explicit non-latest tag or @sha256 digest",
+		},
+		{
+			name:  "missing repo before tag",
+			image: ":0.4.11",
+			want:  "explicit non-latest tag or @sha256 digest",
+		},
+		{
+			name:  "trailing slash before tag",
+			image: "mcr.microsoft.com/:0.4.11",
+			want:  "explicit non-latest tag or @sha256 digest",
+		},
+		{
+			name:  "unpinned latest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:latest",
+			want:  "must not use the unpinned :latest tag",
+		},
+		{
+			name:  "unpinned uppercase latest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:LATEST",
+			want:  "must not use the unpinned :latest tag",
+		},
+		{
+			name:  "truncated sha256 digest with tag",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.4.11@sha256:d8546669",
+			want:  "invalid digest",
+		},
+		{
+			name:  "truncated sha256 digest without tag",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:0123456789abcdef",
+			want:  "invalid digest",
+		},
+		{
+			name:  "63-char sha256 digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + validDigest[:63],
+			want:  "invalid digest",
+		},
+		{
+			name:  "65-char sha256 digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + validDigest + "0",
+			want:  "invalid digest",
+		},
+		{
+			name:  "uppercase hex digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + strings.ToUpper(validDigest),
+			want:  "invalid digest",
+		},
+		{
+			name:  "non-hex character in digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + validDigest[:63] + "g",
+			want:  "invalid digest",
+		},
+		{
+			name:  "empty digest after sha256 prefix",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:",
+			want:  "invalid digest",
+		},
+		{
+			name:  "empty digest after at sign",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@",
+			want:  "invalid digest",
+		},
+		{
+			name:  "non-sha256 algorithm",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha512:" + validDigest + validDigest,
+			want:  "invalid digest",
+		},
+		{
+			name:  "double at sign",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector@sha256:" + validDigest + "@sha256:" + validDigest,
+			want:  "invalid digest",
+		},
+		{
+			name:  "missing repository before digest",
+			image: "@sha256:" + validDigest,
+			want:  "must include a repository name before @sha256 digest",
+		},
+		{
+			name:  "empty tag before digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:@sha256:" + validDigest,
+			want:  "must include a repository name before @sha256 digest",
+		},
+		{
+			name:  "trailing slash before digest",
+			image: "mcr.microsoft.com/aks/ai-runtime/@sha256:" + validDigest,
+			want:  "must include a repository name before @sha256 digest",
+		},
+	}
+	for _, tt := range invalidCases {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateMetricsOffloadImage(tt.image)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ValidateMetricsOffloadImage(%q) = %v, want %q", tt.image, err, tt.want)
 			}
 		})
 	}

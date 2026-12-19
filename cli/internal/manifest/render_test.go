@@ -717,7 +717,7 @@ runtime:
 		WorkloadKind:     WorkloadKindRayJobEval,
 		MainScript:       []byte("# eval\n"),
 		MetricsOffload: MetricsOffloadOptions{
-			Image:         "registry.example.com/collector@sha256:0123456789abcdef",
+			Image:         "registry.example.com/collector@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			Project:       "vit-enc-vision",
 			ADXClusterURI: "https://example.kusto.windows.net",
 			ADXDatabase:   "TauGrid",

@@ -29,9 +29,11 @@ func TestMergeTagsProtectedScopeWins(t *testing.T) {
 }
 
 func TestValidatePinnedImage(t *testing.T) {
+	validDigest := strings.Repeat("0123456789abcdef", 4)
 	for _, image := range []string{
 		"registry.example.com/taugrid/tau:v0.5.0",
-		"registry.example.com/taugrid/tau@sha256:0123456789abcdef",
+		"registry.example.com/taugrid/tau@sha256:" + validDigest,
+		"registry.example.com/taugrid/tau:v0.5.0@sha256:" + validDigest,
 	} {
 		if err := ValidatePinnedImage(image); err != nil {
 			t.Fatalf("ValidatePinnedImage(%q): %v", image, err)
@@ -41,6 +43,8 @@ func TestValidatePinnedImage(t *testing.T) {
 		"",
 		"registry.example.com/taugrid/tau",
 		"registry.example.com/taugrid/tau:latest",
+		"registry.example.com/taugrid/tau@sha256:0123456789abcdef",
+		"registry.example.com/taugrid/tau:v0.5.0@sha256:d8546669",
 	} {
 		if err := ValidatePinnedImage(image); err == nil {
 			t.Fatalf("ValidatePinnedImage(%q) unexpectedly succeeded", image)
