@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -340,13 +341,21 @@ func isRayJobRunning(snap status.Snapshot) bool {
 }
 
 type resumeCommandHooks struct {
-	fetchStatus         func(context.Context, string, string, string) (status.Snapshot, error)
-	fetchWorkspace      func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error)
-	validateTarget      func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
-	validatePermissions func(context.Context, string, string, string, status.Snapshot) error
-	deleteOld           func(context.Context, string, string, string, io.Writer) error
-	executeTarget       func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
-	resolveProfile      func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
+	fetchStatus          func(context.Context, string, string, string) (status.Snapshot, error)
+	fetchWorkspace       func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error)
+	validateTarget       func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
+	validatePermissions  func(context.Context, string, string, string, status.Snapshot) error
+	deleteOld            func(context.Context, string, string, string, io.Writer) error
+	executeTarget        func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error
+	resolveProfile       func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
+	capacityPollInterval time.Duration
+}
+
+func (h resumeCommandHooks) pollInterval() time.Duration {
+	if h.capacityPollInterval > 0 {
+		return h.capacityPollInterval
+	}
+	return hotVolumeCapacityPollInterval
 }
 
 func (h resumeCommandHooks) fetch(
@@ -588,8 +597,14 @@ func runResumeCommand(
 			return fmt.Errorf("deleting old workload: %w", err)
 		}
 		if hotVolumeCapacityDeferred(targetOptions) {
-			targetOptions, err = awaitHotVolumeCapacity(cmd.Context(), w, hooks.profile, profileInput,
-				hotVolumeCapacityWaitTimeout, hotVolumeCapacityPollInterval)
+			targetOptions, err = awaitHotVolumeCapacity(
+				cmd.Context(),
+				w,
+				hooks.profile,
+				pinDeferredWorkloadProfile(profileInput, targetOptions),
+				hotVolumeCapacityWaitTimeout,
+				hooks.pollInterval(),
+			)
 			if err != nil {
 				return fmt.Errorf("waiting for hot-volume capacity before submitting the replacement: %w", err)
 			}

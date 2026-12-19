@@ -174,17 +174,46 @@ func readyClusterProfileClientForProfiles(
 	profiles ...profile.ResolvedWorkloadProfile,
 ) dynamic.Interface {
 	t.Helper()
-	profiles = append([]profile.ResolvedWorkloadProfile(nil), profiles...)
-	for i := range profiles {
-		profiles[i].Conditions = []metav1.Condition{{
+	ready := make([]profile.ResolvedWorkloadProfile, len(profiles))
+	for i, item := range profiles {
+		item.Conditions = []metav1.Condition{{
 			Type:               profile.ConditionReady,
 			Status:             metav1.ConditionTrue,
 			ObservedGeneration: generation,
 			Reason:             "Ready",
 			Message:            "ready",
 		}}
+		ready[i] = item
 	}
-	hash, err := profile.ProfileSetHash(profiles)
+	return clusterProfileClientForProfiles(t, generation, stale, ready...)
+}
+
+func clusterProfileProviderWithConditions(
+	t *testing.T,
+	generation int64,
+	profiles ...profile.ResolvedWorkloadProfile,
+) *profile.Provider {
+	t.Helper()
+	return profile.NewClusterProvider(clusterProfileClientForProfiles(t, generation, false, profiles...))
+}
+
+func clusterProfileClientForProfiles(
+	t *testing.T,
+	generation int64,
+	stale bool,
+	profiles ...profile.ResolvedWorkloadProfile,
+) dynamic.Interface {
+	t.Helper()
+	copied := make([]profile.ResolvedWorkloadProfile, len(profiles))
+	var readyCount int32
+	for i, item := range profiles {
+		item.Conditions = append([]metav1.Condition(nil), item.Conditions...)
+		copied[i] = item
+		if profile.ValidateReady(item, generation) == nil {
+			readyCount++
+		}
+	}
+	hash, err := profile.ProfileSetHash(copied)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,25 +221,33 @@ func readyClusterProfileClientForProfiles(
 	if stale {
 		observedGeneration--
 	}
+	driftedCount := int32(len(copied)) - readyCount
 	status, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&profile.ProfileSetStatus{
 		ObservedGeneration: observedGeneration,
-		Observed:           int32(len(profiles)),
-		Ready:              int32(len(profiles)),
+		Observed:           int32(len(copied)),
+		Ready:              readyCount,
+		Drifted:            driftedCount,
 		ProfileSetHash:     hash,
-		Profiles:           profiles,
+		Profiles:           copied,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
-		Conditions []metav1.Condition `json:"conditions"`
-	}{Conditions: []metav1.Condition{{
+	aggregateCondition := metav1.Condition{
 		Type:               profile.ConditionWorkloadProfilesReady,
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: generation,
 		Reason:             "WorkloadProfilesReady",
 		Message:            "ready",
-	}}})
+	}
+	if driftedCount > 0 {
+		aggregateCondition.Status = metav1.ConditionFalse
+		aggregateCondition.Reason = "WorkloadProfilesNotReady"
+		aggregateCondition.Message = "one or more workload profiles are not ready"
+	}
+	conditions, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&struct {
+		Conditions []metav1.Condition `json:"conditions"`
+	}{Conditions: []metav1.Condition{aggregateCondition}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +272,94 @@ func readyClusterProfileClientForProfiles(
 		t.Fatal(err)
 	}
 	return client
+}
+
+func hotVolumeCapacityDeferredProfile(
+	base profile.ResolvedWorkloadProfile,
+	generation int64,
+) profile.ResolvedWorkloadProfile {
+	base.Conditions = []metav1.Condition{
+		{
+			Type:               profile.ConditionReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             profile.ReasonHotVolumeCapacityUnavailable,
+			Message:            "no free hot-volume capacity",
+		},
+		{
+			Type:               profile.ConditionExecutionReady,
+			Status:             metav1.ConditionTrue,
+			ObservedGeneration: generation,
+			Reason:             "Ready",
+		},
+		{
+			Type:               profile.ConditionHotVolumeReady,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             profile.ReasonHotVolumeCapacityUnavailable,
+			Message:            "no free hot-volume capacity",
+		},
+	}
+	return base
+}
+
+func testSingleAndTwoNodeLargeMemoryProfiles(
+	generation int64,
+	namespace, clusterQueue string,
+) (profile.ResolvedWorkloadProfile, profile.ResolvedWorkloadProfile) {
+	xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xl.Name = "azure.research.large-memory.xl"
+	xl.Applicability.Namespaces = []string{namespace}
+	xl.Applicability.Teams = []string{"research"}
+	xl.Applicability.Lanes = []string{"large-memory"}
+	xl.Placement = profile.PlacementSameHost
+	xl.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: namespace, Name: "jobqueue", ClusterQueue: clusterQueue,
+	}}
+	xl.ClusterQueues = []string{clusterQueue}
+
+	twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	twoNode.Name = "azure.research.large-memory.2node"
+	twoNode.Applicability.Namespaces = []string{namespace}
+	twoNode.Applicability.Teams = []string{"research"}
+	twoNode.Applicability.Lanes = []string{"large-memory"}
+	twoNode.Placement = profile.PlacementSameNetworkDomain
+	twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: namespace, Name: "jobqueue", ClusterQueue: clusterQueue,
+	}}
+	twoNode.ClusterQueues = []string{clusterQueue}
+	return xl, twoNode
+}
+
+func twoNodeBecomesReadyFirstSequence(
+	generation int64,
+	xlReady, twoNodeReady profile.ResolvedWorkloadProfile,
+) [][]profile.ResolvedWorkloadProfile {
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+	twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+	return [][]profile.ResolvedWorkloadProfile{
+		{twoNodeDeferred, xlDeferred},
+		{twoNodeReady, xlDeferred},
+		{twoNodeReady, xlReady},
+	}
+}
+
+func sequentialProfileResolver(
+	t *testing.T,
+	generation int64,
+	steps ...[]profile.ResolvedWorkloadProfile,
+) (func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error), *int) {
+	t.Helper()
+	calls := 0
+	resolve := func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+		calls++
+		idx := calls - 1
+		if idx >= len(steps) {
+			idx = len(steps) - 1
+		}
+		return selectRunWorkloadProfile(ctx, options, clusterProfileProviderWithConditions(t, generation, steps[idx]...))
+	}
+	return resolve, &calls
 }
 
 func runConfigProfileForTest(t *testing.T, configPath string) profile.ResolvedWorkloadProfile {
