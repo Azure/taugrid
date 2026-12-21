@@ -511,3 +511,32 @@ def test_stellar_sync_resolves_portal_binary_lazily(tmp_path, monkeypatch):
     assert run.tau_binary == str(portal)
     calls = [json.loads(line) for line in recorder.read_text().splitlines()]
     assert any(call[:1] == ["experiment"] for call in calls)
+
+def test_stellar_prevents_name_collision_in_run_directory(tmp_path):
+    """Different run names that sanitize to the same directory should use unique paths."""
+    # These two names would both sanitize to "trial-a" without hash suffix
+    run1 = stellar.init(project="p", name="trial/a", dir=tmp_path / "runs")
+    stellar.log({"train/loss": 0.5}, step=1)
+    stellar.finish()
+
+    # Verify run1 uses a hashed directory to prevent collision
+    assert run1.dir.name != "trial-a"
+    assert run1.dir.name.startswith("trial-a-")
+    assert len(run1.dir.name) > len("trial-a-")  # Hash suffix present
+    assert (run1.dir / "history.jsonl").exists()
+
+    run2 = stellar.init(project="p", name="trial a", dir=tmp_path / "runs")
+    stellar.log({"train/loss": 0.3}, step=1)
+    stellar.finish()
+
+    # Verify run2 uses a different hashed directory
+    assert run2.dir.name != "trial-a"
+    assert run2.dir.name.startswith("trial-a-")
+    assert run2.dir.name != run1.dir.name  # Critical: different directories
+    assert (run2.dir / "history.jsonl").exists()
+
+def test_stellar_safe_name_preserves_safe_names(tmp_path):
+    """Run names without special characters should remain unchanged."""
+    run = stellar.init(project="p", name="my-safe-run-name-v1", dir=tmp_path / "runs")
+    stellar.finish()
+    assert run.dir.name == "my-safe-run-name-v1"

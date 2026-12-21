@@ -115,7 +115,7 @@ class Run:
         self.store = Path(store).expanduser() if store else None
         self.owner = owner
         self.tau_binary = tau_binary
-        self.run_dir_name = _safe_name(self.name)
+        self.run_dir_name = _run_dir_name(self.name)
         base = Path(dir or os.environ.get("TAU_STELLAR_DIR", ".tau/stellar")).expanduser()
         self.dir = base / self.run_dir_name
         self.artifacts_dir = self.dir / "artifacts"
@@ -547,7 +547,33 @@ def _metric_value(key: str, value: Any) -> float:
     return metric
 
 def _safe_name(value: str) -> str:
+    """Sanitize a name for use in file paths.
+
+    This is a lossy transformation used for artifact names and experiment names.
+    For run directory names, use _run_dir_name instead to prevent collisions.
+    """
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
+
+def _run_dir_name(value: str) -> str:
+    """Generate a unique run directory name from a run name.
+
+    Ensures injective mapping: different run names produce different directories,
+    preventing data collision and corruption. Appends a hash of the original
+    name when sanitization is needed.
+
+    Example:
+        "trial/a" -> "trial-a-<hash>" (sanitized, hash ensures uniqueness)
+        "trial a" -> "trial-a-<hash>" (sanitized, different hash)
+        "my-safe-run" -> "my-safe-run" (already safe, no hash)
+    """
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
+    # Append a hash suffix if sanitization changed the name to prevent collisions
+    # (e.g., "trial/a" -> "trial-a", "trial a" -> "trial-a" would both be "trial-a")
+    # This ensures injective mapping: different names get different directories
+    if sanitized != value:
+        hash_suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8].lower()
+        return f"{sanitized}-{hash_suffix}"
+    return sanitized
 
 def _artifact_kind(name: str, value: Any) -> str:
     if isinstance(value, Table):
