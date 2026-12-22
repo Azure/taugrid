@@ -555,24 +555,26 @@ def _safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
 
 def _run_dir_name(value: str) -> str:
-    """Generate a unique run directory name from a run name.
+    """Generate a unique, stable run directory name from a run name.
 
     Ensures injective mapping: different run names produce different directories,
-    preventing data collision and corruption. Appends a hash of the original
-    name when sanitization is needed.
+    preventing data collision and corruption. Reserves ``--`` as the hash
+    delimiter so a literal run name matching a previously hashed directory name
+    is itself hashed and cannot collide.
 
     Example:
-        "trial/a" -> "trial-a-<hash>" (sanitized, hash ensures uniqueness)
-        "trial a" -> "trial-a-<hash>" (sanitized, different hash)
-        "my-safe-run" -> "my-safe-run" (already safe, no hash)
+        "trial/a" -> "trial-a--<hash>" (sanitized, hash ensures uniqueness)
+        "trial a" -> "trial-a--<hash>" (sanitized, different hash)
+        "trial-a--32f6d004" -> "trial-a--32f6d004--<hash>" (contains "--", hashed)
+        "my-safe-run" -> "my-safe-run" (already safe, no "--", no hash)
     """
     sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
-    # Append a hash suffix if sanitization changed the name to prevent collisions
-    # (e.g., "trial/a" -> "trial-a", "trial a" -> "trial-a" would both be "trial-a")
-    # This ensures injective mapping: different names get different directories
-    if sanitized != value:
+    # Hash if sanitization changed the name, if it contains the reserved "--"
+    # delimiter (preventing literal-vs-hashed collisions), or if it is "." / "..".
+    if sanitized != value or "--" in value or sanitized in {".", ".."}:
+        prefix = "artifact" if sanitized in {".", ".."} else sanitized
         hash_suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8].lower()
-        return f"{sanitized}-{hash_suffix}"
+        return f"{prefix}--{hash_suffix}"
     return sanitized
 
 def _artifact_kind(name: str, value: Any) -> str:

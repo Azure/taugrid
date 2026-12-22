@@ -521,8 +521,8 @@ def test_stellar_prevents_name_collision_in_run_directory(tmp_path):
 
     # Verify run1 uses a hashed directory to prevent collision
     assert run1.dir.name != "trial-a"
-    assert run1.dir.name.startswith("trial-a-")
-    assert len(run1.dir.name) > len("trial-a-")  # Hash suffix present
+    assert run1.dir.name.startswith("trial-a--")
+    assert len(run1.dir.name) > len("trial-a--")  # Hash suffix present
     assert (run1.dir / "history.jsonl").exists()
 
     run2 = stellar.init(project="p", name="trial a", dir=tmp_path / "runs")
@@ -531,12 +531,73 @@ def test_stellar_prevents_name_collision_in_run_directory(tmp_path):
 
     # Verify run2 uses a different hashed directory
     assert run2.dir.name != "trial-a"
-    assert run2.dir.name.startswith("trial-a-")
+    assert run2.dir.name.startswith("trial-a--")
     assert run2.dir.name != run1.dir.name  # Critical: different directories
     assert (run2.dir / "history.jsonl").exists()
 
+def test_stellar_prevents_literal_collision_with_hashed_dir_name(tmp_path):
+    """A literal run name matching another run's hashed dir must not collide."""
+    runs_root = tmp_path / "runs"
+    run1 = stellar.init(project="p", name="trial/a", dir=runs_root)
+    stellar.log({"train/loss": 0.5}, step=1)
+    stellar.finish()
+
+    # Pass run1's hashed directory name literally as a second run's name
+    literal_name = run1.dir.name
+    run2 = stellar.init(project="p", name=literal_name, dir=runs_root)
+    stellar.log({"train/loss": 0.9}, step=1)
+    stellar.finish()
+
+    assert run2.dir != run1.dir
+    assert json.loads(run1.manifest_path.read_text())["name"] == "trial/a"
+    assert json.loads(run2.manifest_path.read_text())["name"] == literal_name
+    assert len(run1.history_path.read_text().splitlines()) == 1
+    assert len(run2.history_path.read_text().splitlines()) == 1
+    assert json.loads(run1.history_path.read_text())["train/loss"] == 0.5
+    assert json.loads(run2.history_path.read_text())["train/loss"] == 0.9
+
+def test_stellar_sync_separates_shared_store_artifacts_for_distinct_runs(tmp_path, monkeypatch):
+    """Syncing matching artifact filenames from separate local roots must not overwrite in store."""
+    monkeypatch.setattr(stellar.Run, "_run_cli", lambda self, args: None)
+    store = tmp_path / "shared-store"
+
+    img1 = tmp_path / "img1.png"
+    img1.write_bytes(b"run1-bytes")
+    run1 = stellar.init(project="p", name="trial/a", dir=tmp_path / "root1", store=store)
+    run1.log_artifact("eval/plot", stellar.Image(img1))
+    run1.finish(sync=True)
+
+    img2 = tmp_path / "img2.png"
+    img2.write_bytes(b"run2-bytes")
+    run2 = stellar.init(project="p", name=run1.dir.name, dir=tmp_path / "root2", store=store)
+    run2.log_artifact("eval/plot", stellar.Image(img2))
+    run2.finish(sync=True)
+
+    assert run1.run_dir_name != run2.run_dir_name
+    stored1 = store / "artifacts" / run1.run_dir_name / "eval-plot.png"
+    stored2 = store / "artifacts" / run2.run_dir_name / "eval-plot.png"
+    assert stored1.read_bytes() == b"run1-bytes"
+    assert stored2.read_bytes() == b"run2-bytes"
+
+def test_stellar_run_dir_name_is_stable_and_handles_dot_names(tmp_path):
+    """Run directory names are deterministic across calls and avoid '.' / '..'."""
+    runs_root = tmp_path / "runs"
+    first = stellar.init(project="p", name="trial/a", dir=runs_root)
+    stellar.finish()
+    second = stellar.init(project="p", name="trial/a", dir=runs_root)
+    stellar.finish()
+    assert first.dir == second.dir
+
+    dot_run = stellar.init(project="p", name=".", dir=runs_root)
+    stellar.finish()
+    dotdot_run = stellar.init(project="p", name="..", dir=runs_root)
+    stellar.finish()
+    assert dot_run.dir.parent == runs_root
+    assert dotdot_run.dir.parent == runs_root
+    assert dot_run.dir != dotdot_run.dir
+
 def test_stellar_safe_name_preserves_safe_names(tmp_path):
-    """Run names without special characters should remain unchanged."""
+    """Run names without special characters or '--' should remain unchanged."""
     run = stellar.init(project="p", name="my-safe-run-name-v1", dir=tmp_path / "runs")
     stellar.finish()
     assert run.dir.name == "my-safe-run-name-v1"
