@@ -99,11 +99,11 @@ func (c *Client) GetDeviceInfo(gpuIndex uint) (GPUInfo, error) {
 
 	return GPUInfo{
 		Index:  gpuIndex,
-		UUID:   dev.UUID,
-		PCIBus: dev.PCI.BusID,
-		Name:   dev.Identifiers.Brand,
-		VBIOS:  dev.Identifiers.Vbios,
-		Driver: dev.Identifiers.DriverVersion,
+		UUID:   dev.UUIDReading.Value,
+		PCIBus: dev.PCI.BusIDReading.Value,
+		Name:   dev.Identifiers.BrandReading.Value,
+		VBIOS:  dev.Identifiers.VbiosReading.Value,
+		Driver: dev.Identifiers.DriverVersionReading.Value,
 	}, nil
 }
 
