@@ -1,5 +1,5 @@
-github.com/NVIDIA/go-dcgm v1.4802.0 h1:JrwFWJP2GjHoljpfCe+I3d+U7IX6kY5szDODrtQlggM=
-github.com/NVIDIA/go-dcgm v1.4802.0/go.mod h1:kNbjAsDCz0OVUQYDo/WHGtDrkiPAFGix1hfmuU4kiOs=
+github.com/NVIDIA/go-dcgm v1.4802.1 h1:OkZCEo9jD5l03wXmU3eTFA3Y6HT3XWfMoExqxVJ7dgo=
+github.com/NVIDIA/go-dcgm v1.4802.1/go.mod h1:+C6SaLXvtKQVXzHJLWmqPiyqG6WTKBP3vifKsXVq5cE=
 github.com/bits-and-blooms/bitset v1.30.0 h1:6hfTqCR1/asc49NZlk4RR/X+IFGcl75YlV2AvKesMCk=
 github.com/bits-and-blooms/bitset v1.30.0/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
