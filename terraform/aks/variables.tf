@@ -160,7 +160,7 @@ variable "normalize_gpu_mig" {
 variable "taugrid_version" {
   description = "Published TauGrid chart version passed to tau cluster install."
   type        = string
-  default     = "0.4.10"
+  default     = "0.4.11"
 }
 
 variable "install_taugrid" {
@@ -279,6 +279,18 @@ variable "dcgm_exporter_chart_version" {
   description = "Pinned upstream NVIDIA DCGM exporter Helm chart version used when gpu_stack_mode is self_managed."
   type        = string
   default     = "4.8.3"
+}
+
+variable "local_nvme_enabled" {
+  description = "Install the Azure local-csi-driver on the GPU pool and create the WaitForFirstConsumer StorageClass local for workload profile hot volumes. gpu_vm_size must have local NVMe disks."
+  type        = bool
+  default     = false
+}
+
+variable "local_csi_driver_chart_version" {
+  description = "Pinned Azure local-csi-driver Helm chart version used when local_nvme_enabled is true."
+  type        = string
+  default     = "0.4.1"
 }
 
 variable "tags" {

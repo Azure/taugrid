@@ -12,6 +12,16 @@ aliases:
 
 Portal is the unified, read-only browser entry point. `tau cluster install` enables its operator-facing Kubernetes path by default in the system release namespace (`tau-system` unless `--namespace` selects another namespace); it ships as part of the one TauGrid umbrella release rather than a separate `taugrid-core` Helm release.
 
+To install without Portal, set the value under the `taugrid-core` subchart:
+
+```bash
+tau cluster install --context <context> --namespace tau-system --set taugrid-core.portal.enabled=false --wait
+```
+
+The umbrella chart ignores `portal.enabled=false` and `components.portal.enabled=false`.
+With Portal disabled, installation validation reports `SKIP` for Portal. Keep the
+override in your platform values file for subsequent upgrades.
+
 ## Understand the default boundary
 
 The default distribution creates `deployment/tau-portal`, `service/tau-portal`, a dedicated ServiceAccount, and cluster-wide read-only Kubernetes RBAC. Portal remains ClusterIP-only and relies on network-level access control rather than application-level login, so `kubectl port-forward` is an operator diagnostic rather than a researcher endpoint.

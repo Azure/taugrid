@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/taugrid/cli/internal/artifactindex"
 	"github.com/Azure/taugrid/cli/internal/resume"
 	"github.com/Azure/taugrid/cli/internal/storage"
 	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
@@ -33,12 +34,13 @@ func newRunResumeCmdWithDependencies(
 	hooks resumeCommandHooks,
 ) *cobra.Command {
 	var (
-		configPath  string
-		namespace   string
-		kubeContext string
-		dryRun      string
-		from        string
-		force       bool
+		configPath   string
+		namespace    string
+		kubeContext  string
+		dryRun       string
+		envOverrides []string
+		from         string
+		force        bool
 	)
 	cmd := &cobra.Command{
 		Use:   "resume <name> --config tau.yaml",
@@ -68,6 +70,9 @@ Requirements:
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			if _, err := parseRunEnvOverrides(envOverrides); err != nil {
+				return err
+			}
 			if from != "" && !strings.HasPrefix(from, "/") {
 				return fmt.Errorf("--from must be an absolute path (starts with /); got %q", from)
 			}
@@ -79,11 +84,12 @@ Requirements:
 			if err != nil {
 				return fmt.Errorf("read inherited --project flag: %w", err)
 			}
-			routing, restore, err := resolveResumeRouting(
+			routing, restore, err := resolveResumeRoutingWithEnv(
 				cmd,
 				cwd,
 				projectName,
 				configPath,
+				envOverrides,
 				kubeContext,
 				namespace,
 				runContextExplicit(cmd),
@@ -110,6 +116,7 @@ Requirements:
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", workloadNamespaceHelp)
 	cmd.Flags().StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&dryRun, "dry-run", "", "client|server (default: actually apply)")
+	cmd.Flags().StringArrayVar(&envOverrides, "env", nil, "override or add a runtime.env KEY=VAL entry (repeatable; CLI wins over config)")
 	cmd.Flags().StringVar(&from, "from", "", "checkpoint directory override (default: /data/checkpoints/finetunes/<name>)")
 	cmd.Flags().BoolVar(&force, "force", false, "resume even after OOM (use with resource increases)")
 	return cmd
@@ -129,12 +136,34 @@ func resolveResumeRouting(
 	contextExplicit, namespaceExplicit bool,
 	ensurer runConnectionEnsurer,
 ) (resumeRouting, func(), error) {
+	return resolveResumeRoutingWithEnv(
+		cmd,
+		cwd,
+		projectName,
+		configPath,
+		nil,
+		kubeContext,
+		namespace,
+		contextExplicit,
+		namespaceExplicit,
+		ensurer,
+	)
+}
+
+func resolveResumeRoutingWithEnv(
+	cmd *cobra.Command,
+	cwd, projectName, configPath string,
+	envOverrides []string,
+	kubeContext, namespace string,
+	contextExplicit, namespaceExplicit bool,
+	ensurer runConnectionEnsurer,
+) (resumeRouting, func(), error) {
 	kubeContext = strings.TrimSpace(kubeContext)
 	resolution, err := resolveRunRequest(cwd, projectName, configPath, "")
 	if err != nil {
 		return resumeRouting{}, nil, err
 	}
-	targetOptions, configName, err := loadRunConfig(resolution.Input.ConfigPath)
+	targetOptions, configName, err := loadRunConfigWithEnv(resolution.Input.ConfigPath, envOverrides)
 	if err != nil {
 		return resumeRouting{}, nil, err
 	}
@@ -575,6 +604,23 @@ func runResumeCommand(
 		return fmt.Errorf("resolving run target: %w", err)
 	}
 	return hooks.execute(cmd, target, captureCommand, targetOptions.experiment)
+}
+
+func recordedCheckpointRunDir(annotations map[string]string) string {
+	recorded := strings.TrimSpace(annotations[workloadmeta.AnnotationCheckpointDir])
+	if recorded == "" {
+		return ""
+	}
+	clean := path.Clean(recorded)
+	prefix := storage.DurableCheckpointsDir + "/finetunes/"
+	if !strings.HasPrefix(clean, prefix) {
+		return ""
+	}
+	rel := strings.TrimPrefix(clean, prefix)
+	if err := artifactindex.ValidateRunDir(rel); err != nil {
+		return ""
+	}
+	return rel
 }
 
 func validateMetricsResumeStateLocation(snapshot status.Snapshot, options unresolvedRunOptions, name string) error {

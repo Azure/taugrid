@@ -1,35 +1,13 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:efdb73944b69281a7a3befca0b33fb461bea661b9258c5152e35fae37f2a8bb9 AS microsoft-go
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:01be79e066b83196e45812051ab0f03c9a848e20458b5e6867455361a58298a7 AS builder
 
-ARG MICROSOFT_GO_COMMIT=77f084d573a1c2efbb40e8b1c130500c717f2806
+ENV GOTOOLCHAIN=local
 
-RUN apt-get update && apt-get install -y --no-install-recommends git \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /tmp/microsoft-go
-RUN git init \
-    && git remote add origin https://github.com/microsoft/go.git \
-    && git fetch --depth 1 origin "${MICROSOFT_GO_COMMIT}" \
-    && git checkout --detach FETCH_HEAD \
-    && git submodule update --init --depth 1 \
-    && git -C go config user.name "Microsoft Go build" \
-    && git -C go config user.email "golang@microsoft.com" \
-    && git -C go am /tmp/microsoft-go/patches/[0-9][0-9][0-9][0-9]-*.patch \
-    && cd go/src \
-    && GOROOT_BOOTSTRAP=/usr/local/go ./make.bash \
-    && ../bin/go version | grep -F "go1.27.5"
-
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1@sha256:efdb73944b69281a7a3befca0b33fb461bea661b9258c5152e35fae37f2a8bb9 AS builder
-
-COPY --from=microsoft-go /tmp/microsoft-go/go /usr/local/microsoft-go
-ENV GOROOT=/usr/local/microsoft-go \
-    GOTOOLCHAIN=local \
-    PATH=/usr/local/microsoft-go/bin:${PATH}
-
-RUN apt-get update && apt-get install -y --no-install-recommends gcc \
-    && rm -rf /var/lib/apt/lists/*
+ARG GOPROXY
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src/controllers/tau-core
 COPY controllers/tau-core/go.mod controllers/tau-core/go.sum ./
@@ -39,8 +17,6 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY controllers/tau-core ./
 COPY core ../../core
 
-ARG TARGETOS
-ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=1 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \

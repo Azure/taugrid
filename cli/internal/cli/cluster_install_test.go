@@ -87,6 +87,38 @@ func TestClusterInstallInvokesPinnedHelmRelease(t *testing.T) {
 	}
 }
 
+func TestClusterInstallHelpDisablesPortalInBothPasses(t *testing.T) {
+	help, err := runCluster(t, "install", "--help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var example []string
+	for line := range strings.SplitSeq(help, "\n") {
+		if strings.Contains(line, "portal.enabled=false") {
+			example = strings.Fields(line)
+			break
+		}
+	}
+	if len(example) < 3 || strings.Join(example[:3], " ") != "tau cluster install" {
+		t.Fatalf("missing Portal opt-out example:\n%s", help)
+	}
+	var passes int
+	installFakeHelm(t, func(_ context.Context, _ io.Reader, _, _ io.Writer, args []string) error {
+		passes++
+		if !containsArgPair(args, "--set", "taugrid-core.portal.enabled=false") {
+			t.Fatalf("pass %d does not disable the Portal subchart: %v", passes, args)
+		}
+		return nil
+	})
+	out, err := runCluster(t, example[2:]...)
+	if err != nil || passes != 2 {
+		t.Fatalf("Portal opt-out: passes=%d, err=%v\n%s", passes, err, out)
+	}
+	if strings.Contains(out, "and Portal resources ready") {
+		t.Fatalf("plan requires disabled Portal:\n%s", out)
+	}
+}
+
 func TestClusterInstallWaitAndRollbackAreOptIn(t *testing.T) {
 	stubForceConflicts(t, false)
 	stubRollbackOnFailure(t, true)

@@ -69,6 +69,27 @@ func TestRenderAnnotatesDeclaredCheckpoint(t *testing.T) {
 	if got := jobAnnotation(t, out, workloadmeta.AnnotationCheckpointArtifact); got != "last.safetensors" {
 		t.Errorf("%s = %q, want %q", workloadmeta.AnnotationCheckpointArtifact, got, "last.safetensors")
 	}
+	if got := jobAnnotation(t, out, workloadmeta.AnnotationCheckpointDir); got != "" {
+		t.Errorf("%s = %q, want empty when CheckpointRunDir is unset", workloadmeta.AnnotationCheckpointDir, got)
+	}
+}
+
+func TestRenderUsesCheckpointRunDirWhenSet(t *testing.T) {
+	runDir := "idx-job-a1b2c3/20261216t080000z-0123456789abcdef01234567"
+	out, err := Render(trainProfile(), Options{
+		Name: "idx-job-a1b2c3", Namespace: "ray", Command: []string{"python", "train.py"},
+		PVCMount: "blob-training", CheckpointArtifact: "last.safetensors", CheckpointRunDir: runDir,
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if !strings.Contains(string(out), "TAU_ARTIFACT_RUN_DIR='"+runDir+"'") {
+		t.Fatalf("rendered Job missing TAU_ARTIFACT_RUN_DIR:\n%s", out)
+	}
+	if got, want := jobAnnotation(t, out, workloadmeta.AnnotationCheckpointDir), "/data/checkpoints/finetunes/"+runDir; got != want {
+		t.Fatalf("%s = %q, want %q", workloadmeta.AnnotationCheckpointDir, got, want)
+	}
+	parseYAML(t, out)
 }
 
 func TestRenderOmitsCheckpointAnnotationWhenNoneDeclared(t *testing.T) {

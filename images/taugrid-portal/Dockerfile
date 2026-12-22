@@ -3,17 +3,20 @@
 
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/azurelinux/base/nodejs:24.23@sha256:71e1e7195cc8811513b5a82f8baea5af24f29ca8bfe7af4b1b8e9e4b96930a93 AS frontend
 
+ARG NPM_CONFIG_REGISTRY
+
 WORKDIR /app/portal/frontend
 COPY portal/frontend/package.json portal/frontend/package-lock.json portal/frontend/.npmrc ./
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci ${NPM_CONFIG_REGISTRY:+--registry="$NPM_CONFIG_REGISTRY"}
 COPY portal/frontend ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:f78c35d2542775f880e697932f195e3ce4689bbb5e35562e2901b903532b11e2 AS builder
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-azurelinux3.0@sha256:01be79e066b83196e45812051ab0f03c9a848e20458b5e6867455361a58298a7 AS builder
 
 ENV GOTOOLCHAIN=go1.27.5 \
     MS_GOTOOLCHAIN_ALLOW_NON_LOCAL=1
 
+ARG GOPROXY
 ARG TARGETOS
 ARG TARGETARCH
 

@@ -57,10 +57,12 @@ type Options struct {
 	Source     *runconfig.Source
 
 	WorkingDir string
+	ShmSize    string
 
 	ScriptArgs []string
 
 	CheckpointArtifact string
+	CheckpointRunDir   string
 
 	HotSize string
 
@@ -267,9 +269,13 @@ func Render(p profile.Profile, o Options) ([]byte, error) {
 		if !storagePlan.HasWritableDurableData {
 			return nil, fmt.Errorf("storage.checkpoint requires writable durable PVC storage to write the artifact index")
 		}
+		if err := artifactindex.ValidateRunDir(o.CheckpointRunDir); err != nil {
+			return nil, err
+		}
 		cmd = artifactindex.WrapCommand(cmd, artifactindex.Config{
 			Artifact:     o.CheckpointArtifact,
 			Run:          o.Name,
+			RunDir:       strings.TrimSpace(o.CheckpointRunDir),
 			ResourceName: o.Name,
 			Namespace:    o.Namespace,
 		})
@@ -332,6 +338,9 @@ func (o Options) validate() error {
 		return err
 	}
 	if err := runconfig.ValidateContainerWorkingDir(o.WorkingDir); err != nil {
+		return err
+	}
+	if err := runconfig.ValidateShmSize(o.ShmSize); err != nil {
 		return err
 	}
 	if o.Source != nil && o.WorkingDir != "" {
@@ -778,6 +787,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		resources["limits"] = p.Resources.Limits
 	}
 	applyContainerResourceOverrides(resources, o)
+	if gpu.Count == 0 && !hasCPUOrMemory(resources) {
+		return nil, errors.New("CPU-only jobs must set compute.cpu_request or compute.memory_request; Kueue cannot admit a pod without resource requests")
+	}
 	profile.AddGPUResources(resources, gpu.Count)
 	if o.Launcher == "torchrun" && o.Nodes > 1 {
 		addIntegerResource(resources, workloadmeta.ResourceTorchrunHostSlot, 1)
@@ -831,10 +843,13 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		container["workingDir"] = storage.DurableRoot
 	}
 
-	if o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1) && !hasVolume(pod, "dshm") {
-		shmSize := "16Gi"
+	if (o.ShmSize != "" || gpu.Count > 1 || (o.Launcher == "torchrun" && (o.ProcessesPerNode > 1 || o.Nodes > 1))) && !hasVolume(pod, "dshm") && !hasMountPath(container, "/dev/shm") {
+		shmSize := runconfig.DefaultShmSize
 		if o.RDMA.Enabled {
 			shmSize = runconfig.DefaultRDMAShmSize
+		}
+		if o.ShmSize != "" {
+			shmSize = o.ShmSize
 		}
 		shmVol := map[string]any{
 			"name":     "dshm",
@@ -969,6 +984,9 @@ func buildJob(p profile.Profile, o Options, image string, cmd []string, extraEnv
 		annotations := map[string]any{}
 		if checkpointArtifact != "" {
 			annotations[workloadmeta.AnnotationCheckpointArtifact] = checkpointArtifact
+			if checkpointRunDir := strings.TrimSpace(o.CheckpointRunDir); checkpointRunDir != "" {
+				annotations[workloadmeta.AnnotationCheckpointDir] = storage.DurableFinetuneDir(checkpointRunDir)
+			}
 		}
 		for k, v := range o.Annotations {
 			if k != "" && v != "" {
@@ -1145,6 +1163,16 @@ func applyContainerResourceOverrides(resources map[string]any, o Options) {
 	if len(limits) > 0 {
 		resources["limits"] = limits
 	}
+}
+
+func hasCPUOrMemory(resources map[string]any) bool {
+	for _, key := range []string{"requests", "limits"} {
+		values := copyResourceQuantities(resources[key])
+		if values["cpu"] != nil || values["memory"] != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func addIntegerResource(resources map[string]any, name string, value int) {
@@ -1669,6 +1697,22 @@ func hasVolume(pod map[string]any, name string) bool {
 	for _, v := range vols {
 		if m, ok := v.(map[string]any); ok && m["name"] == name {
 			return true
+		}
+	}
+	return false
+}
+
+func hasMountPath(container map[string]any, mountPath string) bool {
+	mounts, ok := container["volumeMounts"].([]any)
+	if !ok {
+		return false
+	}
+	want := path.Clean(mountPath)
+	for _, item := range mounts {
+		if m, ok := item.(map[string]any); ok {
+			if p, ok := m["mountPath"].(string); ok && path.Clean(p) == want {
+				return true
+			}
 		}
 	}
 	return false

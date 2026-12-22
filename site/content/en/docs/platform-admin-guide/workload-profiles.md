@@ -126,9 +126,21 @@ A profile can declare a node-local NVMe scratch volume with `hotVolume`:
 ```
 
 `storageClassName` names a StorageClass whose CSI driver publishes
-`CSIStorageCapacity`. Because the StorageClass uses
-`volumeBindingMode: WaitForFirstConsumer`, kube-scheduler places each pod on a
-node with enough free local capacity. Kueue doesn't account for hot storage.
+`CSIStorageCapacity`. On AKS clusters created with TauGrid's Terraform, set
+`local_nvme_enabled = true` to install one on the GPU pool as `local`; see the
+[Terraform README](https://github.com/Azure/taugrid/tree/main/terraform/aks#local-nvme-for-hot-volumes).
+Because the StorageClass uses
+`volumeBindingMode: WaitForFirstConsumer`, kube-scheduler binds each claim on
+the node it picks for the pod, and it picks only a node with enough free local
+capacity. Kueue doesn't account for hot storage. With Topology Aware
+Scheduling, Kueue pins each pod to one node through a `kubernetes.io/hostname`
+node selector, so kube-scheduler can't move the pod to another node. If the
+pinned node doesn't have room, the pod stays Pending with
+`did not have enough free storage`, even when another node in the flavor has
+room. `tau run status` reports that case under Pod scheduling. To avoid it,
+map each hot flavor to nodes with the same disk size, and keep a run's
+`hot_size` small enough to fit on every node in the flavor next to the other
+hot claims that node holds.
 Both sizes are Kubernetes quantities, and `defaultSize` can't exceed `maxSize`.
 The controller publishes sizes in canonical form, so `1024Gi` appears as `1Ti`.
 Choose `maxSize` so it fits: it must not exceed a node's usable NVMe divided
@@ -162,22 +174,49 @@ these cases:
 
 - the StorageClass doesn't exist;
 - the StorageClass doesn't use `WaitForFirstConsumer`;
-- no node is eligible for the profile's ClusterQueues;
-- no `CSIStorageCapacity` for the StorageClass reports free capacity on any of
-  those nodes.
+- a resource group the profile requests from has no flavor with a
+  `topologyName`, or no flavor that can admit the profile's runs;
+- a flavor that runs can be admitted to matches no node;
+- no `CSIStorageCapacity` for the StorageClass reports free capacity on any
+  node of a flavor that runs can be admitted to.
 
-A node is eligible for a ClusterQueue when, in every resource group the
-profile requests from, at least one flavor's `nodeLabels` match the node. A
-GPU-only resource group applies only when `gpusPerWorker` is greater than
-zero. An eligible node counts only when a matching `CSIStorageCapacity` object
-reports capacity greater than zero. Some drivers publish zero-capacity objects for
-nodes without local disks, and those nodes don't count. Capacity is free
-space, so the condition also turns `False` while every profile node's local
-disks are full. That case has the reason `HotVolumeCapacityUnavailable`; the
-other cases use `HotVolumeNotReady`. The condition message reports how many
-profile nodes have free capacity. The condition doesn't check the fit rule,
-and it doesn't replace the `CSINode` registration and mount canary checks
-described above. Profiles without `hotVolume` don't get the condition.
+Kueue picks one flavor in each resource group when it admits a run, and the
+run's pods get that flavor's `nodeLabels`, not those of the other flavors. So the controller checks each
+flavor on its own, not the nodes of all flavors together. TauGrid runs request
+topology placement, and Kueue skips flavors without a `topologyName` for them.
+So the condition doesn't check those flavors, and its message names them.
+It also skips flavors that can't admit the profile's runs:
+
+- a flavor whose `nodeLabels` set a key of the profile's `nodeSelector` to a
+  different value;
+- for a profile with `gpusPerWorker` greater than zero, a flavor whose
+  `nvidia.com/gpu` quota is below `gpusPerWorker` times `workerCount`. The
+  quota is the `nominalQuota`, plus the `borrowingLimit` when the ClusterQueue
+  is in a cohort. A flavor in a cohort without a `borrowingLimit` can borrow
+  without a fixed limit, so it isn't skipped.
+
+A flavor's nodes are the nodes that match its `nodeLabels`, the profile's
+`nodeSelector`, and, in every other resource group the profile requests from,
+the `nodeLabels` of at least one flavor that isn't skipped.
+A GPU-only resource group applies only when `gpusPerWorker` is greater than
+zero.
+
+Don't list a flavor without hot storage in the same resource group as a hot
+flavor. Kueue can admit a run to it, and the run's pods then stay Pending with
+`did not have enough free storage`. Give hot-volume profiles their own
+ClusterQueue, or a resource group with only hot flavors.
+
+A node counts only when a matching `CSIStorageCapacity` object reports
+capacity greater than zero. Some drivers publish zero-capacity objects for
+nodes without local disks, and those nodes don't count. Capacity is free space,
+so the condition also turns `False` while the local disks of every node in a
+flavor are full. Missing or full capacity has the reason
+`HotVolumeCapacityUnavailable`; the other cases use `HotVolumeNotReady`. The
+condition message names each flavor without free capacity, and it reports how
+many profile nodes have free capacity when the condition is `True`. The
+condition doesn't check the fit rule, and it doesn't replace the `CSINode`
+registration and mount canary checks described above. Profiles without
+`hotVolume` don't get the condition.
 
 A failed run's own hot claim can use the last free capacity. So automatic
 retries and `tau run resume` accept a profile that is unready only for

@@ -485,7 +485,7 @@ creating/deleting a namespace containing checkpoint storage. Configure
 must already be Bound, writable, and ReadWriteMany in that namespace. Configure
 `nightly.h200.ib` for this namespace/queue. Tau mounts the claim at `/data` and
 the IB job writes a fresh run-specific checkpoint beneath
-`/data/checkpoints/nightly/<run-name>`. Cleanup cancels only the run-specific
+`/data/runs/nightly/<run-name>`. Cleanup cancels only the run-specific
 RayJob, preserving the namespace, claim, and checkpoint. A separate `always()`
 task performs IB cancellation with a 20-minute task limit and 30-minute job
 cancellation grace. Its shared cleanup deadline is 16 minutes. The execution

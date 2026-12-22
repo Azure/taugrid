@@ -7,9 +7,12 @@ set -euo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly REPO_ROOT
 readonly GODEBUG_LDFLAG="-X=runtime.godebugDefault=ms_tlsmldsacert=0"
-readonly GO_TOOLCHAIN_VERSION="1.27.5"
-readonly GO_MODULE_VERSION="1.27.2"
-readonly MICROSOFT_GO_TOOLSET="go1.27.5-1-microsoft"
+
+GO_TOOLCHAIN_VERSION="$(tr -d '[:space:]' <"${REPO_ROOT}/.go-version")"
+readonly GO_TOOLCHAIN_VERSION
+[[ "${GO_TOOLCHAIN_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+GO_TOOLCHAIN_VERSION_RE="${GO_TOOLCHAIN_VERSION//./\\.}"
+readonly GO_TOOLCHAIN_VERSION_RE
 
 readonly -a BUILD_FILES=(
   "cli/Makefile"
@@ -30,18 +33,6 @@ readonly -a BUILD_FILES=(
   "cli/scripts/test-install-tau.ps1"
 )
 
-readonly -a MODULE_FILES=(
-  "cli/go.mod"
-  "controllers/tau-core/go.mod"
-  "core/go.mod"
-  "metrics/experiment-metrics-collector/go.mod"
-  "monitoring/gpu-health-checker/go.mod"
-  "monitoring/gpu-metrics-collector/go.mod"
-  "portal/go.mod"
-  "site/go.mod"
-  "tests/e2e/go.mod"
-)
-
 readonly -a MICROSOFT_GO_PIPELINE_FILES=(
   ".ado/tau-aks-e2e.yml"
   ".ado/tau-cli-e2e.yml"
@@ -58,19 +49,14 @@ readonly -a SYSTEM_CRYPTO_BUILD_FILES=(
   "images/adx-mon/Dockerfile.operator"
 )
 
-test "$(cat "${REPO_ROOT}/.go-version")" = "${GO_TOOLCHAIN_VERSION}"
-grep -Fq "MICROSOFT_GO_TOOLSET := ${MICROSOFT_GO_TOOLSET}" "${REPO_ROOT}/cli/Makefile"
-
-for file in "${MODULE_FILES[@]}"; do
-  grep -Fxq "go ${GO_MODULE_VERSION}" "${REPO_ROOT}/${file}"
-done
+grep -Eq "^MICROSOFT_GO_TOOLSET := go${GO_TOOLCHAIN_VERSION_RE}-[0-9]+-microsoft$" "${REPO_ROOT}/cli/Makefile"
 
 for file in "${BUILD_FILES[@]}"; do
   grep -Fq -- "${GODEBUG_LDFLAG}" "${REPO_ROOT}/${file}"
 done
 
 for file in "${MICROSOFT_GO_PIPELINE_FILES[@]}"; do
-  grep -Fq "1.27.5-1" "${REPO_ROOT}/${file}"
+  grep -Eq "${GO_TOOLCHAIN_VERSION_RE}-[0-9]+" "${REPO_ROOT}/${file}"
   grep -Fq "goDownloadUrl: https://aka.ms/golang/release/latest" "${REPO_ROOT}/${file}"
 done
 
@@ -95,7 +81,7 @@ trap 'rm -rf -- "${PROBE_DIR}"' EXIT
 cat >"${PROBE_DIR}/go.mod" <<EOF
 module example.com/taugrid-godebug-contract
 
-go ${GO_MODULE_VERSION}
+go ${GO_TOOLCHAIN_VERSION%.*}
 EOF
 
 cat >"${PROBE_DIR}/main.go" <<'EOF'

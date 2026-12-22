@@ -1562,6 +1562,228 @@ func TestCancelWorkload_PostDeleteTimeoutBudgetStartsAfterDelete(t *testing.T) {
 	}
 }
 
+func TestCancelWorkload_FailedKueueJobWithGoneWorkloadGetsFullSnapshotWindow(t *testing.T) {
+	runner := &scriptedRawRunner{
+		steps: map[string][]scriptedRawResponse{
+			fakeRawKey("-n", "research", "get", "job", "puffer5-pong-sweep-8gpu", "-o", "json"): {
+				{out: `{"metadata":{"uid":"9abe6019-8eca-40e0-b894-1eccb7fbae2c","labels":{"kueue.x-k8s.io/queue-name":"jobqueue"}},"status":{"failed":1,"conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded"}]}}`},
+				{err: errors.New(`Error from server (NotFound): jobs.batch "puffer5-pong-sweep-8gpu" not found`)},
+			},
+			fakeRawKey("-n", "research", "get", "rayjob", "puffer5-pong-sweep-8gpu", "-o", "json"): {
+				{err: errors.New(`Error from server (NotFound): rayjobs.ray.io "puffer5-pong-sweep-8gpu" not found`)},
+			},
+			fakeRawKey("-n", "research", "get", "workloads.kueue.x-k8s.io", "-l", workloadmeta.LabelJob+"=puffer5-pong-sweep-8gpu", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+			fakeRawKey("-n", "research", "get", "workloads.kueue.x-k8s.io", "-l", "kueue.x-k8s.io/job-uid=9abe6019-8eca-40e0-b894-1eccb7fbae2c", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+			fakeRawKey("-n", "research", "delete", "rayjob.ray.io", "puffer5-pong-sweep-8gpu", "--ignore-not-found"): {
+				{out: ""},
+			},
+			fakeRawKey("-n", "research", "delete", "job", "puffer5-pong-sweep-8gpu", "--ignore-not-found"): {
+				{out: "job.batch \"puffer5-pong-sweep-8gpu\" deleted from research namespace\n"},
+			},
+			fakeRawKey("-n", "research", "delete", "service", "puffer5-pong-sweep-8gpu-headless", "--ignore-not-found"): {
+				{out: ""},
+			},
+		},
+	}
+	var budgets []time.Duration
+	waitCalls := 0
+	err := cancelWorkload(context.Background(), runner, "puffer5-pong-sweep-8gpu", "research", io.Discard, cancelWorkloadOptions{
+		Timeout:  30 * time.Second,
+		Interval: 2 * time.Second,
+	}, cancelWorkloadHooks{
+		fetchSnapshot: func(ctx context.Context) (status.Snapshot, error) {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("expected snapshot fetch context to carry a deadline")
+			}
+			budgets = append(budgets, time.Until(dl))
+			return fetchManagerCleanupStatusSnapshot(ctx, runner, "research", "puffer5-pong-sweep-8gpu")
+		},
+		wait: func(context.Context, time.Duration) error {
+			waitCalls++
+			return nil
+		},
+		now: time.Now,
+	})
+	if err != nil {
+		t.Fatalf("cancelWorkload() error = %v", err)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one interval wait across two absence proofs, got %d", waitCalls)
+	}
+	if len(budgets) != 3 {
+		t.Fatalf("expected one pre-delete snapshot plus two post-delete absence proofs, got %d", len(budgets))
+	}
+	for i, budget := range budgets {
+		if budget < managerCleanupSnapshotWindow-time.Second {
+			t.Fatalf("snapshot[%d] budget = %s, want at least %s", i, budget, managerCleanupSnapshotWindow-time.Second)
+		}
+	}
+}
+
+func TestCancelWorkload_FailedKueueJobWithInconclusivePrefetchStillProvesAbsence(t *testing.T) {
+	runner := &scriptedRawRunner{
+		steps: map[string][]scriptedRawResponse{
+			fakeRawKey("-n", "research", "delete", "rayjob.ray.io", "puffer5-pong-sweep-8gpu", "--ignore-not-found"): {
+				{out: ""},
+			},
+			fakeRawKey("-n", "research", "delete", "job", "puffer5-pong-sweep-8gpu", "--ignore-not-found"): {
+				{out: "job.batch \"puffer5-pong-sweep-8gpu\" deleted from research namespace\n"},
+			},
+			fakeRawKey("-n", "research", "delete", "service", "puffer5-pong-sweep-8gpu-headless", "--ignore-not-found"): {
+				{out: ""},
+			},
+			fakeRawKey("-n", "research", "get", "workloads.kueue.x-k8s.io", "-l", workloadmeta.LabelJob+"=puffer5-pong-sweep-8gpu", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+			fakeRawKey("-n", "research", "get", "workloads.kueue.x-k8s.io", "-l", "kueue.x-k8s.io/job-uid=9abe6019-8eca-40e0-b894-1eccb7fbae2c", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+		},
+	}
+	fetchCalls := 0
+	waitCalls := 0
+	err := cancelWorkload(context.Background(), runner, "puffer5-pong-sweep-8gpu", "research", io.Discard, cancelWorkloadOptions{
+		Timeout:  30 * time.Second,
+		Interval: 2 * time.Second,
+	}, cancelWorkloadHooks{
+		fetchSnapshot: func(context.Context) (status.Snapshot, error) {
+			fetchCalls++
+			if fetchCalls == 1 {
+				return status.Snapshot{
+					Name:          "puffer5-pong-sweep-8gpu",
+					Namespace:     "research",
+					JobFound:      true,
+					JobUID:        "9abe6019-8eca-40e0-b894-1eccb7fbae2c",
+					JobFailed:     1,
+					JobConditions: []status.Condition{{Type: "Failed", Status: "True"}},
+					Labels:        map[string]string{runtopology.QueueLabel: "jobqueue"},
+				}, context.DeadlineExceeded
+			}
+			return status.Snapshot{Name: "puffer5-pong-sweep-8gpu", Namespace: "research"}, nil
+		},
+		wait: func(context.Context, time.Duration) error {
+			waitCalls++
+			return nil
+		},
+		now: time.Now,
+	})
+	if err != nil {
+		t.Fatalf("cancelWorkload() error = %v", err)
+	}
+	if fetchCalls != 3 {
+		t.Fatalf("expected pre-delete fetch plus two post-delete absence proofs, got %d", fetchCalls)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected one wait between post-delete absence proofs, got %d", waitCalls)
+	}
+}
+
+func TestManagerCleanupSnapshotWindowFor_ScalesWithLongerTimeout(t *testing.T) {
+	if got := managerCleanupSnapshotWindowFor(30 * time.Second); got != managerCleanupSnapshotWindow {
+		t.Fatalf("managerCleanupSnapshotWindowFor(30s) = %s, want %s", got, managerCleanupSnapshotWindow)
+	}
+	if got := managerCleanupSnapshotWindowFor(5 * time.Second); got != 5*time.Second {
+		t.Fatalf("managerCleanupSnapshotWindowFor(5s) = %s, want 5s", got)
+	}
+	if got := managerCleanupSnapshotWindowFor(10 * time.Second); got != managerCleanupSnapshotWindow {
+		t.Fatalf("managerCleanupSnapshotWindowFor(10s) = %s, want %s", got, managerCleanupSnapshotWindow)
+	}
+	if got := managerCleanupSnapshotWindowFor(90 * time.Second); got != 30*time.Second {
+		t.Fatalf("managerCleanupSnapshotWindowFor(90s) = %s, want 30s", got)
+	}
+
+	runner := &scriptedRawRunner{
+		steps: map[string][]scriptedRawResponse{
+			fakeRawKey("-n", "ray", "get", "workloads.kueue.x-k8s.io", "-l", workloadmeta.LabelJob+"=train-001", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+		},
+	}
+	var fetchBudget time.Duration
+	err := discoverAndWaitForManagerWorkloadsDeleted(
+		context.Background(),
+		runner,
+		"ray",
+		"train-001",
+		[]string{workloadmeta.LabelJob + "=train-001"},
+		status.Snapshot{Name: "train-001", Namespace: "ray", JobFound: true, Labels: map[string]string{runtopology.QueueLabel: "jobqueue"}},
+		nil,
+		managerCleanupOptions{Timeout: 90 * time.Second, Interval: time.Second},
+		managerCleanupHooks{
+			fetchSnapshot: func(ctx context.Context) (status.Snapshot, error) {
+				dl, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("expected rediscovery fetch context to have a deadline")
+				}
+				fetchBudget = time.Until(dl)
+				return status.Snapshot{Name: "train-001", Namespace: "ray"}, nil
+			},
+			wait: func(context.Context, time.Duration) error { return nil },
+			now:  time.Now,
+		},
+		time.Now().Add(90*time.Second),
+		managerCleanupModeKueue,
+	)
+	if err != nil {
+		t.Fatalf("discoverAndWaitForManagerWorkloadsDeleted() error = %v", err)
+	}
+	if fetchBudget < 25*time.Second || fetchBudget > 31*time.Second {
+		t.Fatalf("expected scaled snapshot budget near 30s for 90s timeout, got %s", fetchBudget)
+	}
+}
+
+func TestDiscoverAndWaitForManagerWorkloadsDeleted_InconclusiveSnapshotPreservesPriorEvidence(t *testing.T) {
+	base := time.Date(2026, 7, 10, 17, 0, 0, 0, time.UTC)
+	current := base
+	runner := &scriptedRawRunner{
+		steps: map[string][]scriptedRawResponse{
+			fakeRawKey("-n", "ray", "get", "workloads.kueue.x-k8s.io", "-l", workloadmeta.LabelJob+"=train-001", "-o", "json"): {
+				{out: `{"items":[]}`},
+			},
+		},
+	}
+	err := discoverAndWaitForManagerWorkloadsDeleted(
+		context.Background(),
+		runner,
+		"ray",
+		"train-001",
+		[]string{workloadmeta.LabelJob + "=train-001"},
+		multiKueueCancelSnapshot("wl-a"),
+		nil,
+		managerCleanupOptions{Timeout: 2 * time.Second, Interval: time.Second},
+		managerCleanupHooks{
+			fetchSnapshot: func(context.Context) (status.Snapshot, error) {
+				return status.Snapshot{Name: "train-001", Namespace: "ray"}, context.DeadlineExceeded
+			},
+			wait: func(_ context.Context, d time.Duration) error {
+				current = current.Add(d)
+				return nil
+			},
+			now: func() time.Time { return current },
+		},
+		base.Add(2*time.Second),
+		managerCleanupModeMultiKueue,
+	)
+	if err == nil {
+		t.Fatal("expected uncertainty timeout")
+	}
+	for _, want := range []string{
+		"timed out after 2s waiting to prove MultiKueue manager workload cleanup",
+		"state=Selected",
+		"selected-worker=worker-a",
+		"snapshot-error=context deadline exceeded",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected timeout error to contain %q, got %q", want, err.Error())
+		}
+	}
+}
+
 func multiKueueCancelSnapshot(workloadNames ...string) status.Snapshot {
 	workloads := make([]status.Workload, 0, len(workloadNames))
 	for _, workloadName := range workloadNames {
