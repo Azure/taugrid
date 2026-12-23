@@ -13,11 +13,12 @@ import (
 )
 
 type workspacePlacement struct {
-	Workspace    string
-	WorkspaceUID string
-	Namespace    string
-	LocalQueue   string
-	ClusterQueue string
+	Workspace       string
+	WorkspaceUID    string
+	SystemNamespace string
+	Namespace       string
+	LocalQueue      string
+	ClusterQueue    string
 }
 
 func resolveWorkspacePlacement(w tauworkspace.Workspace, connection workspaceconnection.ActiveConnection) (workspacePlacement, error) {
@@ -52,11 +53,12 @@ func resolveWorkspacePlacementForUse(
 	}
 
 	placement := workspacePlacement{
-		Workspace:    strings.TrimSpace(w.Metadata.Name),
-		WorkspaceUID: strings.TrimSpace(w.Metadata.UID),
-		Namespace:    firstNonEmpty(w.Status.Target.ResolvedNamespace, w.Spec.Target.Namespace, w.Metadata.Name),
-		LocalQueue:   firstNonEmpty(w.Status.Queue.LocalQueue, w.Spec.Queue),
-		ClusterQueue: strings.TrimSpace(w.Status.Queue.ClusterQueue),
+		Workspace:       strings.TrimSpace(w.Metadata.Name),
+		WorkspaceUID:    strings.TrimSpace(w.Metadata.UID),
+		SystemNamespace: strings.TrimSpace(w.Metadata.Namespace),
+		Namespace:       firstNonEmpty(w.Status.Target.ResolvedNamespace, w.Spec.Target.Namespace, w.Metadata.Name),
+		LocalQueue:      firstNonEmpty(w.Status.Queue.LocalQueue, w.Spec.Queue),
+		ClusterQueue:    strings.TrimSpace(w.Status.Queue.ClusterQueue),
 	}
 	if workspaceConnectionQueueCompatible(w, connection, placement) {
 		placement.LocalQueue = strings.TrimSpace(connection.Queue)

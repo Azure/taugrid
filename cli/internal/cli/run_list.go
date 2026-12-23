@@ -64,7 +64,7 @@ Results are sorted by creation time, newest first.`,
   tau run list -n ray --output json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			resolvedContext, ns, restore, err := resolveRunLifecycleConnection(
+			route, restore, err := resolveRunLifecycleConnection(
 				cmd,
 				kubeContext,
 				namespace,
@@ -75,7 +75,8 @@ Results are sorted by creation time, newest first.`,
 				return err
 			}
 			defer restore()
-			r := kube.New(resolvedContext)
+			r := kube.New(route.KubeContext)
+			ns := route.Namespace
 			var history runs.HistoryReader
 			if kustoQueryCommand != "" {
 				if kustoCluster == "" {
