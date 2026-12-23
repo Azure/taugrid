@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Metric struct {
@@ -172,14 +173,20 @@ func (s *Scraper) scrapeTarget(ctx context.Context, target ScrapeTarget) ([]Metr
 		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
-	return parseExposition(resp.Body)
+	metrics, err := parseExposition(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("target %q exposition: %w", target.Name, err)
+	}
+	return metrics, nil
 }
 
 func parseExposition(r io.Reader) ([]Metric, error) {
 	var metrics []Metric
 	scanner := bufio.NewScanner(r)
+	lineNumber := 0
 
 	for scanner.Scan() {
+		lineNumber++
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -187,34 +194,52 @@ func parseExposition(r io.Reader) ([]Metric, error) {
 
 		m, err := parseLine(line)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("line %d: %w", lineNumber, err)
 		}
 		metrics = append(metrics, m)
 	}
 
-	return metrics, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(metrics) == 0 {
+		return nil, errors.New("no valid metrics")
+	}
+	return metrics, nil
 }
 
 func parseLine(line string) (Metric, error) {
 	var m Metric
 
-	labelStart := strings.IndexByte(line, '{')
-	labelEnd := strings.IndexByte(line, '}')
+	nameEnd := 0
+	for nameEnd < len(line) && line[nameEnd] != '{' && line[nameEnd] != ' ' && line[nameEnd] != '\t' {
+		nameEnd++
+	}
+	name := line[:nameEnd]
+	rest := strings.TrimLeft(line[nameEnd:], " \t")
 
-	if labelStart >= 0 && labelEnd > labelStart {
-		m.Name = line[:labelStart]
-		m.Labels = parseLabels(line[labelStart+1 : labelEnd])
-		line = strings.TrimSpace(line[labelEnd+1:])
-	} else {
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			return m, fmt.Errorf("invalid line")
+	if name != "" {
+		if !isValidMetricName(name) {
+			return m, fmt.Errorf("invalid metric name %q", name)
 		}
-		m.Name = parts[0]
-		line = strings.Join(parts[1:], " ")
+		m.Name = name
 	}
 
-	parts := strings.Fields(line)
+	if strings.HasPrefix(rest, "{") {
+		resolvedName, labels, afterLabels, err := parseLabelBlock(rest, m.Name)
+		if err != nil {
+			return m, err
+		}
+		m.Name = resolvedName
+		m.Labels = labels
+		rest = strings.TrimLeft(afterLabels, " \t")
+	}
+
+	if m.Name == "" {
+		return m, fmt.Errorf("missing metric name")
+	}
+
+	parts := strings.Fields(rest)
 	if len(parts) == 0 {
 		return m, fmt.Errorf("missing value")
 	}
@@ -224,7 +249,10 @@ func parseLine(line string) (Metric, error) {
 		return m, fmt.Errorf("parsing value: %w", err)
 	}
 	m.Value = val
-	if len(parts) > 1 {
+	if len(parts) > 2 {
+		return m, fmt.Errorf("unexpected trailing tokens")
+	}
+	if len(parts) == 2 {
 		millis, err := strconv.ParseInt(parts[1], 10, 64)
 		if err != nil {
 			return m, fmt.Errorf("parsing timestamp: %w", err)
@@ -235,25 +263,191 @@ func parseLine(line string) (Metric, error) {
 	return m, nil
 }
 
-func parseLabels(s string) map[string]string {
-	labels := make(map[string]string)
-	for _, pair := range strings.Split(s, ",") {
-		pair = strings.TrimSpace(pair)
-		eq := strings.IndexByte(pair, '=')
-		if eq < 0 {
-			continue
-		}
-		key := pair[:eq]
-		val := unquoteLabel(pair[eq+1:])
-		labels[key] = val
+func isValidMetricName(s string) bool {
+	if len(s) == 0 {
+		return false
 	}
-	return labels
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' && c != ':' {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '_' && c != ':' {
+			return false
+		}
+	}
+	return true
 }
 
-func unquoteLabel(s string) string {
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		s = s[1 : len(s)-1]
-		s = strings.NewReplacer(`\"`, `"`, `\\`, `\`, `\n`, "\n").Replace(s)
+func isValidLabelName(s string) bool {
+	if len(s) == 0 {
+		return false
 	}
-	return s
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidUTF8Name(s string) bool {
+	return len(s) > 0 && utf8.ValidString(s)
+}
+
+func parseQuotedString(s string, start int) (string, int, error) {
+	if start >= len(s) || s[start] != '"' {
+		return "", start, fmt.Errorf("expected opening quote")
+	}
+
+	var out strings.Builder
+	i := start + 1
+	for i < len(s) {
+		c := s[i]
+		if c == '\\' {
+			i++
+			if i >= len(s) {
+				return "", i, fmt.Errorf("unterminated escape")
+			}
+			switch s[i] {
+			case '\\':
+				out.WriteByte('\\')
+			case '"':
+				out.WriteByte('"')
+			case 'n':
+				out.WriteByte('\n')
+			default:
+				return "", i, fmt.Errorf("invalid escape \\%c", s[i])
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			return out.String(), i + 1, nil
+		}
+		out.WriteByte(c)
+		i++
+	}
+	return "", i, fmt.Errorf("unterminated quoted string")
+}
+
+func parseLabelBlock(s, metricName string) (string, map[string]string, string, error) {
+	if len(s) == 0 || s[0] != '{' {
+		return "", nil, "", fmt.Errorf("expected '{' to start label block")
+	}
+
+	labels := make(map[string]string)
+	i := 1
+	firstEntry := true
+	skipSpace := func() {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+
+	for {
+		skipSpace()
+		if i >= len(s) {
+			return "", nil, "", fmt.Errorf("unterminated label block")
+		}
+		if s[i] == '}' {
+			return metricName, labels, s[i+1:], nil
+		}
+
+		var key string
+		quotedKey := false
+		if s[i] == '"' {
+			quotedKey = true
+			var err error
+			key, i, err = parseQuotedString(s, i)
+			if err != nil {
+				return "", nil, "", fmt.Errorf("invalid quoted name: %w", err)
+			}
+		} else {
+			keyStart := i
+			for i < len(s) && s[i] != '=' && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' {
+				i++
+			}
+			key = s[keyStart:i]
+		}
+
+		skipSpace()
+		if quotedKey && firstEntry && metricName == "" && i < len(s) && (s[i] == ',' || s[i] == '}') {
+			if !isValidUTF8Name(key) {
+				return "", nil, "", fmt.Errorf("invalid metric name %q", key)
+			}
+			metricName = key
+			firstEntry = false
+			if s[i] == '}' {
+				return metricName, labels, s[i+1:], nil
+			}
+			i++ // consume ','
+			continue
+		}
+		firstEntry = false
+
+		if quotedKey {
+			if !isValidUTF8Name(key) {
+				return "", nil, "", fmt.Errorf("invalid label name %q", key)
+			}
+		} else if !isValidLabelName(key) {
+			return "", nil, "", fmt.Errorf("invalid label name %q", key)
+		}
+
+		if i >= len(s) || s[i] != '=' {
+			return "", nil, "", fmt.Errorf("invalid label pair %q: missing '='", key)
+		}
+		i++ // consume '='
+
+		skipSpace()
+		if i >= len(s) || s[i] != '"' {
+			return "", nil, "", fmt.Errorf("invalid label %q: value must be quoted", key)
+		}
+		val, next, err := parseQuotedString(s, i)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("invalid label %q: %w", key, err)
+		}
+		if !utf8.ValidString(val) {
+			return "", nil, "", fmt.Errorf("invalid label %q: invalid UTF-8 value", key)
+		}
+		i = next
+
+		if key == "__name__" {
+			if metricName != "" {
+				return "", nil, "", fmt.Errorf("duplicate label name %q", key)
+			}
+			if !isValidUTF8Name(val) {
+				return "", nil, "", fmt.Errorf("invalid metric name %q", val)
+			}
+			metricName = val
+		} else {
+			if _, exists := labels[key]; exists {
+				return "", nil, "", fmt.Errorf("duplicate label name %q", key)
+			}
+			labels[key] = val
+		}
+
+		skipSpace()
+		if i >= len(s) {
+			return "", nil, "", fmt.Errorf("unterminated label block")
+		}
+		switch s[i] {
+		case ',':
+			i++
+		case '}':
+			return metricName, labels, s[i+1:], nil
+		default:
+			return "", nil, "", fmt.Errorf("invalid label block: expected ',' or '}'")
+		}
+	}
 }

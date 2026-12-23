@@ -12,7 +12,9 @@ import (
 	"time"
 )
 
-const sampleExposition = `DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{gpu="0"} 0
+const sampleExposition = `# HELP DCGM_FI_DEV_ECC_DBE_VOL_TOTAL Total double-bit ECC errors
+# TYPE DCGM_FI_DEV_ECC_DBE_VOL_TOTAL counter
+DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{gpu="0",UUID="GPU-abc",device="gpu0",modelName="accelerator-model",Hostname="gpu-node"} 0
 `
 
 func statusFor(t *testing.T, res ScrapeResult, name string) TargetStatus {
@@ -48,6 +50,228 @@ func TestScrapeReportsSuccessfulTarget(t *testing.T) {
 	}
 	if got.Err != "" {
 		t.Errorf("expected empty error, got %q", got.Err)
+	}
+}
+
+func TestScrapeAcceptsQuotedBraceInLabelValue(t *testing.T) {
+	t.Parallel()
+
+	body := "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL{gpu=\"0\"} 7\nexporter_info{message=\"a}b\"} 1\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	s := New([]ScrapeTarget{{
+		Name:                  "dcgm-exporter",
+		URL:                   srv.URL + "/metrics",
+		Required:              true,
+		AvailabilityCondition: "DcgmExporterUnavailable",
+	}})
+	res, err := s.Scrape(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := statusFor(t, res, "dcgm-exporter")
+	if !got.OK {
+		t.Fatalf("expected OK status for valid quoted-brace exposition, got err %q", got.Err)
+	}
+	if len(res.Metrics) != 2 {
+		t.Fatalf("expected 2 metrics, got %d", len(res.Metrics))
+	}
+	if res.Metrics[0].Name != "DCGM_FI_DEV_ECC_DBE_VOL_TOTAL" || res.Metrics[0].Value != 7 {
+		t.Errorf("unexpected first metric: %+v", res.Metrics[0])
+	}
+	if res.Metrics[1].Name != "exporter_info" || res.Metrics[1].Labels["message"] != "a}b" || res.Metrics[1].Value != 1 {
+		t.Errorf("unexpected second metric: %+v", res.Metrics[1])
+	}
+}
+
+func TestScrapeAcceptsQuotedMetricAndLabelNames(t *testing.T) {
+	t.Parallel()
+
+	body := strings.Join([]string{
+		`DCGM_FI_DEV_XID_ERRORS{gpu="0",err_code="48"} 1`,
+		`{"driver.version"} 1`,
+		`{"gpu.info","gpu.id"="0",driver="r550"} 1`,
+		`exporter_info{"driver.branch"="r550"} 1`,
+	}, "\n") + "\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	s := New([]ScrapeTarget{{
+		Name:                  "dcgm-exporter",
+		URL:                   srv.URL + "/metrics",
+		Required:              true,
+		AvailabilityCondition: "DcgmExporterUnavailable",
+	}})
+	res, err := s.Scrape(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := statusFor(t, res, "dcgm-exporter")
+	if !got.OK {
+		t.Fatalf("expected OK status for valid quoted-name exposition, got err %q", got.Err)
+	}
+	if len(res.Metrics) != 4 {
+		t.Fatalf("expected 4 metrics, got %d", len(res.Metrics))
+	}
+	if res.Metrics[0].Name != "DCGM_FI_DEV_XID_ERRORS" || res.Metrics[0].Labels["gpu"] != "0" || res.Metrics[0].Labels["err_code"] != "48" || res.Metrics[0].Value != 1 {
+		t.Errorf("unrelated XID 48 fault sample did not survive intact: %+v", res.Metrics[0])
+	}
+	if res.Metrics[1].Name != "driver.version" || len(res.Metrics[1].Labels) != 0 || res.Metrics[1].Value != 1 {
+		t.Errorf("unexpected quoted metric sample: %+v", res.Metrics[1])
+	}
+	if res.Metrics[2].Name != "gpu.info" || res.Metrics[2].Labels["gpu.id"] != "0" || res.Metrics[2].Labels["driver"] != "r550" || res.Metrics[2].Value != 1 {
+		t.Errorf("unexpected quoted metric+label sample: %+v", res.Metrics[2])
+	}
+	if res.Metrics[3].Name != "exporter_info" || res.Metrics[3].Labels["driver.branch"] != "r550" || res.Metrics[3].Value != 1 {
+		t.Errorf("unexpected quoted label sample: %+v", res.Metrics[3])
+	}
+}
+
+func TestScrapeRejectsRequiredTargetWithoutValidMetrics(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		body        string
+		wantErrText []string
+	}{
+		{
+			name:        "malformed",
+			body:        "not prometheus data\n",
+			wantErrText: []string{"dcgm-exporter", "line 1", "parsing value"},
+		},
+		{
+			name:        "empty",
+			body:        "",
+			wantErrText: []string{"dcgm-exporter", "no valid metrics"},
+		},
+		{
+			name:        "comments only",
+			body:        "# HELP DCGM_FI_DEV_GPU_UTIL GPU utilization\n# TYPE DCGM_FI_DEV_GPU_UTIL gauge\n",
+			wantErrText: []string{"dcgm-exporter", "no valid metrics"},
+		},
+		{
+			name: "mixed valid and invalid",
+			body: sampleExposition + "not prometheus data\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 4",
+				"parsing value",
+			},
+		},
+		{
+			name: "malformed label pair",
+			body: "probe{broken} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"invalid label pair",
+			},
+		},
+		{
+			name: "unquoted label value",
+			body: "probe{gpu=0} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"value must be quoted",
+			},
+		},
+		{
+			name: "duplicate label name",
+			body: "DCGM_FI_DEV_XID_ERRORS{err_code=\"0\",err_code =\"48\"} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"duplicate label name",
+			},
+		},
+		{
+			name: "duplicate quoted and unquoted label name",
+			body: "DCGM_FI_DEV_XID_ERRORS{err_code=\"0\",\"err_code\"=\"48\"} 1\n",
+			wantErrText: []string{
+				"dcgm-exporter",
+				"line 1",
+				"duplicate label name",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			s := New([]ScrapeTarget{{
+				Name:                  "dcgm-exporter",
+				URL:                   srv.URL + "/metrics",
+				Required:              true,
+				AvailabilityCondition: "DcgmExporterUnavailable",
+			}})
+			res, err := s.Scrape(context.Background())
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(res.Metrics) != 0 {
+				t.Fatalf("expected no metrics from failed target, got %d", len(res.Metrics))
+			}
+			got := statusFor(t, res, "dcgm-exporter")
+			if got.OK {
+				t.Fatal("required target without wholly valid metrics must not report OK")
+			}
+			for _, text := range tc.wantErrText {
+				if !strings.Contains(got.Err, text) {
+					t.Errorf("error %q does not contain %q", got.Err, text)
+				}
+			}
+		})
+	}
+}
+
+func TestScrapeSkipsMalformedOptionalTarget(t *testing.T) {
+	t.Parallel()
+
+	required := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(sampleExposition))
+	}))
+	defer required.Close()
+
+	optional := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not prometheus data\n"))
+	}))
+	defer optional.Close()
+
+	s := New([]ScrapeTarget{
+		{
+			Name:                  "dcgm-exporter",
+			URL:                   required.URL + "/metrics",
+			Required:              true,
+			AvailabilityCondition: "DcgmExporterUnavailable",
+		},
+		{Name: "node-exporter", URL: optional.URL + "/metrics"},
+	})
+	res, err := s.Scrape(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !statusFor(t, res, "dcgm-exporter").OK {
+		t.Fatal("valid required target must remain healthy")
+	}
+	if statusFor(t, res, "node-exporter").OK {
+		t.Fatal("malformed optional target must be skipped as a failed scrape")
+	}
+	if len(res.Metrics) != 1 {
+		t.Fatalf("expected only the required target metric, got %d", len(res.Metrics))
 	}
 }
 
