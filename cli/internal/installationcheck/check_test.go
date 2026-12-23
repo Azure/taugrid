@@ -373,6 +373,128 @@ func TestWaitRetriesTransientQueryTimeout(t *testing.T) {
 	}
 }
 
+func TestWaitRetriesTransientDisabledComponentsResolution(t *testing.T) {
+	runner := readyRunner()
+	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
+		output: `{"items":[
+			{"metadata":{"name":"tau-portal","generation":1,"labels":{"helm.sh/chart":"taugrid-core-0.3.0","app.kubernetes.io/component":"portal"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
+		]}`,
+	}
+
+	var attempts int
+	opts := testOptions()
+	opts.ResolveDisabledComponents = func(context.Context) ([]Component, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, errors.New("connection refused")
+		}
+		return []Component{ComponentKueue, ComponentKubeRay}, nil
+	}
+
+	report, err := Wait(context.Background(), runner, opts)
+	if err != nil {
+		t.Fatalf("Wait errored after transient disabled-component resolution failure: %v", err)
+	}
+	if !report.Ready() {
+		t.Fatalf("Wait report not ready:\n%s", report.Summary())
+	}
+	if attempts != 2 {
+		t.Fatalf("ResolveDisabledComponents attempts = %d, want 2", attempts)
+	}
+	summary := report.Summary()
+	for _, want := range []string{
+		"SKIP  Kueue",
+		"SKIP  KubeRay",
+		"READY: 6/6 checks passed",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("summary missing %q:\n%s", want, summary)
+		}
+	}
+}
+
+func TestWaitRetriesTimedOutDisabledComponentsResolution(t *testing.T) {
+	runner := readyRunner()
+	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
+		output: `{"items":[
+			{"metadata":{"name":"tau-portal","generation":1,"labels":{"helm.sh/chart":"taugrid-core-0.3.0","app.kubernetes.io/component":"portal"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
+		]}`,
+	}
+
+	var attempts int
+	opts := testOptions()
+	opts.Timeout = time.Second
+	opts.QueryTimeout = 10 * time.Millisecond
+	opts.ResolveDisabledComponents = func(ctx context.Context) ([]Component, error) {
+		attempts++
+		if attempts == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return []Component{ComponentKueue, ComponentKubeRay}, nil
+	}
+
+	report, err := Wait(context.Background(), runner, opts)
+	if err != nil {
+		t.Fatalf("Wait errored after a transient values read timeout: %v", err)
+	}
+	if !report.Ready() {
+		t.Fatalf("Wait did not recover after values read timeout:\n%s", report.Summary())
+	}
+	if attempts != 2 {
+		t.Fatalf("ResolveDisabledComponents attempts = %d, want 2", attempts)
+	}
+}
+
+func TestWaitTimeoutCancelsBlockedDisabledComponentsResolution(t *testing.T) {
+	opts := testOptions()
+	opts.Timeout = 20 * time.Millisecond
+	opts.ResolveDisabledComponents = func(ctx context.Context) ([]Component, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	started := time.Now()
+	_, err := Wait(context.Background(), readyRunner(), opts)
+	if err == nil || !strings.Contains(err.Error(), "did not become ready within") || !strings.Contains(err.Error(), "read Helm release values") {
+		t.Fatalf("Wait error = %v; want readiness timeout mentioning Helm release values", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatalf("Wait did not cancel blocked Helm values read promptly")
+	}
+}
+
+func TestWaitTimeoutSurfacesPersistentDisabledComponentsResolutionError(t *testing.T) {
+	runner := readyRunner()
+	runner["get deployments --namespace tau-system --selector app.kubernetes.io/instance=taugrid --output=json"] = fakeResponse{
+		output: `{"items":[
+			{"metadata":{"name":"tau-portal","generation":1,"labels":{"helm.sh/chart":"taugrid-core-0.3.0","app.kubernetes.io/component":"portal"}},"spec":{"replicas":1},"status":{"observedGeneration":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}
+		]}`,
+	}
+
+	var attempts int
+	opts := testOptions()
+	opts.Timeout = 25 * time.Millisecond
+	opts.PollInterval = 5 * time.Millisecond
+	opts.ResolveDisabledComponents = func(context.Context) ([]Component, error) {
+		attempts++
+		return nil, errors.New("api server unavailable")
+	}
+
+	report, err := Wait(context.Background(), runner, opts)
+	if err == nil || !strings.Contains(err.Error(), "did not become ready within") ||
+		!strings.Contains(err.Error(), "api server unavailable") ||
+		!strings.Contains(err.Error(), "required Deployment was not found") {
+		t.Fatalf("Wait error = %v; want readiness timeout with both values error and report detail", err)
+	}
+	if attempts < 2 {
+		t.Fatalf("ResolveDisabledComponents attempts = %d, want retry before deadline", attempts)
+	}
+	if report.Ready() {
+		t.Fatalf("timed-out report unexpectedly ready:\n%s", report.Summary())
+	}
+}
+
 func TestNumericVersionPartAcceptsKubernetesMinorSuffix(t *testing.T) {
 	got, err := numericVersionPart("30+")
 	if err != nil || got != 30 {
