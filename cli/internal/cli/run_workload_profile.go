@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/cli/internal/manifest"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
@@ -71,7 +72,7 @@ func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOption
 	if err != nil {
 		return o, err
 	}
-	if o.workspaceTeam != "" && !o.profileNameExplicit && o.workloadProfileSnapshot == "" && o.file == "" && o.engine == runconfig.EngineJob {
+	if o.workspaceTeam != "" && !o.profileNameExplicit && strings.TrimSpace(o.pinnedProfileName) == "" && o.workloadProfileSnapshot == "" && o.file == "" && o.engine == runconfig.EngineJob {
 		cluster, err := client.Resource(profile.TauClusterGVR).Get(ctx, profile.TauClusterName, metav1.GetOptions{})
 		if err != nil {
 			return o, fmt.Errorf("resolve direct job capacity policy: %w", err)
@@ -139,21 +140,53 @@ func resolveCapacityJob(o unresolvedRunOptions, cluster *unstructured.Unstructur
 	return o, nil
 }
 
+type managedWorkflowCardinality struct {
+	gpus    int
+	workers int
+}
+
+func loadManagedWorkflowCardinality(path string) (managedWorkflowCardinality, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return managedWorkflowCardinality{}, fmt.Errorf("workflow.file: %w", err)
+	}
+	m, err := manifest.Parse(raw)
+	if err != nil {
+		return managedWorkflowCardinality{}, fmt.Errorf("manifest %s: %w", path, err)
+	}
+	return managedWorkflowCardinality{
+		gpus:    m.Compute.GPUs,
+		workers: m.Compute.Workers,
+	}, nil
+}
+
 func selectRunWorkloadProfile(
 	ctx context.Context,
 	o unresolvedRunOptions,
 	provider *profile.Provider,
 ) (unresolvedRunOptions, error) {
+	var manifestCardinality *managedWorkflowCardinality
+	if strings.TrimSpace(o.file) != "" {
+		loaded, err := loadManagedWorkflowCardinality(o.file)
+		if err != nil {
+			return o, err
+		}
+		manifestCardinality = &loaded
+	}
 	profileName := o.profileName
-	if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
+	if pinned := strings.TrimSpace(o.pinnedProfileName); pinned != "" {
+		profileName = pinned
+	} else if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
 		profileName = ""
 	}
 	selection, err := provider.Select(ctx, profile.SelectionRequest{
-		Name:          profileName,
-		Namespace:     o.namespace,
-		Team:          o.team,
-		Lane:          o.lane,
-		GPUsPerWorker: requestedProfileGPUs(o),
+		Name:              profileName,
+		Namespace:         o.namespace,
+		Team:              o.team,
+		Lane:              o.lane,
+		GPUsPerWorker:     requestedProfileGPUs(o, manifestCardinality),
+		WorkerCount:       requestedProfileWorkers(o, manifestCardinality),
+		PreferWorkerCount: preferredProfileWorkers(o),
 
 		DeferHotVolumeCapacity: o.deferHotVolumeCapacity,
 	})
@@ -164,11 +197,21 @@ func selectRunWorkloadProfile(
 	if err != nil {
 		return o, fmt.Errorf("convert workload profile %q for rendering: %w", selection.Profile.Name, err)
 	}
-	return applySelectedWorkloadProfile(o, selection, renderProfile)
+	return applySelectedWorkloadProfile(o, selection, renderProfile, manifestCardinality)
 }
 
 func hotVolumeCapacityDeferred(o unresolvedRunOptions) bool {
 	return o.selectedWorkloadProfile != nil && o.selectedWorkloadProfile.Selection.HotVolumeCapacityDeferred
+}
+
+func pinDeferredWorkloadProfile(o unresolvedRunOptions, deferred unresolvedRunOptions) unresolvedRunOptions {
+	if !hotVolumeCapacityDeferred(deferred) {
+		return o
+	}
+	if name := strings.TrimSpace(deferred.selectedWorkloadProfile.Selection.Profile.Name); name != "" {
+		o.pinnedProfileName = name
+	}
+	return o
 }
 
 func awaitHotVolumeCapacity(
@@ -179,15 +222,18 @@ func awaitHotVolumeCapacity(
 	timeout, interval time.Duration,
 ) (unresolvedRunOptions, error) {
 	o.deferHotVolumeCapacity = true
+	o = pinDeferredWorkloadProfile(o, o)
 	deadline := time.Now().Add(timeout)
 	for waited := false; ; waited = true {
 		resolved, err := resolve(ctx, o)
+		resolved.pinnedProfileName = ""
 		if err != nil {
 			return resolved, err
 		}
 		if !hotVolumeCapacityDeferred(resolved) {
 			return resolved, nil
 		}
+		o = pinDeferredWorkloadProfile(o, resolved)
 		name := resolved.selectedWorkloadProfile.Selection.Profile.Name
 		if !waited {
 			fmt.Fprintf(w, "waiting up to %s for hot-volume capacity on workload profile %q...\n", timeout, name)
@@ -209,6 +255,7 @@ func applySelectedWorkloadProfile(
 	o unresolvedRunOptions,
 	selection profile.Selection,
 	renderProfile profile.Profile,
+	manifestCardinality *managedWorkflowCardinality,
 ) (unresolvedRunOptions, error) {
 	profileQueue := strings.TrimSpace(renderProfile.Queue)
 	if o.workspaceQueueResolved {
@@ -319,6 +366,14 @@ func applySelectedWorkloadProfile(
 	profileWorkers := int(selection.Profile.WorkerCount)
 	profileGPUs := int(selection.Profile.GPUsPerWorker)
 	if o.file != "" {
+		if manifestCardinality != nil {
+			if manifestCardinality.gpus != profileGPUs {
+				return o, profileCardinalityConflict(selection.Profile.Name, "compute.gpus", manifestCardinality.gpus, profileGPUs)
+			}
+			if manifestCardinality.workers != profileWorkers {
+				return o, profileCardinalityConflict(selection.Profile.Name, "compute.workers", manifestCardinality.workers, profileWorkers)
+			}
+		}
 		if o.workersExplicit && o.workers != profileWorkers {
 			return o, profileCardinalityConflict(selection.Profile.Name, "compute.workers", o.workers, profileWorkers)
 		}
@@ -374,10 +429,7 @@ func applySelectedWorkloadProfile(
 	clusterQueue := ""
 	if o.workspaceQueueResolved && strings.TrimSpace(o.workspaceClusterQueue) != "" {
 		clusterQueue = o.workspaceClusterQueue
-	} else if o.selectedWorkloadProfile != nil {
-		clusterQueue = o.selectedWorkloadProfile.ClusterQueue
-	}
-	if clusterQueue == "" {
+	} else {
 		resolvedClusterQueue, err := selection.Profile.ClusterQueueFor(o.namespace, renderProfile.Queue)
 		if err != nil {
 			return o, fmt.Errorf("resolve authoritative workload profile queue binding: %w", err)
@@ -385,7 +437,8 @@ func applySelectedWorkloadProfile(
 		clusterQueue = resolvedClusterQueue
 	}
 	if managedClusterQueue := managedWorkspaceClusterQueueName(o.workspace); managedClusterQueue != "" &&
-		strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue {
+		strings.TrimSpace(o.workspaceClusterQueue) == managedClusterQueue &&
+		matchesVerifiedWorkspaceQueueRoute(o, renderProfile.Queue) {
 		clusterQueue = managedClusterQueue
 	}
 	o.selectedWorkloadProfile = &selectedWorkloadProfile{
@@ -396,6 +449,18 @@ func applySelectedWorkloadProfile(
 	return o, nil
 }
 
+func matchesVerifiedWorkspaceQueueRoute(o unresolvedRunOptions, selectedQueue string) bool {
+	if o.workspaceQueueResolved {
+		return true
+	}
+	workspaceNamespace := strings.TrimSpace(o.workspaceNamespace)
+	workspaceQueue := strings.TrimSpace(o.workspaceLocalQueue)
+	return workspaceNamespace != "" &&
+		workspaceQueue != "" &&
+		strings.TrimSpace(o.namespace) == workspaceNamespace &&
+		strings.TrimSpace(selectedQueue) == workspaceQueue
+}
+
 func policyFieldWasExplicit(o unresolvedRunOptions, field string, fallback bool) bool {
 	if o.explicitPolicyFields != nil {
 		return o.explicitPolicyFields[field]
@@ -403,26 +468,10 @@ func policyFieldWasExplicit(o unresolvedRunOptions, field string, fallback bool)
 	return o.selectedWorkloadProfile == nil && fallback
 }
 
-func requestedProfileGPUs(o unresolvedRunOptions) *int32 {
-	jobGPUs := func() *int32 {
-		if jobGPUsWereExplicit(o) && o.jobGPUs != nil {
-			gpus := int32(*o.jobGPUs)
-			return &gpus
-		}
-		return nil
-	}
-	gpusPerWorker := func() *int32 {
-		if o.gpusPerWorkerExplicit {
-			gpus := int32(o.gpusPerWorker)
-			return &gpus
-		}
-		return nil
-	}
-	if o.file != "" {
-		if gpus := jobGPUs(); gpus != nil {
-			return gpus
-		}
-		return gpusPerWorker()
+func requestedProfileGPUs(o unresolvedRunOptions, manifestCardinality *managedWorkflowCardinality) *int32 {
+	if manifestCardinality != nil {
+		gpus := int32(manifestCardinality.gpus)
+		return &gpus
 	}
 	engine, err := resolveDirectRunEngine(o)
 	if err != nil {
@@ -430,11 +479,72 @@ func requestedProfileGPUs(o unresolvedRunOptions) *int32 {
 	}
 	switch engine {
 	case directRunEngineJob:
-		return jobGPUs()
+		if jobGPUsWereExplicit(o) && o.jobGPUs != nil {
+			gpus := int32(*o.jobGPUs)
+			return &gpus
+		}
 	case directRunEngineRayJob:
-		return gpusPerWorker()
+		if o.gpusPerWorkerExplicit {
+			gpus := int32(o.gpusPerWorker)
+			return &gpus
+		}
 	}
 	return nil
+}
+
+func requestedProfileWorkers(o unresolvedRunOptions, manifestCardinality *managedWorkflowCardinality) *int32 {
+	if manifestCardinality != nil {
+		workers := int32(manifestCardinality.workers)
+		return &workers
+	}
+	engine, err := resolveDirectRunEngine(o)
+	if err != nil {
+		return nil
+	}
+	switch engine {
+	case directRunEngineJob:
+		if o.nodesExplicit {
+			if o.nodes > 0 {
+				nodes := int32(o.nodes)
+				return &nodes
+			}
+			return nil
+		}
+		if o.workers > 1 {
+			return nil
+		}
+		if o.selectedWorkloadProfile == nil && o.nodes > 0 {
+			nodes := int32(o.nodes)
+			return &nodes
+		}
+		if !directJobAllowsMultiNode(o) {
+			singleNode := int32(1)
+			return &singleNode
+		}
+		return nil
+	case directRunEngineRayJob:
+		if o.workersExplicit && o.workers > 0 {
+			count := int32(o.workers)
+			return &count
+		}
+	}
+	return nil
+}
+
+func preferredProfileWorkers(o unresolvedRunOptions) *int32 {
+	if o.file != "" || o.nodesExplicit || o.workers > 1 || (o.selectedWorkloadProfile == nil && o.nodes > 0) || !directJobAllowsMultiNode(o) {
+		return nil
+	}
+	engine, err := resolveDirectRunEngine(o)
+	if err != nil || engine != directRunEngineJob {
+		return nil
+	}
+	singleNode := int32(1)
+	return &singleNode
+}
+
+func directJobAllowsMultiNode(o unresolvedRunOptions) bool {
+	return strings.EqualFold(strings.TrimSpace(o.launcher), "torchrun") && !o.metricsOffloadEnabled
 }
 
 func jobGPUsWereExplicit(o unresolvedRunOptions) bool {
