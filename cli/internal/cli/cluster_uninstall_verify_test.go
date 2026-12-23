@@ -6,6 +6,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -146,5 +147,19 @@ func TestMain(m *testing.M) {
 	queuePolicyPresent = func(context.Context, clusterUninstallSpec, baselineQueuePolicy) (bool, error) {
 		return false, errors.New("queuePolicyPresent must be stubbed with stubQueuePolicyPresent in tests that reach a successful drain")
 	}
-	os.Exit(m.Run())
+	var tempConfigDir string
+	if strings.TrimSpace(os.Getenv("TAU_CONFIG_DIR")) == "" {
+		var err error
+		tempConfigDir, err = os.MkdirTemp("", "tau-cli-test-config-*")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "create test TAU_CONFIG_DIR: %v\n", err)
+			os.Exit(1)
+		}
+		_ = os.Setenv("TAU_CONFIG_DIR", tempConfigDir)
+	}
+	code := m.Run()
+	if tempConfigDir != "" {
+		_ = os.RemoveAll(tempConfigDir)
+	}
+	os.Exit(code)
 }
