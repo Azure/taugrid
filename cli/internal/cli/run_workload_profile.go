@@ -92,10 +92,32 @@ func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOption
 			return o, err
 		}
 		if (shared || team == o.workspaceTeam) && len(profiles) == 0 {
-			return resolveCapacityJob(o, cluster, shared)
+			resolved, err := resolveCapacityJob(o, cluster, shared)
+			if err != nil {
+				return resolved, err
+			}
+			clusterDefaults, err := decodeClusterMetricsOffloadDefaults(cluster.Object)
+			if err != nil {
+				return resolved, err
+			}
+			resolved.clusterMetricsOffload = clusterDefaults
+			return resolved, nil
 		}
 	}
-	return selectRunWorkloadProfile(ctx, o, profile.NewClusterProvider(client))
+	resolved, err := selectRunWorkloadProfile(ctx, o, profile.NewClusterProvider(client))
+	if err != nil {
+		return resolved, err
+	}
+	if strings.TrimSpace(resolved.file) == "" {
+		if cluster, getErr := client.Resource(profile.TauClusterGVR).Get(ctx, profile.TauClusterName, metav1.GetOptions{}); getErr == nil {
+			clusterDefaults, decErr := decodeClusterMetricsOffloadDefaults(cluster.Object)
+			if decErr != nil {
+				return resolved, decErr
+			}
+			resolved.clusterMetricsOffload = clusterDefaults
+		}
+	}
+	return resolved, nil
 }
 
 func resolveCapacityJob(o unresolvedRunOptions, cluster *unstructured.Unstructured, shared bool) (unresolvedRunOptions, error) {

@@ -325,7 +325,7 @@ type Metrics struct {
 }
 
 type MetricsOffload struct {
-	Enabled               bool   `yaml:"enabled"`
+	Enabled               *bool  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
 	Runtime               string `yaml:"runtime"`
 	Image                 string `yaml:"image"`
 	Out                   string `yaml:"out"`
@@ -338,6 +338,22 @@ type MetricsOffload struct {
 	ADXMaxAttempts        int    `yaml:"adx_max_attempts"`
 	ADXRetryBackoff       string `yaml:"adx_retry_backoff"`
 	ADXFinalStatusTimeout string `yaml:"adx_final_status_timeout"`
+}
+
+func (m MetricsOffload) IsEnabled() bool {
+	return m.Enabled != nil && *m.Enabled
+}
+
+func (m MetricsOffload) IsExplicitlyEnabled() bool {
+	return m.Enabled != nil && *m.Enabled
+}
+
+func (m MetricsOffload) IsExplicitlyDisabled() bool {
+	return m.Enabled != nil && !*m.Enabled
+}
+
+func (m MetricsOffload) IsAuto() bool {
+	return m.Enabled == nil
 }
 
 const (
@@ -767,13 +783,8 @@ func (m Metrics) Validate(experimentConfig Experiment) error {
 			return err
 		}
 	}
-	if out := strings.TrimSpace(m.Offload.Out); out != "" {
-		if out != m.Offload.Out || !path.IsAbs(out) || path.Clean(out) != out || strings.Contains(out, `\`) {
-			return fmt.Errorf("metrics.offload.out %q must be a clean absolute container path", m.Offload.Out)
-		}
-		if !strings.HasPrefix(out, "/data/") && !strings.HasPrefix(out, "/var/run/tau/") {
-			return fmt.Errorf("metrics.offload.out %q must be under /data or /var/run/tau", m.Offload.Out)
-		}
+	if err := ValidateMetricsOffloadOut(m.Offload.Out); err != nil {
+		return err
 	}
 	_, err = ResolveMetricsOffloadDeliveryMode(m.Offload.DeliveryMode)
 	if err != nil {
@@ -781,31 +792,6 @@ func (m Metrics) Validate(experimentConfig Experiment) error {
 	}
 	if runtime != MetricsOffloadRuntimeCollectorV1 {
 		return fmt.Errorf("metrics.offload.runtime must be %q", MetricsOffloadRuntimeCollectorV1)
-	}
-	if !m.Offload.Enabled {
-		return nil
-	}
-	if len(m.History) == 0 {
-		return fmt.Errorf("metrics.history requires at least one JSONL path when metrics.offload.enabled is true")
-	}
-	projectID := strings.TrimSpace(experimentConfig.Project)
-	if projectID == "" {
-		return fmt.Errorf("experiment.project is required when metrics.offload.enabled is true")
-	}
-	experimentID := experimentConfig.resolvedID()
-	if experimentID == "" {
-		return fmt.Errorf("experiment.name is required when metrics.offload.enabled is true")
-	}
-	if err := exptelemetry.ValidateID("project", projectID); err != nil {
-		return fmt.Errorf("experiment.project: %w", err)
-	}
-	if err := exptelemetry.ValidateID("experiment", experimentID); err != nil {
-		return fmt.Errorf("experiment.name: %w", err)
-	}
-	if groupID := strings.TrimSpace(experimentConfig.Group); groupID != "" {
-		if err := exptelemetry.ValidateID("group", groupID); err != nil {
-			return fmt.Errorf("experiment.group: %w", err)
-		}
 	}
 	if m.Offload.ADXMaxAttempts < 0 || m.Offload.ADXMaxAttempts > MetricsOffloadMaxADXAttempts {
 		return fmt.Errorf("metrics.offload.adx_max_attempts must be between 0 and %d", MetricsOffloadMaxADXAttempts)
@@ -833,6 +819,45 @@ func (m Metrics) Validate(experimentConfig Experiment) error {
 		finalStatusTimeout,
 	); err != nil {
 		return fmt.Errorf("metrics.offload: %w", err)
+	}
+	if !m.Offload.IsEnabled() {
+		return nil
+	}
+	if len(m.History) == 0 {
+		return fmt.Errorf("metrics.history requires at least one JSONL path when metrics.offload.enabled is true")
+	}
+	projectID := strings.TrimSpace(experimentConfig.Project)
+	if projectID == "" {
+		return fmt.Errorf("experiment.project is required when metrics.offload.enabled is true")
+	}
+	experimentID := experimentConfig.resolvedID()
+	if experimentID == "" {
+		return fmt.Errorf("experiment.name is required when metrics.offload.enabled is true")
+	}
+	if err := exptelemetry.ValidateID("project", projectID); err != nil {
+		return fmt.Errorf("experiment.project: %w", err)
+	}
+	if err := exptelemetry.ValidateID("experiment", experimentID); err != nil {
+		return fmt.Errorf("experiment.name: %w", err)
+	}
+	if groupID := strings.TrimSpace(experimentConfig.Group); groupID != "" {
+		if err := exptelemetry.ValidateID("group", groupID); err != nil {
+			return fmt.Errorf("experiment.group: %w", err)
+		}
+	}
+	return nil
+}
+
+func ValidateMetricsOffloadOut(value string) error {
+	out := strings.TrimSpace(value)
+	if out == "" {
+		return nil
+	}
+	if out != value || !path.IsAbs(out) || path.Clean(out) != out || strings.Contains(out, `\`) {
+		return fmt.Errorf("metrics.offload.out %q must be a clean absolute container path", value)
+	}
+	if !strings.HasPrefix(out, "/data/") && !strings.HasPrefix(out, "/var/run/tau/") {
+		return fmt.Errorf("metrics.offload.out %q must be under /data or /var/run/tau", value)
 	}
 	return nil
 }

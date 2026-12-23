@@ -146,6 +146,8 @@ func applyWorkspaceDefaultsWithConnection(
 			o.ttlSecondsAfterFinished = ttl
 		}
 	}
+	o.workspaceMetricsOffload = cloneWorkspaceMetricsOffload(w.Spec.Defaults.MetricsOffload)
+	o.workspaceWorkloadIdentity = cloneWorkspaceWorkloadIdentity(w.Spec.WorkloadIdentity)
 	if w.Spec.WorkloadIdentity != nil && w.Spec.WorkloadIdentity.ServiceAccountName != "" {
 		o.azureWorkloadIdentity = true
 		if o.serviceAccountName == "" {

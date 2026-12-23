@@ -491,15 +491,6 @@ func runResumeCommand(
 	if err != nil {
 		return fmt.Errorf("fetching workload status: %w", err)
 	}
-	if targetOptions.metricsOffloadEnabled {
-		targetOptions.metricsSessionID = strings.TrimSpace(snap.Annotations[workloadmeta.AnnotationMetricsSession])
-		if targetOptions.metricsSessionID == "" {
-			targetOptions.metricsSessionID, err = newMetricsSessionID()
-			if err != nil {
-				return err
-			}
-		}
-	}
 
 	plan, err := resumePreflight(snap, name, targetOptions.configHash, from, force)
 	if err != nil {
@@ -539,9 +530,6 @@ func runResumeCommand(
 			)
 		}
 	}
-	if err := validateMetricsResumeStateLocation(snap, targetOptions, name); err != nil {
-		return err
-	}
 	applyResumeOverrides(&targetOptions, routing.Namespace, routing.KubeContext, dryRun)
 	productionExecution := hooks.executeTarget == nil && hooks.validateTarget == nil
 	profileInput := targetOptions
@@ -552,6 +540,25 @@ func runResumeCommand(
 			return fmt.Errorf("resolving current workload profile for replacement: %w", err)
 		}
 	}
+	var metricsOffloadWarning string
+	targetOptions, metricsOffloadWarning = resolveMetricsOffloadInheritance(targetOptions, name)
+	if metricsOffloadWarning != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", metricsOffloadWarning)
+	}
+	if targetOptions.metricsOffloadEnabled {
+		targetOptions.metricsSessionID = strings.TrimSpace(snap.Annotations[workloadmeta.AnnotationMetricsSession])
+		if targetOptions.metricsSessionID == "" {
+			targetOptions.metricsSessionID, err = newMetricsSessionID()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := validateMetricsResumeStateLocation(snap, targetOptions, name); err != nil {
+		return err
+	}
+	profileInput.metricsOffloadEnabled = targetOptions.metricsOffloadEnabled
+	profileInput.metricsSessionID = targetOptions.metricsSessionID
 	if err := validateRunDispatchOptions(targetOptions); err != nil {
 		return err
 	}

@@ -532,33 +532,8 @@ func resolveResolvedMetricsOffload(o resolvedDirectRunOptions, runID, namespace,
 		return metricsoffload.Runtime{}, fmt.Errorf("metrics.offload.enabled requires storage.output backed by a writable PVC")
 	}
 
-	policy := metricsoffload.Options{
-		Runtime:        strings.TrimSpace(o.metricsOffloadRuntime),
-		Image:          strings.TrimSpace(o.metricsOffloadImage),
-		Out:            strings.TrimSpace(o.metricsOffloadOut),
-		DeliveryMode:   strings.TrimSpace(o.metricsOffloadDeliveryMode),
-		ADXClusterURI:  strings.TrimSpace(o.metricsOffloadADXClusterURI),
-		ADXDatabase:    strings.TrimSpace(o.metricsOffloadADXDatabase),
-		ADXTable:       strings.TrimSpace(o.metricsOffloadADXTable),
-		ADXMapping:     strings.TrimSpace(o.metricsOffloadADXMapping),
-		ADXClientID:    strings.TrimSpace(o.metricsOffloadADXClientID),
-		ADXMaxAttempts: o.metricsOffloadADXMaxAttempts,
-	}
-	if raw := strings.TrimSpace(o.metricsOffloadADXRetryBackoff); raw != "" {
-		value, err := time.ParseDuration(raw)
-		if err != nil || value <= 0 {
-			return metricsoffload.Runtime{}, fmt.Errorf("metrics.offload.adx_retry_backoff must be a positive duration (got %q)", raw)
-		}
-		policy.ADXRetryBackoff = value
-	}
-	if raw := strings.TrimSpace(o.metricsOffloadADXFinalStatusTimeout); raw != "" {
-		value, err := time.ParseDuration(raw)
-		if err != nil || value <= 0 {
-			return metricsoffload.Runtime{}, fmt.Errorf("metrics.offload.adx_final_status_timeout must be a positive duration (got %q)", raw)
-		}
-		policy.ADXFinalStatusTimeout = value
-	}
-	if err := applyDirectMetricsOffloadEnvPolicy(&policy); err != nil {
+	policy, identity, err := resolveDirectMetricsOffloadPolicy(o)
+	if err != nil {
 		return metricsoffload.Runtime{}, err
 	}
 	runtime, err := metricsoffload.ResolveRuntime(policy.Runtime)
@@ -570,6 +545,17 @@ func resolveResolvedMetricsOffload(o resolvedDirectRunOptions, runID, namespace,
 	}
 	if err := metricsoffload.ValidateRuntimeImage(runtime, policy.Image); err != nil {
 		return metricsoffload.Runtime{}, err
+	}
+	if err := runconfig.ValidateMetricsOffloadOut(policy.Out); err != nil {
+		return metricsoffload.Runtime{}, err
+	}
+	if strings.TrimSpace(policy.ADXClientID) == "" && identity.status == metricsOffloadIdentityServiceAccountMismatch {
+		return metricsoffload.Runtime{}, fmt.Errorf(
+			"metrics.offload.adx_client_id is required: --service-account %q does not match TauWorkspace %q workloadIdentity.serviceAccountName %q, so workspace clientId was not inherited",
+			identity.effectiveSA,
+			identity.workspaceName,
+			identity.workspaceSA,
+		)
 	}
 
 	history := make([]string, 0, len(o.metricsHistory))
