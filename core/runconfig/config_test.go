@@ -6,6 +6,7 @@ package runconfig
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -102,12 +103,23 @@ func TestValidateRunName(t *testing.T) {
 		{name: "job double dot", value: "train..v1", engine: EngineJob, wantErr: true},
 		{name: "job uppercase", value: "Train-v1", engine: EngineJob, wantErr: true},
 		{name: "job leading hyphen", value: "-train-v1", engine: EngineJob, wantErr: true},
-		{name: "job trailing hyphen", value: "train-v1-", engine: EngineJob, wantErr: true},
+		{name: "job generateName prefix", value: "train-v1-", engine: EngineJob},
+		{name: "job generateName dotted prefix", value: "train.v1-", engine: EngineJob},
+		{name: "job generateName maximum", value: strings.Repeat("a", 56) + "-", engine: EngineJob},
+		{name: "job generateName over maximum", value: strings.Repeat("a", 57) + "-", engine: EngineJob, wantErr: true},
+		{name: "job bare hyphen", value: "-", engine: EngineJob, wantErr: true},
+		{name: "job double hyphen", value: "--", engine: EngineJob, wantErr: true},
+		{name: "job dot hyphen", value: "train.-", engine: EngineJob, wantErr: true},
+		{name: "job uppercase generateName", value: "Train-v1-", engine: EngineJob, wantErr: true},
 		{name: "multi-node maximum", value: strings.Repeat("a", 54), engine: EngineJob, nodes: 2},
 		{name: "multi-node over maximum", value: strings.Repeat("a", 55), engine: EngineJob, nodes: 2, wantErr: true},
+		{name: "multi-node generateName maximum", value: strings.Repeat("a", 47) + "-", engine: EngineJob, nodes: 2},
+		{name: "multi-node generateName over maximum", value: strings.Repeat("a", 48) + "-", engine: EngineJob, nodes: 2, wantErr: true},
 		{name: "multi-node dotted", value: "train.v1", engine: EngineJob, nodes: 2, wantErr: true},
 		{name: "RayJob maximum", value: strings.Repeat("a", 47), engine: EngineRayJob},
 		{name: "RayJob over maximum", value: strings.Repeat("a", 48), engine: EngineRayJob, wantErr: true},
+		{name: "RayJob generateName maximum", value: strings.Repeat("a", 40) + "-", engine: EngineRayJob},
+		{name: "RayJob generateName over maximum", value: strings.Repeat("a", 41) + "-", engine: EngineRayJob, wantErr: true},
 		{name: "RayJob dotted", value: "train.v1", engine: EngineRayJob, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -120,6 +132,45 @@ func TestValidateRunName(t *testing.T) {
 				t.Fatalf("ValidateRunName(%q, %q, %d): %v", tt.value, tt.engine, tt.nodes, err)
 			}
 		})
+	}
+}
+
+func TestGenerateNameHelpers(t *testing.T) {
+	for _, v := range []string{"", "-", "puffer5-breakout", "train.v1"} {
+		if IsGenerateName(v) {
+			t.Fatalf("IsGenerateName(%q) = true, want false", v)
+		}
+		if got, err := ExpandGenerateName(v); err != nil || got != v {
+			t.Fatalf("ExpandGenerateName(%q) = (%q, %v), want unchanged", v, got, err)
+		}
+	}
+	for _, v := range []string{"a-", "puffer5-breakout-", "train.v1-"} {
+		if !IsGenerateName(v) {
+			t.Fatalf("IsGenerateName(%q) = false, want true", v)
+		}
+	}
+
+	nameRe := regexp.MustCompile(`^puffer5-breakout-[0-9a-f]{6}$`)
+	a, err1 := ExpandGenerateName("puffer5-breakout-")
+	b, err2 := ExpandGenerateName("puffer5-breakout-")
+	if err1 != nil || err2 != nil || a == b || !nameRe.MatchString(a) || !nameRe.MatchString(b) {
+		t.Fatalf("ExpandGenerateName = (%q,%v), (%q,%v)", a, err1, b, err2)
+	}
+	if err := ValidateRunName(a, EngineJob, 1); err != nil {
+		t.Fatalf("expanded name %q failed validation: %v", a, err)
+	}
+
+	if got, err := NewRunOutputDirName("   "); err != nil || got != "" {
+		t.Fatalf("NewRunOutputDirName(empty) = (%q, %v)", got, err)
+	}
+	prevNow := runOutputNow
+	runOutputNow = func() time.Time { return time.Date(2026, 12, 14, 15, 30, 45, 0, time.UTC) }
+	t.Cleanup(func() { runOutputNow = prevNow })
+	outRe := regexp.MustCompile(`^puffer5-breakout-a1b2c3/20261214t153045z-[0-9a-f]{24}$`)
+	d1, err1 := NewRunOutputDirName("puffer5-breakout-a1b2c3")
+	d2, err2 := NewRunOutputDirName("puffer5-breakout-a1b2c3")
+	if err1 != nil || err2 != nil || d1 == d2 || !outRe.MatchString(d1) || !outRe.MatchString(d2) {
+		t.Fatalf("NewRunOutputDirName = (%q,%v), (%q,%v)", d1, err1, d2, err2)
 	}
 }
 
