@@ -12,8 +12,9 @@ import (
 )
 
 const (
-	RuntimeVolumeName = "tau-metrics-runtime"
-	RuntimeMountPath  = "/var/run/tau"
+	SidecarContainerName = "metrics-offload"
+	RuntimeVolumeName    = "tau-metrics-runtime"
+	RuntimeMountPath     = "/var/run/tau"
 
 	CollectorSidecarCommand = "/usr/local/bin/taugrid-metrics-collector"
 )
@@ -123,7 +124,7 @@ func BuildContainer(runtime Runtime, mounts []Mount) map[string]any {
 	volumeMounts = append(volumeMounts, RuntimeMount())
 
 	return map[string]any{
-		"name":            "metrics-offload",
+		"name":            SidecarContainerName,
 		"image":           runtime.Image,
 		"imagePullPolicy": "IfNotPresent",
 		"command":         []any{command},

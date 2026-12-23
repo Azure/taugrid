@@ -418,6 +418,7 @@ Kubernetes job-name=<name> label selector.`,
 				KustoCluster:    kustoCluster,
 				KustoEndpoint:   kustoEndpoint,
 				KustoDatabase:   kustoDatabase,
+				ErrOut:          cmd.ErrOrStderr(),
 			}
 			explicitRoute := runContextExplicit(cmd) || cmd.Flags().Changed("namespace")
 			if discover && !explicitRoute && cmd.Flags().Changed("workspace") {
@@ -514,32 +515,94 @@ func rayJobLogs(ctx context.Context, r *kube.Runner, namespace, name string, fol
 }
 
 func rayJobFollow(ctx context.Context, r *kube.Runner, namespace, name string, tail int, out io.Writer) error {
-	jobID, headPod, err := resolveRayJobLogTarget(ctx, r, namespace, name)
+	return rayJobFollowWithOptions(ctx, r, namespace, name, tail, out, nil, jobLogPodPollInterval)
+}
+
+func rayJobFollowWithOptions(ctx context.Context, r *kube.Runner, namespace, name string, tail int, out, errOut io.Writer, interval time.Duration) error {
+	jobID, headPod, err := waitForRayJobLogTarget(ctx, r, namespace, name, interval, errOut)
 	if err != nil {
 		return err
 	}
 
-	counted := &countingWriter{out: out}
-	sidecarErr := r.RawStream(ctx, rayDriverSidecarLogArgs(namespace, headPod, true, tail), nil, counted)
-	if sidecarErr == nil {
+	var lastWaiting string
+	for {
+		counted := &countingWriter{out: out}
+		sidecarErr := r.RawStream(ctx, rayDriverSidecarLogArgs(namespace, headPod, true, tail), nil, counted)
+		if sidecarErr == nil {
+			return nil
+		}
+		if counted.written > 0 {
+			return sidecarErr
+		}
+		if isWaitingToStartLogError(sidecarErr) {
+			emitWaitingStatus(errOut, &lastWaiting, fmt.Sprintf("waiting for pod %s (%s starting)...", headPod, raylogoffload.SidecarContainerName))
+			if err := waitLogPollInterval(ctx, interval); err != nil {
+				return err
+			}
+			continue
+		}
+		if tail >= 0 {
+			return fmt.Errorf("bounded --follow requires the %s sidecar rendered by current Tau versions; retry with --tail=-1 for this legacy RayJob: %w",
+				raylogoffload.SidecarContainerName, sidecarErr)
+		}
+		if err := r.RawStream(ctx, rayJobLogExecArgs(namespace, headPod, jobID, true), nil, out); err != nil {
+			return fmt.Errorf(
+				"follow RayJob logs via Ray CLI: %w; prior %s sidecar attempt also failed: %v",
+				err,
+				raylogoffload.SidecarContainerName,
+				sidecarErr,
+			)
+		}
 		return nil
 	}
-	if counted.written > 0 {
-		return sidecarErr
+}
+
+func waitForRayJobLogTarget(ctx context.Context, r *kube.Runner, namespace, name string, interval time.Duration, errOut io.Writer) (string, string, error) {
+	var lastWaiting string
+	for {
+		jobID, headPod, err := resolveRayJobLogTarget(ctx, r, namespace, name)
+		if err == nil {
+			return jobID, headPod, nil
+		}
+		if !errors.Is(err, errRayJobNotReady) {
+			return "", "", err
+		}
+		if rayJobIsTerminal(ctx, r, namespace, name) {
+			return "", "", err
+		}
+		emitWaitingStatus(errOut, &lastWaiting, fmt.Sprintf("waiting for RayJob %s driver logs to become ready...", name))
+		if err := waitLogPollInterval(ctx, interval); err != nil {
+			return "", "", err
+		}
 	}
-	if tail >= 0 {
-		return fmt.Errorf("bounded --follow requires the %s sidecar rendered by current Tau versions; retry with --tail=-1 for this legacy RayJob: %w",
-			raylogoffload.SidecarContainerName, sidecarErr)
+}
+
+func rayJobIsTerminal(ctx context.Context, r kubeRawRunner, namespace, name string) bool {
+	out, err := r.Raw(ctx, []string{
+		"-n", namespace, "get", "rayjob", name,
+		"-o", "jsonpath={.status.jobDeploymentStatus}\n{.status.jobStatus}",
+	}, nil)
+	if err != nil {
+		return false
 	}
-	if err := r.RawStream(ctx, rayJobLogExecArgs(namespace, headPod, jobID, true), nil, out); err != nil {
-		return fmt.Errorf(
-			"follow RayJob logs via Ray CLI: %w; prior %s sidecar attempt also failed: %v",
-			err,
-			raylogoffload.SidecarContainerName,
-			sidecarErr,
-		)
+	parts := strings.Split(out, "\n")
+	rj := status.RayJob{}
+	if len(parts) > 0 {
+		rj.JobDeploymentStatus = strings.TrimSpace(parts[0])
 	}
-	return nil
+	if len(parts) > 1 {
+		rj.JobStatus = strings.TrimSpace(parts[1])
+	}
+	return localRayJobTerminal(rj)
+}
+
+func isWaitingToStartLogError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "is waiting to start: ContainerCreating") ||
+		strings.Contains(msg, "is waiting to start: PodInitializing")
 }
 
 func resolveRayJobLogTarget(ctx context.Context, r *kube.Runner, namespace, name string) (string, string, error) {
