@@ -32,10 +32,13 @@ type exactRunConnectionEnsurer interface {
 type runConnectionEnsurerFactory func(*cobra.Command) runConnectionEnsurer
 
 type runLifecycleConnectionFlags struct {
-	namespace       string
-	workspace       string
-	kubeContext     string
-	systemNamespace string
+	namespace             string
+	workspace             string
+	kubeContext           string
+	systemNamespace       string
+	connectedWorkspace    string
+	connectedWorkspaceUID string
+	connectedNamespace    string
 }
 
 func (f *runLifecycleConnectionFlags) add(cmd *cobra.Command) {
@@ -54,10 +57,16 @@ func (f *runLifecycleConnectionFlags) resolve(cmd *cobra.Command) (string, strin
 
 func (f *runLifecycleConnectionFlags) resolveWithEnsurer(cmd *cobra.Command, underlying runConnectionEnsurer) (string, string, func(), error) {
 	f.systemNamespace = systemNamespaceFromCommand(cmd)
+	f.connectedWorkspace = ""
+	f.connectedWorkspaceUID = ""
+	f.connectedNamespace = ""
 	ensurer := &observedRunConnectionEnsurer{
 		underlying: underlying,
 		connected: func(connection workspaceconnection.ActiveConnection) {
 			f.systemNamespace = systemNamespaceForConnection(cmd, connection)
+			f.connectedWorkspace = strings.TrimSpace(connection.Workspace)
+			f.connectedWorkspaceUID = strings.TrimSpace(connection.WorkspaceUID)
+			f.connectedNamespace = strings.TrimSpace(connection.Namespace)
 		},
 	}
 	return resolveRunLifecycleConnectionWithWorkspaceUsing(
