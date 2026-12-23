@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Azure/taugrid/cli/internal/resume"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -808,5 +809,43 @@ func TestAppendRetryEnvDedup(t *testing.T) {
 	}
 	if attemptCount != 1 {
 		t.Errorf("expected exactly 1 TAU_RETRY_ATTEMPT, got %d in %v", attemptCount, got)
+	}
+}
+
+func TestFinalizeRetryTargetPropagatesPreparedSourceWithoutMutatingDispatch(t *testing.T) {
+	zeroGPUs := 0
+	dispatch := defaultRunDispatchOptions()
+	dispatch.engine = "job"
+	dispatch.profileName = "tau-cpu-smoke"
+	dispatch.image = "mcr.microsoft.com/azurelinux/base/python:3.12"
+	dispatch.script = "train.py"
+	dispatch.jobGPUs = &zeroGPUs
+	dispatch.source = &runconfig.Source{
+		Dir:   "/tmp/deleted-src",
+		Image: "example.azurecr.io/rl-src:dev",
+		Path:  "/opt/rl",
+	}
+	attachAuthoritativeProfileForTest(&dispatch)
+	setAuthoritativeProfileCardinalityForTest(&dispatch, 0, 1)
+
+	pinnedImage := "example.azurecr.io/rl-src@sha256:" + strings.Repeat("d", 64)
+	prepared := &runconfig.Source{
+		Image: pinnedImage,
+		Path:  "/opt/rl",
+	}
+
+	target, _, err := finalizeRetryTarget(dispatch, "retry-source-job", prepared)
+	if err != nil {
+		t.Fatalf("finalizeRetryTarget: %v", err)
+	}
+	job := resolvedJobRequestForTest(target)
+	if job == nil || job.Options.source == nil {
+		t.Fatalf("expected job target with prepared source, got %#v", target)
+	}
+	if job.Options.source.Dir != "" || job.Options.source.Image != pinnedImage || job.Options.source.Path != "/opt/rl" {
+		t.Fatalf("retry target source = %+v, want pinned %q at /opt/rl with empty dir", job.Options.source, pinnedImage)
+	}
+	if dispatch.source.Dir != "/tmp/deleted-src" || dispatch.source.Image != "example.azurecr.io/rl-src:dev" {
+		t.Fatalf("dispatch.source was mutated: %+v", dispatch.source)
 	}
 }
