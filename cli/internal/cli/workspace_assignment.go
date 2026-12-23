@@ -19,15 +19,25 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Azure/taugrid/cli/internal/projectcatalog"
+	repositoryfs "github.com/Azure/taugrid/cli/internal/repository"
 	"github.com/Azure/taugrid/cli/internal/workspace"
 	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/kube"
 )
 
+type workspaceConnectionLocalAssignment struct {
+	Discovery  workspaceconnection.Discovery
+	Assignment workspaceconnection.Assignment
+	Path       string
+}
+
 type workspaceConnectionTarget struct {
 	Project   string
+	Boundary  repositoryfs.Boundary
 	Scope     workspaceconnection.AssignmentScope
+	ScopeErr  error
 	CheckedIn *workspaceconnection.Discovery
+	Local     *workspaceConnectionLocalAssignment
 }
 
 type workspaceAssignmentCandidate struct {
@@ -54,6 +64,10 @@ type workspaceConnectionInspection struct {
 var listWorkspaceAssignmentCandidates = workspaceconnection.ListAssignableConnections
 
 func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConnectionTarget, error) {
+	return resolveWorkspaceConnectionTargetForPath(start, "", projectName)
+}
+
+func resolveWorkspaceConnectionTargetForPath(start, targetPath, projectName string) (workspaceConnectionTarget, error) {
 	repository, err := projectcatalog.Discover(start)
 	if err != nil {
 		return workspaceConnectionTarget{}, err
@@ -66,6 +80,7 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 			)
 		}
 		target := workspaceConnectionTarget{
+			Boundary: repository.Boundary,
 			Scope: workspaceconnection.AssignmentScope{
 				RepositoryRoot:     repository.Boundary.LexicalRoot,
 				RealRepositoryRoot: repository.Boundary.Root,
@@ -73,10 +88,42 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 				RealProjectRoot:    repository.Boundary.Root,
 			},
 		}
-		if discovery, discoverErr := workspaceconnection.Discover(start); discoverErr == nil {
+		if discovery, discoverErr := workspaceconnection.DiscoverForPath(start, targetPath); discoverErr == nil {
 			target.CheckedIn = &discovery
+			return target, nil
 		} else if !errors.Is(discoverErr, workspaceconnection.ErrDescriptorNotFound) {
 			return workspaceConnectionTarget{}, discoverErr
+		}
+		configDir, configErr := workspaceConnectionConfigDir()
+		if configErr != nil {
+			return workspaceConnectionTarget{}, configErr
+		}
+		discovery, assignment, scope, assignmentPath, assignErr := workspaceconnection.AssignmentDiscoveryForBoundaryPath(
+			configDir,
+			repository.Boundary,
+			targetPath,
+		)
+		switch {
+		case assignErr == nil:
+			target.Scope = scope
+			target.Local = &workspaceConnectionLocalAssignment{
+				Discovery:  discovery,
+				Assignment: assignment,
+				Path:       assignmentPath,
+			}
+		case errors.Is(assignErr, workspaceconnection.ErrAssignmentScopeIneligible):
+			target.Scope = workspaceconnection.AssignmentScope{}
+			target.ScopeErr = fmt.Errorf(
+				"%w: cannot assign a local workspace to %s because %s resolves to %s; pass the target project directory instead",
+				workspaceconnection.ErrAssignmentScopeIneligible,
+				start,
+				repository.Boundary.LexicalRoot,
+				repository.Boundary.Root,
+			)
+		case errors.Is(assignErr, workspaceconnection.ErrAssignmentNotFound):
+			target.Scope = scope
+		default:
+			return workspaceConnectionTarget{}, assignErr
 		}
 		return target, nil
 	}
@@ -101,6 +148,20 @@ func resolveWorkspaceConnectionTarget(start, projectName string) (workspaceConne
 		return workspaceConnectionTarget{}, err
 	} else if found {
 		target.CheckedIn = &discovery
+		return target, nil
+	}
+	configDir, err := workspaceConnectionConfigDir()
+	if err != nil {
+		return workspaceConnectionTarget{}, err
+	}
+	if discovery, assignment, assignmentPath, assignErr := workspaceconnection.AssignmentDiscovery(configDir, target.Scope); assignErr == nil {
+		target.Local = &workspaceConnectionLocalAssignment{
+			Discovery:  discovery,
+			Assignment: assignment,
+			Path:       assignmentPath,
+		}
+	} else if !errors.Is(assignErr, workspaceconnection.ErrAssignmentNotFound) {
+		return workspaceConnectionTarget{}, assignErr
 	}
 	return target, nil
 }
@@ -113,33 +174,41 @@ func workspaceConnectionConfigDir() (string, error) {
 }
 
 func effectiveWorkspaceConnection(start, projectName string) (workspaceConnectionTarget, workspaceconnection.Discovery, string, error) {
-	target, err := resolveWorkspaceConnectionTarget(start, projectName)
+	return effectiveWorkspaceConnectionForPath(start, "", projectName)
+}
+
+func effectiveWorkspaceConnectionForPath(start, targetPath, projectName string) (workspaceConnectionTarget, workspaceconnection.Discovery, string, error) {
+	target, err := resolveWorkspaceConnectionTargetForPath(start, targetPath, projectName)
 	if err != nil {
 		return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", err
 	}
 	if target.CheckedIn != nil {
 		return target, *target.CheckedIn, "checked-in", nil
 	}
-	configDir, err := workspaceConnectionConfigDir()
-	if err != nil {
-		return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", err
+	if target.Local != nil {
+		return target, target.Local.Discovery, "local assignment", nil
 	}
-	discovery, _, _, err := workspaceconnection.AssignmentDiscovery(configDir, target.Scope)
-	if err != nil {
-		if errors.Is(err, workspaceconnection.ErrAssignmentNotFound) {
-			projectFlag := ""
-			if target.Project != "" {
-				projectFlag = " --project " + target.Project
-			}
-			return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", fmt.Errorf(
-				"%w: no checked-in descriptor or local assignment governs this project; run `tau workspace connection assign%s`",
-				workspaceconnection.ErrDescriptorNotFound,
-				projectFlag,
-			)
-		}
-		return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", err
+	projectFlag := ""
+	if target.Project != "" {
+		projectFlag = " --project " + target.Project
 	}
-	return target, discovery, "local assignment", nil
+	return workspaceConnectionTarget{}, workspaceconnection.Discovery{}, "", fmt.Errorf(
+		"%w: no checked-in descriptor or local assignment governs this project; run `tau workspace connection assign%s`",
+		workspaceconnection.ErrDescriptorNotFound,
+		projectFlag,
+	)
+}
+
+func loadShadowedLocalAssignment(
+	configDir string,
+	target workspaceConnectionTarget,
+) (workspaceconnection.Assignment, workspaceconnection.AssignmentScope, string, error) {
+	if target.Project != "" {
+		assignment, path, err := workspaceconnection.LoadAssignment(configDir, target.Scope)
+		return assignment, target.Scope, path, err
+	}
+	_, assignment, scope, path, err := workspaceconnection.AssignmentDiscoveryForBoundary(configDir, target.Boundary)
+	return assignment, scope, path, err
 }
 
 func assignedCatalogProjectConnection(
@@ -202,6 +271,9 @@ func newWorkspaceConnectionAssignCmd() *cobra.Command {
 					"project is governed by checked-in workspace connection %s; local assignment cannot override it",
 					displayConnectionPath(*target.CheckedIn),
 				)
+			}
+			if target.ScopeErr != nil {
+				return target.ScopeErr
 			}
 			configDir, err := workspaceConnectionConfigDir()
 			if err != nil {
@@ -580,18 +652,20 @@ func newWorkspaceConnectionInspectCmd() *cobra.Command {
 				AccessMethod:    discovery.Descriptor.Access.Method,
 				Authorization:   discovery.Descriptor.Authorization,
 			}
-			configDir, err := workspaceConnectionConfigDir()
-			if err != nil {
-				return err
-			}
-			if assignment, assignmentPath, assignmentErr := workspaceconnection.LoadAssignment(configDir, target.Scope); assignmentErr == nil {
-				inspection.WorkspaceUID = assignment.WorkspaceUID
-				if target.CheckedIn != nil {
+			if target.Local != nil {
+				inspection.WorkspaceUID = target.Local.Assignment.WorkspaceUID
+			} else if target.CheckedIn != nil {
+				configDir, err := workspaceConnectionConfigDir()
+				if err != nil {
+					return err
+				}
+				if assignment, _, assignmentPath, assignmentErr := loadShadowedLocalAssignment(configDir, target); assignmentErr == nil {
+					inspection.WorkspaceUID = assignment.WorkspaceUID
 					inspection.LocalShadowed = true
 					inspection.ShadowedLocation = assignmentPath
+				} else if !errors.Is(assignmentErr, workspaceconnection.ErrAssignmentNotFound) {
+					return assignmentErr
 				}
-			} else if !errors.Is(assignmentErr, workspaceconnection.ErrAssignmentNotFound) {
-				return assignmentErr
 			}
 			switch output {
 			case "table":
@@ -650,9 +724,22 @@ func newWorkspaceConnectionClearCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			assignment, assignmentPath, err := workspaceconnection.LoadAssignment(configDir, target.Scope)
-			if err != nil {
-				return err
+			var (
+				assignment     workspaceconnection.Assignment
+				clearScope     workspaceconnection.AssignmentScope
+				assignmentPath string
+			)
+			if target.Local != nil {
+				assignment = target.Local.Assignment
+				clearScope = target.Scope
+				assignmentPath = target.Local.Path
+			} else if target.CheckedIn != nil {
+				assignment, clearScope, assignmentPath, err = loadShadowedLocalAssignment(configDir, target)
+				if err != nil {
+					return err
+				}
+			} else {
+				return workspaceconnection.ErrAssignmentNotFound
 			}
 			if !yes {
 				if !stdinIsTerminal(cmd.InOrStdin()) {
@@ -671,7 +758,7 @@ func newWorkspaceConnectionClearCmd() *cobra.Command {
 					return fmt.Errorf("workspace assignment was not cleared")
 				}
 			}
-			if _, err := workspaceconnection.ClearAssignment(configDir, target.Scope); err != nil {
+			if _, err := workspaceconnection.ClearAssignment(configDir, clearScope); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Cleared local workspace assignment %s.\n", assignmentPath)
