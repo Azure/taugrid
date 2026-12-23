@@ -16,24 +16,28 @@ import (
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
-const runStatusAPIVersion = "tau.azure.com/v1alpha1"
+const (
+	runStatusAPIVersion  = "tau.azure.com/v1alpha1"
+	runStatusMaxNodesOut = 3
+)
 
 type runStatusDocument struct {
-	APIVersion     string                 `json:"apiVersion"`
-	Kind           string                 `json:"kind"`
-	Metadata       runStatusMetadata      `json:"metadata"`
-	Status         runStatusSummary       `json:"status"`
-	Phases         []status.Phase         `json:"phases"`
-	Job            *runStatusJob          `json:"job,omitempty"`
-	RayJob         *status.RayJob         `json:"rayJob,omitempty"`
-	Workloads      []status.Workload      `json:"workloads"`
-	Pods           []status.Pod           `json:"pods"`
-	ResourceClaims []status.ResourceClaim `json:"resourceClaims"`
-	Events         []status.Event         `json:"events"`
-	Metrics        *runStatusMetrics      `json:"metrics,omitempty"`
-	Profile        []status.ProfileField  `json:"profile,omitempty"`
-	Diagnostics    []runStatusDiagnostic  `json:"diagnostics"`
-	Actions        []runStatusAction      `json:"actions"`
+	APIVersion     string                   `json:"apiVersion"`
+	Kind           string                   `json:"kind"`
+	Metadata       runStatusMetadata        `json:"metadata"`
+	Status         runStatusSummary         `json:"status"`
+	Placement      *status.PlacementSummary `json:"placement,omitempty"`
+	Phases         []status.Phase           `json:"phases"`
+	Job            *runStatusJob            `json:"job,omitempty"`
+	RayJob         *status.RayJob           `json:"rayJob,omitempty"`
+	Workloads      []status.Workload        `json:"workloads"`
+	Pods           []status.Pod             `json:"pods"`
+	ResourceClaims []status.ResourceClaim   `json:"resourceClaims"`
+	Events         []status.Event           `json:"events"`
+	Metrics        *runStatusMetrics        `json:"metrics,omitempty"`
+	Profile        []status.ProfileField    `json:"profile,omitempty"`
+	Diagnostics    []runStatusDiagnostic    `json:"diagnostics"`
+	Actions        []runStatusAction        `json:"actions"`
 }
 
 type runStatusMetadata struct {
@@ -194,6 +198,9 @@ func newRunStatusDocument(snap status.Snapshot, runProfile bool, kubeContext, ku
 		Events:         nonNilEvents(snap.Events),
 		Diagnostics:    runStatusDiagnostics(snap, phases, kubeContext, kubeconfig),
 		Actions:        runStatusActions(snap, kubeContext, kubeconfig),
+	}
+	if placement := snap.Placement(); !placement.Empty() {
+		doc.Placement = &placement
 	}
 	if snap.JobFound {
 		doc.Job = &runStatusJob{
@@ -493,9 +500,12 @@ func humanPhaseMarker(phaseStatus status.PhaseStatus) string {
 
 func humanResourceLines(doc runStatusDocument) []string {
 	lines := make([]string, 0, 4)
+	placement := status.Placement(doc.Workloads, doc.Pods)
+	gpusShown := false
 	if len(doc.Workloads) > 0 {
 		queues := make(map[string]bool)
 		admitted := 0
+		var workloadGPUs int64
 		for _, workload := range doc.Workloads {
 			if workload.Queue != "" {
 				queues[workload.Queue] = true
@@ -503,33 +513,51 @@ func humanResourceLines(doc runStatusDocument) []string {
 			if workload.Admitted {
 				admitted++
 			}
+			if workload.ReservedGPUs > 0 {
+				workloadGPUs += workload.ReservedGPUs
+			}
 		}
 		queueNames := make([]string, 0, len(queues))
 		for queue := range queues {
 			queueNames = append(queueNames, queue)
 		}
 		sort.Strings(queueNames)
-		line := fmt.Sprintf("Kueue: %d/%d workloads admitted", admitted, len(doc.Workloads))
+		details := make([]string, 0, 3)
 		if len(queueNames) > 0 {
-			line += " (queue " + strings.Join(queueNames, ", ") + ")"
+			details = append(details, "queue "+strings.Join(queueNames, ", "))
+		}
+		if len(placement.ResourceFlavors) == 1 {
+			details = append(details, "flavor "+placement.ResourceFlavors[0])
+		} else if len(placement.ResourceFlavors) > 1 {
+			details = append(details, "flavors "+strings.Join(placement.ResourceFlavors, ", "))
+		}
+		if workloadGPUs > 0 {
+			details = append(details, formatGPUCount(workloadGPUs))
+			gpusShown = true
+		} else if admitted > 0 && placement.GPUs > 0 {
+			details = append(details, formatGPUCount(placement.GPUs))
+			gpusShown = true
+		}
+		line := fmt.Sprintf("Kueue: %d/%d workloads admitted", admitted, len(doc.Workloads))
+		if len(details) > 0 {
+			line += " (" + strings.Join(details, ", ") + ")"
 		}
 		lines = append(lines, line)
 	}
 	if len(doc.Pods) > 0 {
 		ready, restarts := 0, 0
-		nodes := make(map[string]bool)
 		for _, pod := range doc.Pods {
 			if podReady(pod.Ready) {
 				ready++
 			}
 			restarts += pod.Restarts
-			if pod.Node != "" {
-				nodes[pod.Node] = true
-			}
 		}
 		line := fmt.Sprintf("Pods: %d/%d ready, %d restarts", ready, len(doc.Pods), restarts)
-		if len(nodes) > 0 {
-			line += fmt.Sprintf(", %d nodes", len(nodes))
+		if len(placement.Nodes) > 0 {
+			line += fmt.Sprintf(", %d nodes (%s)", len(placement.Nodes), formatNodeList(placement.Nodes, runStatusMaxNodesOut))
+		}
+		if !gpusShown && placement.GPUs > 0 {
+			line += ", " + formatGPUCount(placement.GPUs)
 		}
 		lines = append(lines, line)
 	}
@@ -548,6 +576,20 @@ func humanResourceLines(doc runStatusDocument) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+func formatGPUCount(count int64) string {
+	if count == 1 {
+		return "1 GPU"
+	}
+	return fmt.Sprintf("%d GPUs", count)
+}
+
+func formatNodeList(nodes []string, max int) string {
+	if len(nodes) <= max {
+		return strings.Join(nodes, ", ")
+	}
+	return strings.Join(nodes[:max], ", ") + fmt.Sprintf(" +%d more", len(nodes)-max)
 }
 
 func humanAttentionDiagnostics(diagnostics []runStatusDiagnostic) []runStatusDiagnostic {

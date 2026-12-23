@@ -8,7 +8,16 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/Azure/taugrid/core/kueueapi"
 )
+
+type podSpecContainerObj struct {
+	Resources struct {
+		Requests map[string]kueueapi.Quantity `json:"requests"`
+		Limits   map[string]kueueapi.Quantity `json:"limits"`
+	} `json:"resources"`
+}
 
 type podList struct {
 	Items []struct {
@@ -18,7 +27,8 @@ type podList struct {
 			CreationTimestamp time.Time `json:"creationTimestamp"`
 		} `json:"metadata"`
 		Spec struct {
-			NodeName       string `json:"nodeName"`
+			NodeName       string                `json:"nodeName"`
+			Containers     []podSpecContainerObj `json:"containers"`
 			ResourceClaims []struct {
 				Name                      string `json:"name"`
 				ResourceClaimName         string `json:"resourceClaimName"`
@@ -128,6 +138,7 @@ func hydratePods(data []byte) []Pod {
 			CreatedAt:       it.Metadata.CreationTimestamp,
 			Phase:           it.Status.Phase,
 			Node:            it.Spec.NodeName,
+			GPUs:            podRequestedGPUs(it.Spec.Containers),
 			Ready:           fmt.Sprintf("%d/%d", ready, total),
 			Restarts:        restarts,
 			StartedAt:       it.Status.StartTime,
@@ -141,6 +152,31 @@ func hydratePods(data []byte) []Pod {
 		})
 	}
 	return out
+}
+
+func podRequestedGPUs(containers []podSpecContainerObj) int64 {
+	var total int64
+	for _, c := range containers {
+		seen := make(map[string]bool)
+		for name, qty := range c.Resources.Requests {
+			if !isGPUResourceName(name) {
+				continue
+			}
+			seen[name] = true
+			if v := qty.Int64(); v > 0 {
+				total += v
+			}
+		}
+		for name, qty := range c.Resources.Limits {
+			if seen[name] || !isGPUResourceName(name) {
+				continue
+			}
+			if v := qty.Int64(); v > 0 {
+				total += v
+			}
+		}
+	}
+	return total
 }
 
 func hydrateContainers(items []containerStatusObj) []Container {

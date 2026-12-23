@@ -70,6 +70,9 @@ type Workload struct {
 	Message    string `json:"message,omitempty"`
 	Preemption string `json:"preemption,omitempty"`
 
+	ResourceFlavors []string `json:"resourceFlavors,omitempty"`
+	ReservedGPUs    int64    `json:"reservedGpus,omitempty"`
+
 	ClusterName           string           `json:"clusterName,omitempty"`
 	NominatedClusterNames []string         `json:"nominatedClusterNames,omitempty"`
 	AdmissionChecks       []AdmissionCheck `json:"admissionChecks,omitempty"`
@@ -94,6 +97,7 @@ type Pod struct {
 	CreatedAt       time.Time   `json:"createdAt,omitempty,omitzero"`
 	Phase           string      `json:"phase"`
 	Node            string      `json:"node,omitempty"`
+	GPUs            int64       `json:"gpus,omitempty"`
 	Restarts        int         `json:"restarts"`
 	Ready           string      `json:"ready"`
 	StartedAt       time.Time   `json:"startedAt,omitempty,omitzero"`
@@ -104,6 +108,61 @@ type Pod struct {
 	Conditions      []Condition `json:"conditions,omitempty"`
 	InitContainers  []Container `json:"initContainers,omitempty"`
 	Containers      []Container `json:"containers,omitempty"`
+}
+
+type PlacementSummary struct {
+	ResourceFlavors []string `json:"resourceFlavors,omitempty"`
+	GPUs            int64    `json:"gpus,omitempty"`
+	Nodes           []string `json:"nodes,omitempty"`
+}
+
+func (p PlacementSummary) Empty() bool {
+	return len(p.ResourceFlavors) == 0 && p.GPUs <= 0 && len(p.Nodes) == 0
+}
+
+func (s Snapshot) Placement() PlacementSummary {
+	return Placement(s.Workloads, s.Pods)
+}
+
+func Placement(workloads []Workload, pods []Pod) PlacementSummary {
+	var rawFlavors []string
+	var reservedGPUs int64
+	for _, w := range workloads {
+		rawFlavors = append(rawFlavors, w.ResourceFlavors...)
+		if w.ReservedGPUs > 0 {
+			reservedGPUs += w.ReservedGPUs
+		}
+	}
+
+	var rawNodes []string
+	var nonFailedPodGPUs int64
+	var allPodGPUs int64
+	for _, p := range pods {
+		if node := strings.TrimSpace(p.Node); node != "" {
+			rawNodes = append(rawNodes, node)
+		}
+		if p.GPUs > 0 {
+			allPodGPUs += p.GPUs
+			if !strings.EqualFold(p.Phase, "Failed") {
+				nonFailedPodGPUs += p.GPUs
+			}
+		}
+	}
+
+	gpus := reservedGPUs
+	if gpus == 0 {
+		if nonFailedPodGPUs > 0 {
+			gpus = nonFailedPodGPUs
+		} else {
+			gpus = allPodGPUs
+		}
+	}
+
+	return PlacementSummary{
+		ResourceFlavors: sortedUniqueStrings(rawFlavors),
+		GPUs:            gpus,
+		Nodes:           sortedUniqueStrings(rawNodes),
+	}
 }
 
 type Container struct {
