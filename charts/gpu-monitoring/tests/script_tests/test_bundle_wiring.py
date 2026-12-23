@@ -85,7 +85,8 @@ class BundleWiringTests(unittest.TestCase):
             secret["stringData"][config_key],
         )
 
-    def test_every_plugin_is_bundled_and_mounted(self):
+    def _bundle_keys_and_mounted_subpaths(self):
+        """Return bundled executable Secret keys and DaemonSet custom-config subPaths."""
         secret = render("templates/executable-bundle-secret.yaml")
         bundle_keys = set(re.findall(r"^  ([A-Za-z0-9._-]+): \|$", secret, re.M))
         daemonset = render("templates/daemonset.yaml")
@@ -99,6 +100,10 @@ class BundleWiringTests(unittest.TestCase):
             subpath = re.match(r"^\s+subPath: ([A-Za-z0-9._-]+)$", line)
             if subpath and volume == "custom-config":
                 mounted_subpaths.add(subpath.group(1))
+        return bundle_keys, mounted_subpaths
+
+    def test_every_plugin_is_bundled_and_mounted(self):
+        bundle_keys, mounted_subpaths = self._bundle_keys_and_mounted_subpaths()
 
         mounted_scripts = {
             subpath for subpath in mounted_subpaths if subpath.endswith(".sh")
@@ -119,6 +124,27 @@ class BundleWiringTests(unittest.TestCase):
         self.assertLessEqual(referenced_plugins, mounted_subpaths)
         self.assertIn("check_gpu_vbios.sh", mounted_scripts)
         self.assertIn("check_gpu_vbios_consistency.sh", mounted_scripts)
+
+    def test_every_shipped_script_is_bundled_and_mounted(self):
+        """Fail if an unbundled script or stale /deploy/ reference ships in scripts/."""
+        shipped_scripts = {
+            path.name
+            for path in (CHART_DIR / "scripts").iterdir()
+            if path.is_file()
+        }
+        bundle_keys, mounted_subpaths = self._bundle_keys_and_mounted_subpaths()
+        bundled_scripts = {key for key in bundle_keys if key.endswith(".sh")}
+        mounted_scripts = {
+            subpath for subpath in mounted_subpaths if subpath.endswith(".sh")
+        }
+
+        self.assertFalse((CHART_DIR / "scripts" / "apply-config.sh").exists())
+        self.assertEqual(shipped_scripts, bundled_scripts)
+        self.assertEqual(shipped_scripts, mounted_scripts)
+        for script_path in sorted((CHART_DIR / "scripts").iterdir()):
+            if script_path.is_file():
+                with self.subTest(script=script_path.name):
+                    self.assertNotIn("/deploy/", script_path.read_text(encoding="utf-8"))
 
     def test_every_profile_wires_both_vbios_conditions(self):
         configs = list(CHART_DIR.glob("configs/custom-plugin-monitor*.json"))
