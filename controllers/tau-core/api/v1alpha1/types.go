@@ -40,6 +40,7 @@ const (
 	ConditionQueuesReady           = "QueuesReady"
 	ConditionWorkspacesReady       = "WorkspacesReady"
 	ConditionWorkloadProfilesReady = "WorkloadProfilesReady"
+	ConditionMetricsOffloadReady   = "MetricsOffloadReady"
 	ConditionMultiKueueReady       = "MultiKueueReady"
 	ConditionObserveOnly           = "ObserveOnly"
 	ConditionOwnershipConflict     = "OwnershipConflict"
@@ -126,9 +127,34 @@ type TauClusterQueuesSpec struct {
 	SharedLocalQueues []TauNamespacedObjectReference `json:"sharedLocalQueues,omitempty"`
 }
 
+// +kubebuilder:validation:XValidation:rule="!self.enabled || (has(self.image) && has(self.adxClusterURI) && has(self.adxDatabase))",message="image, adxClusterURI, and adxDatabase are required when metricsOffload.enabled is true"
+type TauMetricsOffloadDefaults struct {
+	Enabled bool `json:"enabled,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="!self.endsWith(':latest')",message="metricsOffload.image must be pinned to a non-latest tag or @sha256 digest"
+	Image string `json:"image,omitempty"`
+	// +kubebuilder:validation:Pattern=`^https://\S+$`
+	// +kubebuilder:validation:MaxLength=512
+	ADXClusterURI string `json:"adxClusterURI,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXDatabase string `json:"adxDatabase,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXTable string `json:"adxTable,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXMapping string `json:"adxMapping,omitempty"`
+	// +kubebuilder:validation:Pattern=`^/(data|var/run/tau)(/.*)?$`
+	// +kubebuilder:validation:MaxLength=256
+	Out string `json:"out,omitempty"`
+}
+
 type TauClusterWorkspaceDefaults struct {
 	// +kubebuilder:default=jobqueue
-	DefaultQueue string `json:"defaultQueue,omitempty"`
+	DefaultQueue   string                     `json:"defaultQueue,omitempty"`
+	MetricsOffload *TauMetricsOffloadDefaults `json:"metricsOffload,omitempty"`
 }
 
 type TauResourceQuota struct {
@@ -296,6 +322,32 @@ type WorkspaceTarget struct {
 	CreateNamespace bool   `json:"createNamespace,omitempty"`
 }
 
+type WorkspaceMetricsOffloadOverride struct {
+	Enabled *bool `json:"enabled,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	// +kubebuilder:validation:XValidation:rule="!self.endsWith(':latest')",message="metricsOffload.image must be pinned to a non-latest tag or @sha256 digest"
+	Image string `json:"image,omitempty"`
+	// +kubebuilder:validation:Pattern=`^https://\S+$`
+	// +kubebuilder:validation:MaxLength=512
+	ADXClusterURI string `json:"adxClusterURI,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXDatabase string `json:"adxDatabase,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXTable string `json:"adxTable,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	ADXMapping string `json:"adxMapping,omitempty"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	ADXClientID string `json:"adxClientID,omitempty"`
+	// +kubebuilder:validation:Pattern=`^/(data|var/run/tau)(/.*)?$`
+	// +kubebuilder:validation:MaxLength=256
+	Out string `json:"out,omitempty"`
+}
+
 type WorkspaceDefaults struct {
 	// +kubebuilder:validation:MinLength=1
 	OutputRoot string `json:"outputRoot,omitempty"`
@@ -303,7 +355,8 @@ type WorkspaceDefaults struct {
 	Priority string `json:"priority,omitempty"`
 	// +kubebuilder:validation:Minimum=600
 	// +kubebuilder:validation:Maximum=2147483647
-	TTLSecondsAfterFinished *int64 `json:"ttlSecondsAfterFinished,omitempty"`
+	TTLSecondsAfterFinished *int64                           `json:"ttlSecondsAfterFinished,omitempty"`
+	MetricsOffload          *WorkspaceMetricsOffloadOverride `json:"metricsOffload,omitempty"`
 }
 
 type WorkspaceWorkloadIdentity struct {

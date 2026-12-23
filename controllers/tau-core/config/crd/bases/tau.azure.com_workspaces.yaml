@@ -63,6 +63,43 @@ spec:
                 type: object
               defaults:
                 properties:
+                  metricsOffload:
+                    properties:
+                      adxClientID:
+                        maxLength: 128
+                        minLength: 1
+                        type: string
+                      adxClusterURI:
+                        maxLength: 512
+                        pattern: ^https://\S+$
+                        type: string
+                      adxDatabase:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      adxMapping:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      adxTable:
+                        maxLength: 256
+                        minLength: 1
+                        type: string
+                      enabled:
+                        type: boolean
+                      image:
+                        maxLength: 512
+                        minLength: 1
+                        type: string
+                        x-kubernetes-validations:
+                        - message: metricsOffload.image must be pinned to a non-latest
+                            tag or @sha256 digest
+                          rule: '!self.endsWith('':latest'')'
+                      out:
+                        maxLength: 256
+                        pattern: ^/(data|var/run/tau)(/.*)?$
+                        type: string
+                    type: object
                   outputRoot:
                     minLength: 1
                     type: string
