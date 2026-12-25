@@ -118,6 +118,8 @@ func (d *DB) InsertSamples(samples []Sample) error {
 	return tx.Commit()
 }
 
+// InsertHealthChecks stores one row per timestamp, GPU and system. When the batch
+// has several checks for the same key, the one with the worst status is stored.
 func (d *DB) InsertHealthChecks(checks []HealthCheck) error {
 	tx, err := d.db.Begin()
 	if err != nil {
@@ -131,12 +133,49 @@ func (d *DB) InsertHealthChecks(checks []HealthCheck) error {
 	}
 	defer func() { _ = stmt.Close() }()
 
-	for _, c := range checks {
+	for _, c := range worstHealthChecks(checks) {
 		if _, err := stmt.Exec(c.Timestamp, c.GPU, c.System, c.Status, c.Message); err != nil {
 			return fmt.Errorf("insert health check (gpu=%d system=%s): %w", c.GPU, c.System, err)
 		}
 	}
 	return tx.Commit()
+}
+
+// worstHealthChecks keeps the most severe check for each health_checks primary key.
+// On equal severity the later check wins.
+func worstHealthChecks(checks []HealthCheck) []HealthCheck {
+	type key struct {
+		timestamp int64
+		gpu       int
+		system    string
+	}
+
+	index := make(map[key]int, len(checks))
+	worst := make([]HealthCheck, 0, len(checks))
+	for _, c := range checks {
+		k := key{timestamp: c.Timestamp, gpu: c.GPU, system: c.System}
+		i, seen := index[k]
+		if !seen {
+			index[k] = len(worst)
+			worst = append(worst, c)
+			continue
+		}
+		if healthSeverity(c.Status) >= healthSeverity(worst[i].Status) {
+			worst[i] = c
+		}
+	}
+	return worst
+}
+
+func healthSeverity(status string) int {
+	switch status {
+	case "critical":
+		return 2
+	case "warning":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (d *DB) UpsertGPUInfo(info GPUInfoRow) error {
