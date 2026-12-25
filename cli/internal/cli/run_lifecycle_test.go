@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -37,6 +38,99 @@ func TestRunStatusRegistersMachineReadableOutputFlag(t *testing.T) {
 	}
 	if flag.DefValue != "table" {
 		t.Fatalf("tau run status --output default = %q, want table", flag.DefValue)
+	}
+}
+
+func TestRunStatusRegistersUntilFlag(t *testing.T) {
+	flag := newRunStatusCmd().Flags().Lookup("until")
+	if flag == nil {
+		t.Fatal("tau run status must support --until")
+	}
+	if flag.DefValue != "ready" {
+		t.Fatalf("tau run status --until default = %q, want ready", flag.DefValue)
+	}
+}
+
+func TestRunStatusUntilFlagValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "invalid until with watch",
+			args:    []string{"train-001", "--watch", "--until", "done"},
+			wantErr: "--until must be one of: ready, complete",
+		},
+		{
+			name:    "empty until with watch",
+			args:    []string{"train-001", "--watch", "--until", ""},
+			wantErr: "--until must be one of: ready, complete",
+		},
+		{
+			name:    "invalid until without watch",
+			args:    []string{"train-001", "--until", "done"},
+			wantErr: "--until must be one of: ready, complete",
+		},
+		{
+			name:    "until complete without watch",
+			args:    []string{"train-001", "--until", "complete"},
+			wantErr: "--until requires --watch",
+		},
+		{
+			name:    "explicit until ready without watch",
+			args:    []string{"train-001", "--until", "ready"},
+			wantErr: "--until requires --watch",
+		},
+		{
+			name:    "until complete with watch and json output",
+			args:    []string{"train-001", "--watch", "--until", "complete", "--output", "json"},
+			wantErr: "--output json cannot be used with --watch",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := newRunStatusCmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(tt.args)
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Execute(%v) error = %v, want substring %q", tt.args, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateStatusRunOptionsAllowsTableAndJSONModes(t *testing.T) {
+	tests := []struct {
+		name string
+		opts statusRunOptions
+	}{
+		{
+			name: "default table snapshot",
+			opts: statusRunOptions{Output: "table", Until: watchUntilReady},
+		},
+		{
+			name: "default json snapshot",
+			opts: statusRunOptions{Output: "json", Until: watchUntilReady},
+		},
+		{
+			name: "watch table until ready",
+			opts: statusRunOptions{Watch: true, Output: "table", Until: watchUntilReady},
+		},
+		{
+			name: "watch table until complete",
+			opts: statusRunOptions{Watch: true, Output: "table", Until: watchUntilComplete},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateStatusRunOptions(newRunStatusCmd(), tt.opts); err != nil {
+				t.Fatalf("validateStatusRunOptions(%+v) unexpected error: %v", tt.opts, err)
+			}
+		})
 	}
 }
 
@@ -662,4 +756,387 @@ func multiKueueWatchSnapshot(state status.MultiKueueState) status.Snapshot {
 		snap.Workloads = []status.Workload{workload}
 	}
 	return snap
+}
+
+func batchJobWatchSnapshot(state string) status.Snapshot {
+	snap := status.Snapshot{
+		Name:      "train-001",
+		Namespace: "ray",
+		JobFound:  true,
+	}
+	switch state {
+	case "pending":
+		snap.JobSuspended = true
+		snap.Workloads = []status.Workload{{Name: "train-001", Queue: "research", Phase: "Pending", Admitted: false}}
+	case "running":
+		snap.JobActive = 1
+		snap.Workloads = []status.Workload{{Name: "train-001", Queue: "research", Phase: "Admitted", Admitted: true}}
+		snap.Pods = []status.Pod{{
+			Name:  "train-001-worker-0",
+			Phase: "Running",
+			Node:  "node-0",
+			Ready: "1/1",
+			Conditions: []status.Condition{{
+				Type:   "Ready",
+				Status: "True",
+			}},
+			Containers: []status.Container{{
+				Name:  "trainer",
+				State: "running",
+				Ready: true,
+			}},
+		}}
+	case "complete":
+		snap.JobSucceeded = 1
+		snap.JobConditions = []status.Condition{{Type: "Complete", Status: "True"}}
+		snap.Workloads = []status.Workload{{Name: "train-001", Queue: "research", Phase: "Finished", Admitted: true}}
+	case "failed":
+		snap.JobFailed = 1
+		snap.JobConditions = []status.Condition{{Type: "Failed", Status: "True", Reason: "BackoffLimitExceeded"}}
+		snap.Workloads = []status.Workload{{Name: "train-001", Queue: "research", Phase: "Finished", Admitted: true}}
+	}
+	return snap
+}
+
+func TestWatchStatusCommand_DefaultUntilReadyStopsOnRunning(t *testing.T) {
+	for _, until := range []string{"", watchUntilReady} {
+		name := until
+		if name == "" {
+			name = "default"
+		}
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&buf)
+			cmd.SetErr(&buf)
+			cmd.SetContext(context.Background())
+
+			snapshots := []status.Snapshot{
+				batchJobWatchSnapshot("pending"),
+				batchJobWatchSnapshot("running"),
+				batchJobWatchSnapshot("complete"),
+			}
+			calls := 0
+			err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+				Namespace: "ray",
+				Interval:  time.Millisecond,
+				Until:     until,
+			}, "train-001", watchStatusHooks{
+				fetch: func(context.Context) (status.Snapshot, error) {
+					snap := snapshots[calls]
+					calls++
+					return snap, nil
+				},
+				wait:        func(context.Context, time.Duration) error { return nil },
+				clearScreen: func(io.Writer) {},
+			})
+			if err != nil {
+				t.Fatalf("watch until ready should stop cleanly on Running, got %v", err)
+			}
+			if calls != 2 {
+				t.Fatalf("expected watch until ready to stop on Running after 2 fetches, got %d", calls)
+			}
+		})
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteContinuesThroughRunningToComplete(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(context.Background())
+
+	snapshots := []status.Snapshot{
+		batchJobWatchSnapshot("pending"),
+		batchJobWatchSnapshot("running"),
+		batchJobWatchSnapshot("running"),
+		batchJobWatchSnapshot("complete"),
+	}
+	calls := 0
+	var waited []time.Duration
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace: "ray",
+		Interval:  5 * time.Millisecond,
+		Until:     watchUntilComplete,
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			snap := snapshots[calls]
+			calls++
+			return snap, nil
+		},
+		wait: func(_ context.Context, d time.Duration) error {
+			waited = append(waited, d)
+			return nil
+		},
+		clearScreen: func(io.Writer) {},
+	})
+	if err != nil {
+		t.Fatalf("watch until complete should exit nil on Complete, got %v", err)
+	}
+	if calls != len(snapshots) {
+		t.Fatalf("expected %d fetches, got %d", len(snapshots), calls)
+	}
+	if len(waited) != len(snapshots)-1 {
+		t.Fatalf("expected %d waits, got %d", len(snapshots)-1, len(waited))
+	}
+	for i, d := range waited {
+		if d != 5*time.Millisecond {
+			t.Fatalf("wait[%d] = %v, want 5ms", i, d)
+		}
+	}
+	if !strings.Contains(buf.String(), "(until complete)") {
+		t.Fatalf("expected watch header to display until complete:\n%s", buf.String())
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteExitsNonZeroWhenRunningFails(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(context.Background())
+
+	snapshots := []status.Snapshot{
+		batchJobWatchSnapshot("pending"),
+		batchJobWatchSnapshot("running"),
+		batchJobWatchSnapshot("failed"),
+	}
+	calls := 0
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace: "ray",
+		Interval:  time.Millisecond,
+		Until:     watchUntilComplete,
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			snap := snapshots[calls]
+			calls++
+			return snap, nil
+		},
+		wait:        func(context.Context, time.Duration) error { return nil },
+		clearScreen: func(io.Writer) {},
+	})
+	if err == nil || !strings.Contains(err.Error(), "run failed for ray/train-001") {
+		t.Fatalf("expected run failed error, got %v", err)
+	}
+	if calls != len(snapshots) {
+		t.Fatalf("expected %d fetches, got %d", len(snapshots), calls)
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteRayJobLifecycle(t *testing.T) {
+	tests := []struct {
+		name      string
+		terminal  status.RayJob
+		wantError bool
+	}{
+		{
+			name:      "succeeded rayjob",
+			terminal:  status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Complete", JobStatus: "SUCCEEDED"},
+			wantError: false,
+		},
+		{
+			name:      "failed rayjob",
+			terminal:  status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Complete", JobStatus: "FAILED"},
+			wantError: true,
+		},
+		{
+			name:      "stopped rayjob",
+			terminal:  status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Complete", JobStatus: "STOPPED"},
+			wantError: true,
+		},
+		{
+			name:      "cancelled rayjob",
+			terminal:  status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Failed", JobStatus: "CANCELLED"},
+			wantError: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&buf)
+			cmd.SetErr(&buf)
+			cmd.SetContext(context.Background())
+
+			snapshots := []status.Snapshot{
+				{
+					Name:      "ray-001",
+					Namespace: "ray",
+					RayJob:    status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Initializing"},
+				},
+				{
+					Name:      "ray-001",
+					Namespace: "ray",
+					RayJob:    status.RayJob{Found: true, Name: "ray-001", JobDeploymentStatus: "Running", JobStatus: "RUNNING"},
+				},
+				{
+					Name:      "ray-001",
+					Namespace: "ray",
+					RayJob:    tt.terminal,
+				},
+			}
+			calls := 0
+			err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+				Namespace: "ray",
+				Interval:  time.Millisecond,
+				Until:     watchUntilComplete,
+			}, "ray-001", watchStatusHooks{
+				fetch: func(context.Context) (status.Snapshot, error) {
+					snap := snapshots[calls]
+					calls++
+					return snap, nil
+				},
+				wait:        func(context.Context, time.Duration) error { return nil },
+				clearScreen: func(io.Writer) {},
+			})
+			if calls != len(snapshots) {
+				t.Fatalf("expected %d fetches, got %d", len(snapshots), calls)
+			}
+			if tt.wantError {
+				if err == nil || !strings.Contains(err.Error(), "run failed for ray/ray-001") {
+					t.Fatalf("expected failure error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected nil error on completion, got %v", err)
+			}
+		})
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteMultiKueueContinuesPastReady(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(context.Background())
+
+	completed := multiKueueWatchSnapshot(status.MultiKueueStateReady)
+	completed.JobActive = 0
+	completed.JobSucceeded = 1
+	completed.JobConditions = []status.Condition{{Type: "Complete", Status: "True"}}
+
+	snapshots := []status.Snapshot{
+		multiKueueWatchSnapshot(status.MultiKueueStateSelected),
+		multiKueueWatchSnapshot(status.MultiKueueStateReady),
+		completed,
+	}
+	calls := 0
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace: "ray",
+		Interval:  time.Millisecond,
+		Until:     watchUntilComplete,
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			snap := snapshots[calls]
+			calls++
+			return snap, nil
+		},
+		wait:        func(context.Context, time.Duration) error { return nil },
+		clearScreen: func(io.Writer) {},
+	})
+	if err != nil {
+		t.Fatalf("expected MultiKueue watch until complete to succeed, got %v", err)
+	}
+	if calls != len(snapshots) {
+		t.Fatalf("expected watch until complete to continue past Ready (%d fetches), got %d", len(snapshots), calls)
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteRejectsInvalidUntil(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(context.Background())
+
+	calls := 0
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace: "ray",
+		Interval:  time.Millisecond,
+		Until:     "finished",
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			calls++
+			return batchJobWatchSnapshot("running"), nil
+		},
+		wait:        func(context.Context, time.Duration) error { return nil },
+		clearScreen: func(io.Writer) {},
+	})
+	if err == nil || !strings.Contains(err.Error(), "--until must be one of: ready, complete") {
+		t.Fatalf("expected invalid --until error, got %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("invalid --until must fail before fetching snapshots, got %d fetches", calls)
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteRespectsMaxIterations(t *testing.T) {
+	var buf bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(context.Background())
+
+	calls := 0
+	waits := 0
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace:     "ray",
+		Interval:      time.Millisecond,
+		MaxIterations: 3,
+		Until:         watchUntilComplete,
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			calls++
+			return batchJobWatchSnapshot("running"), nil
+		},
+		wait: func(context.Context, time.Duration) error {
+			waits++
+			return nil
+		},
+		clearScreen: func(io.Writer) {},
+	})
+	if err != nil {
+		t.Fatalf("expected max-iterations to exit nil, got %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 fetches, got %d", calls)
+	}
+	if waits != 2 {
+		t.Fatalf("expected 2 waits, got %d", waits)
+	}
+}
+
+func TestWatchStatusCommand_UntilCompleteRespectsContextCancellation(t *testing.T) {
+	var buf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := &cobra.Command{}
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetContext(ctx)
+
+	calls := 0
+	err := watchStatusCommandWithHooks(cmd, statusRunOptions{
+		Namespace: "ray",
+		Interval:  time.Millisecond,
+		Until:     watchUntilComplete,
+	}, "train-001", watchStatusHooks{
+		fetch: func(context.Context) (status.Snapshot, error) {
+			calls++
+			return batchJobWatchSnapshot("running"), nil
+		},
+		wait: func(waitCtx context.Context, _ time.Duration) error {
+			cancel()
+			return waitCtx.Err()
+		},
+		clearScreen: func(io.Writer) {},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 fetch before cancellation, got %d", calls)
+	}
 }

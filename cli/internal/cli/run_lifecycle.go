@@ -26,11 +26,17 @@ type watchStatusHooks struct {
 	clearScreen func(io.Writer)
 }
 
+const (
+	watchUntilReady    = "ready"
+	watchUntilComplete = "complete"
+)
+
 func newRunStatusCmd() *cobra.Command {
 	var (
 		connection      runLifecycleConnectionFlags
 		runProfile      bool
 		watch           bool
+		watchUntil      string
 		watchInterval   time.Duration
 		maxIterations   int
 		diagnosticHints bool
@@ -51,10 +57,23 @@ For RayJobs, Tau also tracks RayCluster creation and RayJob terminal status.`,
   tau run status my-job --context research-admin -n ray
   tau run status my-rayjob --context research-admin -n ray
   tau run status my-rayjob --output json -n ray
-  tau run status sample-finetune --watch -n ray`,
+  tau run status sample-finetune --watch -n ray
+  tau run status sample-finetune --watch --until complete -n ray`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			opts := statusRunOptions{
+				RunProfile:      runProfile,
+				Watch:           watch,
+				Until:           watchUntil,
+				Interval:        watchInterval,
+				MaxIterations:   maxIterations,
+				DiagnosticHints: diagnosticHints,
+				Output:          output,
+			}
+			if err := validateStatusRunOptions(cmd, opts); err != nil {
+				return err
+			}
 			resolvedContext, ns, restore, err := resolveRunStatusConnection(
 				cmd,
 				output,
@@ -64,25 +83,18 @@ For RayJobs, Tau also tracks RayCluster creation and RayJob terminal status.`,
 				return err
 			}
 			defer restore()
-			opts := statusRunOptions{
-				Namespace:       ns,
-				KubeContext:     resolvedContext,
-				Kubeconfig:      activeKubeconfigPath(),
-				RunProfile:      runProfile,
-				Watch:           watch,
-				Interval:        watchInterval,
-				MaxIterations:   maxIterations,
-				DiagnosticHints: diagnosticHints,
-				Output:          output,
-			}
+			opts.Namespace = ns
+			opts.KubeContext = resolvedContext
+			opts.Kubeconfig = activeKubeconfigPath()
 			return runStatusCommand(cmd, opts, name)
 		},
 	}
 	connection.add(cmd)
 	cmd.Flags().BoolVar(&runProfile, "run-profile", false, "include queue/runtime/artifact profiling for this run")
-	cmd.Flags().BoolVar(&watch, "watch", false, "refresh startup phases until ready, failed, interrupted, or --max-iterations")
+	cmd.Flags().BoolVar(&watch, "watch", false, "refresh status until the --until condition is met, failed, interrupted, or --max-iterations")
+	cmd.Flags().StringVar(&watchUntil, "until", watchUntilReady, "watch stop condition when --watch is set: ready or complete")
 	cmd.Flags().DurationVar(&watchInterval, "interval", 2*time.Second, "poll interval when --watch is set")
-	cmd.Flags().IntVar(&maxIterations, "max-iterations", 0, "maximum watch iterations; 0 runs until ready, failed, or interrupted")
+	cmd.Flags().IntVar(&maxIterations, "max-iterations", 0, "maximum watch iterations; 0 runs until the --until condition is met, failed, or interrupted")
 	cmd.Flags().BoolVar(&diagnosticHints, "diagnostic-hints", false, "print scoped kubectl commands for deep pod diagnostics")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table (human-readable) or json (machine-readable)")
 	return cmd
@@ -118,6 +130,7 @@ type statusRunOptions struct {
 	KubeContext     string
 	Kubeconfig      string
 	Watch           bool
+	Until           string
 	Interval        time.Duration
 	MaxIterations   int
 	RunProfile      bool
@@ -125,7 +138,39 @@ type statusRunOptions struct {
 	Output          string
 }
 
-func runStatusCommand(cmd *cobra.Command, opts statusRunOptions, name string) error {
+func validateWatchUntil(raw string) (string, error) {
+	switch raw {
+	case watchUntilReady, watchUntilComplete:
+		return raw, nil
+	default:
+		return "", fmt.Errorf("--until must be one of: ready, complete")
+	}
+}
+
+func resolveWatchUntil(raw string) (string, error) {
+	if raw == "" {
+		return watchUntilReady, nil
+	}
+	return validateWatchUntil(raw)
+}
+
+func validateStatusRunOptions(cmd *cobra.Command, opts statusRunOptions) error {
+	untilChanged := cmd != nil && cmd.Flags().Changed("until")
+	var (
+		until string
+		err   error
+	)
+	if untilChanged {
+		until, err = validateWatchUntil(opts.Until)
+	} else {
+		until, err = resolveWatchUntil(opts.Until)
+	}
+	if err != nil {
+		return err
+	}
+	if !opts.Watch && (until != watchUntilReady || untilChanged) {
+		return fmt.Errorf("--until requires --watch")
+	}
 	if opts.Watch && opts.DiagnosticHints {
 		return fmt.Errorf("--diagnostic-hints cannot be used with --watch")
 	}
@@ -137,6 +182,13 @@ func runStatusCommand(cmd *cobra.Command, opts statusRunOptions, name string) er
 	}
 	if opts.DiagnosticHints && opts.Output == "json" {
 		return fmt.Errorf("--diagnostic-hints cannot be used with --output json; JSON output already includes diagnostic commands")
+	}
+	return nil
+}
+
+func runStatusCommand(cmd *cobra.Command, opts statusRunOptions, name string) error {
+	if err := validateStatusRunOptions(cmd, opts); err != nil {
+		return err
 	}
 	resolvedNamespace, err := resolveWorkloadNamespace(cmd, opts.KubeContext, opts.Namespace)
 	if err != nil {
@@ -194,6 +246,10 @@ func fetchRunStatusSnapshot(ctx context.Context, r *kube.Runner, namespace, name
 }
 
 func watchStatusCommandWithHooks(cmd *cobra.Command, opts statusRunOptions, name string, hooks watchStatusHooks) error {
+	until, err := resolveWatchUntil(opts.Until)
+	if err != nil {
+		return err
+	}
 	for iteration := 0; ; iteration++ {
 		snap, err := hooks.fetch(cmd.Context())
 		if err != nil {
@@ -201,15 +257,15 @@ func watchStatusCommandWithHooks(cmd *cobra.Command, opts statusRunOptions, name
 		}
 		out := cmd.OutOrStdout()
 		hooks.clearScreen(out)
-		fmt.Fprintf(out, "watching %s/%s every %s\n\n", opts.Namespace, name, opts.Interval)
+		fmt.Fprintf(out, "watching %s/%s every %s (until %s)\n\n", opts.Namespace, name, opts.Interval, until)
 		doc := newRunStatusDocument(snap, opts.RunProfile, opts.KubeContext, opts.Kubeconfig)
 		if err := writeRunStatusHuman(out, doc); err != nil {
 			return err
 		}
-		if status.WatchFailed(snap) {
-			return fmt.Errorf("startup phase failed for %s/%s", opts.Namespace, name)
+		if err := watchStatusFailure(until, opts.Namespace, name, snap); err != nil {
+			return err
 		}
-		if status.WatchComplete(snap) {
+		if watchStatusReached(until, snap) {
 			return nil
 		}
 		if opts.MaxIterations > 0 && iteration+1 >= opts.MaxIterations {
@@ -219,6 +275,26 @@ func watchStatusCommandWithHooks(cmd *cobra.Command, opts statusRunOptions, name
 			return err
 		}
 	}
+}
+
+func watchStatusFailure(until, namespace, name string, snap status.Snapshot) error {
+	if until == watchUntilComplete {
+		if status.WorkloadFailed(snap) {
+			return fmt.Errorf("run failed for %s/%s", namespace, name)
+		}
+		return nil
+	}
+	if status.WatchFailed(snap) {
+		return fmt.Errorf("startup phase failed for %s/%s", namespace, name)
+	}
+	return nil
+}
+
+func watchStatusReached(until string, snap status.Snapshot) bool {
+	if until == watchUntilComplete {
+		return status.WorkloadSucceeded(snap)
+	}
+	return status.WatchComplete(snap)
 }
 
 func clearStatusScreen(w io.Writer) {
