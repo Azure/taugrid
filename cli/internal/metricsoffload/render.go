@@ -207,6 +207,7 @@ tau_metrics_done_timeout=%d
 tau_metrics_child=""
 tau_metrics_terminated=0
 tau_metrics_status=0
+tau_metrics_ready_seen=1
 tau_forward_metrics_signal() {
   tau_metrics_terminated=1
   if [ -n "${tau_metrics_child:-}" ]; then
@@ -215,6 +216,7 @@ tau_forward_metrics_signal() {
 }
 trap tau_forward_metrics_signal TERM INT
 if [ -n "$tau_metrics_ready" ]; then
+  tau_metrics_ready_seen=0
   tau_metrics_deadline=$(( $(date +%%s) + tau_metrics_ready_timeout ))
   while [ ! -f "$tau_metrics_ready" ]; do
     if [ "$tau_metrics_terminated" -eq 1 ]; then
@@ -228,6 +230,9 @@ if [ -n "$tau_metrics_ready" ]; then
     fi
     sleep 1
   done
+  if [ "$tau_metrics_status" -eq 0 ]; then
+    tau_metrics_ready_seen=1
+  fi
 fi
 if [ "$tau_metrics_status" -eq 0 ]; then
   %s
@@ -247,7 +252,7 @@ tau_metrics_message="entrypoint exited with code ${tau_metrics_status}"
 if [ "$tau_metrics_terminated" -eq 1 ]; then
   tau_metrics_state="cancelled"
   tau_metrics_reason="workload-termination"
-elif [ "$tau_metrics_status" -eq 124 ] && [ -n "$tau_metrics_ready" ] && [ ! -f "$tau_metrics_ready" ]; then
+elif [ "$tau_metrics_status" -eq 124 ] && [ "$tau_metrics_ready_seen" -eq 0 ]; then
   tau_metrics_state="failed"
   tau_metrics_reason="metrics-offloader-not-ready"
   tau_metrics_message="metrics offloader did not become ready within ${tau_metrics_ready_timeout}s"
@@ -261,17 +266,21 @@ printf '{"state":"%%s","reason":"%%s","message":"%%s","completed_at":"%%s"}\n' \
   "$tau_metrics_state" "$tau_metrics_reason" "$tau_metrics_message" "$tau_metrics_completed_at" > "$tau_metrics_tmp"
 mv -f "$tau_metrics_tmp" "$tau_metrics_completion"
 if [ -n "$tau_metrics_done" ]; then
-  tau_metrics_deadline=$(( $(date +%%s) + tau_metrics_done_timeout ))
-  while [ ! -f "$tau_metrics_done" ]; do
-    if [ "$(date +%%s)" -ge "$tau_metrics_deadline" ]; then
-      echo "metrics offloader did not confirm terminal publication within ${tau_metrics_done_timeout}s" >&2
-      if [ "$tau_metrics_status" -eq 0 ]; then
-        tau_metrics_status=125
+  if [ "$tau_metrics_ready_seen" -eq 0 ]; then
+    echo "metrics offloader never became ready; skipping terminal publication wait" >&2
+  else
+    tau_metrics_deadline=$(( $(date +%%s) + tau_metrics_done_timeout ))
+    while [ ! -f "$tau_metrics_done" ]; do
+      if [ "$(date +%%s)" -ge "$tau_metrics_deadline" ]; then
+        echo "metrics offloader did not confirm terminal publication within ${tau_metrics_done_timeout}s" >&2
+        if [ "$tau_metrics_status" -eq 0 ]; then
+          tau_metrics_status=125
+        fi
+        break
       fi
-      break
-    fi
-    sleep 1
-  done
+      sleep 1
+    done
+  fi
 fi
 exit "$tau_metrics_status"
 `, shellQuote(runtime.CompletionFile), shellQuote(runtime.ReadyFile), readyTimeoutSeconds,

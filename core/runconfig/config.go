@@ -603,8 +603,8 @@ func (s Storage) Validate() error {
 }
 
 var (
-	imageAssetNameRE   = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
-	imageAssetDigestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	imageAssetNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	sha256DigestRE   = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 )
 
 func (s *Source) Validate() error {
@@ -688,7 +688,7 @@ func validatePinnedImage(field, image string) error {
 		return fmt.Errorf("%s must be a complete lowercase OCI image reference pinned by an @sha256:<64 lowercase hex> digest", field)
 	}
 	digested, pinned := named.(reference.Digested)
-	if !pinned || named.String() != image || image != strings.ToLower(image) || !imageAssetDigestRE.MatchString(digested.Digest().String()) {
+	if !pinned || named.String() != image || image != strings.ToLower(image) || !sha256DigestRE.MatchString(digested.Digest().String()) {
 		return fmt.Errorf("%s must be a complete lowercase OCI image reference pinned by an @sha256:<64 lowercase hex> digest", field)
 	}
 	return nil
@@ -886,12 +886,20 @@ func ValidateMetricsOffloadImage(image string) error {
 	if strings.ContainsAny(image, " \t\r\n") {
 		return fmt.Errorf("metrics offload image must not contain whitespace")
 	}
-	if strings.Contains(image, "@sha256:") {
+	if at := strings.Index(image, "@"); at >= 0 {
+		name := image[:at]
+		digest := image[at+1:]
+		if name == "" || strings.HasSuffix(name, ":") || strings.HasSuffix(name, "/") {
+			return fmt.Errorf("metrics offload image %q must include a repository name before @sha256 digest", image)
+		}
+		if !sha256DigestRE.MatchString(digest) {
+			return fmt.Errorf("metrics offload image %q has invalid digest %q: must use @sha256:<64 lowercase hex>", image, digest)
+		}
 		return nil
 	}
 	lastSlash := strings.LastIndex(image, "/")
 	lastColon := strings.LastIndex(image, ":")
-	if lastColon <= lastSlash || lastColon == len(image)-1 {
+	if lastColon <= lastSlash+1 || lastColon == len(image)-1 {
 		return fmt.Errorf("metrics offload image %q must include an explicit non-latest tag or @sha256 digest", image)
 	}
 	if strings.EqualFold(image[lastColon+1:], "latest") {
