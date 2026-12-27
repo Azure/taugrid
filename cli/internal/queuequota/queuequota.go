@@ -129,12 +129,12 @@ func Build(in Input) (Report, error) {
 		if err != nil {
 			return Report{}, err
 		}
-		report.Warnings = append(report.Warnings, warnings...)
+		report.Warnings = appendUniqueStrings(report.Warnings, warnings...)
 		report.Flavors = append(report.Flavors, flavor)
 	}
 	if report.Cohort != "" {
 		if len(in.CohortRaw) == 0 {
-			report.Warnings = append(report.Warnings, fmt.Sprintf(
+			report.Warnings = appendUniqueStrings(report.Warnings, fmt.Sprintf(
 				"Cohort %q was not readable; team shared quota is unavailable", report.Cohort))
 		} else {
 			var cohort cohortDoc
@@ -156,7 +156,7 @@ func Build(in Input) (Report, error) {
 				if err != nil {
 					return Report{}, err
 				}
-				report.Warnings = append(report.Warnings, warnings...)
+				report.Warnings = appendUniqueStrings(report.Warnings, warnings...)
 				pool.Flavors = append(pool.Flavors, flavor)
 			}
 			report.TeamShared = pool
@@ -295,10 +295,7 @@ func RenderTable(r Report) string {
 	}
 
 	b.WriteString("\nFlavor placement:\n")
-	renderFlavorPlacement(&b, r.Flavors)
-	if r.TeamShared != nil {
-		renderFlavorPlacement(&b, r.TeamShared.Flavors)
-	}
+	renderFlavorPlacement(&b, placementFlavors(r))
 
 	if len(r.Warnings) > 0 {
 		b.WriteString("\nWarnings:\n")
@@ -325,6 +322,43 @@ func renderQuotaTable(b *strings.Builder, flavors []Flavor) {
 		}
 	}
 	tw.Flush()
+}
+
+func placementFlavors(r Report) []Flavor {
+	if r.TeamShared == nil {
+		return dedupeFlavorsByName(r.Flavors)
+	}
+	return dedupeFlavorsByName(r.Flavors, r.TeamShared.Flavors)
+}
+
+func dedupeFlavorsByName(groups ...[]Flavor) []Flavor {
+	seen := map[string]struct{}{}
+	var out []Flavor
+	for _, flavors := range groups {
+		for _, f := range flavors {
+			if _, ok := seen[f.Name]; ok {
+				continue
+			}
+			seen[f.Name] = struct{}{}
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func appendUniqueStrings(dst []string, values ...string) []string {
+	seen := make(map[string]struct{}, len(dst))
+	for _, existing := range dst {
+		seen[existing] = struct{}{}
+	}
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		dst = append(dst, value)
+	}
+	return dst
 }
 
 func renderFlavorPlacement(b *strings.Builder, flavors []Flavor) {
