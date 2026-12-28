@@ -5,13 +5,14 @@ import { Navigate, useLocation, useParams } from 'react-router-dom';
 import { useBoard } from './data';
 import { BoardResult, Empty, KV, Note, PageTitle, ScopedLink, Subtabs, Table, TrackingLink, text } from './components';
 import { WorkspaceGPUWorkloads } from './GPUVisibility';
+import { HistoryRangeControl, historyRangeURL, useHistoryRange } from './HistoryRangeControl';
 import type { JobDetail, Ray, RayHistory, Run, Runs, SourceDiagnostic, WorkloadLogSnapshot } from './types';
 
 const kubeHint = ' — start the portal with Kubernetes access (in-cluster ServiceAccount or --kubeconfig).';
-function RunName({ run, namespace }: { run: Run; namespace?: string }) {
+function RunName({ run, namespace, historyRange }: { run: Run; namespace?: string; historyRange?: URLSearchParams }) {
   const ns = run.namespace || namespace;
-  return run.resourceUid ? <ScopedLink to={'/portal/workloads/' + encodeURIComponent(run.resourceUid)}>{run.name}</ScopedLink>
-    : ns && run.name ? <ScopedLink to={'/portal/runs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(run.name)}>{run.name}</ScopedLink> : text(run.name);
+  return run.resourceUid ? <ScopedLink to={historyRange ? historyRangeURL('/portal/workloads/' + encodeURIComponent(run.resourceUid), historyRange) : '/portal/workloads/' + encodeURIComponent(run.resourceUid)}>{run.name}</ScopedLink>
+    : ns && run.name ? <ScopedLink to={historyRange ? historyRangeURL('/portal/runs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(run.name), historyRange) : '/portal/runs/' + encodeURIComponent(ns) + '/' + encodeURIComponent(run.name)}>{run.name}</ScopedLink> : text(run.name);
 }
 function Status({ value, tone = '' }: { value?: string; tone?: string }) { return <span className={'badge ' + tone}>{text(value)}</span>; }
 function Gauge({ label, value, max, unit, tone = '' }: { label: string; value?: number; max: number; unit: string; tone?: string }) {
@@ -52,11 +53,13 @@ function HistoryDiagnostic({ state, diagnostic, ray = false }: { state?: string;
   return state === 'history-unavailable' ? <Note warn>{diagnostic || `Durable ${ray ? 'RayJob' : 'run'} history is temporarily unavailable; showing live ${ray ? 'dashboards' : 'Kubernetes workloads'} only.`}</Note> : null;
 }
 export function RunsBoard() {
-  const query = useBoard<Runs>('/api/portal/runs');
+  const historyRange = useHistoryRange('24h');
+  const query = useBoard<Runs>(historyRange.path('/api/portal/runs'));
   return <><div className="page-head"><div><PageTitle title="Tau Workloads">Tau-managed training and inference workloads.</PageTitle></div>
     <button className="btn-primary" disabled title="Submission from the portal is coming soon — the portal is read-only today.">+ Submit new</button></div>
     <WorkspaceGPUWorkloads/>
     <section aria-labelledby="run-history"><h2 id="run-history">Runs and history</h2>
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="24h"/>
     <BoardResult query={query} label="Jobs board" hint={kubeHint}>{snap => {
       const runs = snap.runs || [];
       const groups = [
@@ -68,9 +71,9 @@ export function RunsBoard() {
         <HistoryDiagnostic state={snap.historyState} diagnostic={snap.historyDiagnostic}/>
         {!runs.length ? <Empty>No Tau-managed workloads in {snap.namespace ? 'namespace ' + snap.namespace : 'any namespace'}. Submit one with tau run submit.</Empty>
           : <>{groups.filter(g => g.rows.length).map(g => <section key={g.name}><div className="section-head"><span className={'dot ' + g.dot}/>{g.name}<span className="count">({g.rows.length})</span></div>
-            {g.name === 'Recent' ? <Table headers={['Name', 'Kind', 'Result', 'Experiment', '#Age']} rows={g.rows.map(r => [<RunName run={r} namespace={snap.namespace}/>, <Status value={r.kind} tone="kind"/>, <Status value={r.status} tone={r.status === 'Failed' ? 'fail' : 'done'}/>, <TrackingLink run={r}/>, text(r.age)])}/>
-              : <div className="joblist">{g.rows.map((r, i) => <div className="jobcard" key={r.namespace + '/' + r.name + i}><div className="top"><span className="name"><RunName run={r} namespace={snap.namespace}/></span><Status value={r.kind} tone="kind"/><Status value={r.status} tone={g.tone}/></div>
-                <div className="meta"><span>age {text(r.age)}</span><span>Experiment: </span><TrackingLink run={r}/></div></div>)}</div>}
+            {g.name === 'Recent' ? <Table headers={['Name', 'Kind', 'Result', 'Experiment', '#Age']} rows={g.rows.map(r => [<RunName run={r} namespace={snap.namespace} historyRange={historyRange.params}/>, <Status value={r.kind} tone="kind"/>, <Status value={r.status} tone={r.status === 'Failed' ? 'fail' : 'done'}/>, <TrackingLink run={r} historyRange={historyRange.params}/>, text(r.age)])}/>
+              : <div className="joblist">{g.rows.map((r, i) => <div className="jobcard" key={r.namespace + '/' + r.name + i}><div className="top"><span className="name"><RunName run={r} namespace={snap.namespace} historyRange={historyRange.params}/></span><Status value={r.kind} tone="kind"/><Status value={r.status} tone={g.tone}/></div>
+                <div className="meta"><span>age {text(r.age)}</span><span>Experiment: </span><TrackingLink run={r} historyRange={historyRange.params}/></div></div>)}</div>}
           </section>)}<Note>Progress, ETA, and training metrics will be available in a future update.</Note></>}
       </>;
     }}</BoardResult></section></>;
@@ -182,21 +185,25 @@ function JobOverview({ snap }: { snap: JobDetail }) {
         ])}/></>}</SourceResult></>;
 }
 export function RayBoard() {
-  const query = useBoard<Ray>('/api/portal/ray');
+  const historyRange = useHistoryRange('24h');
+  const query = useBoard<Ray>(historyRange.path('/api/portal/ray'));
   return <><PageTitle title="Ray">Per-cluster Ray dashboards discovered from &lt;cluster&gt;-head-svc Services, via /api/portal/ray. The dashboard is proxied live by the portal and is only available while the RayCluster is running; finished RayJobs remain visible under RayJob history.</PageTitle>
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="24h"/>
     <BoardResult query={query} label="Ray board" hint={kubeHint}>{snap => <><Note>clusters: {snap.total ?? 0}</Note>
       {!snap.clusters?.length ? <Empty>No Ray clusters found. Either no RayClusters are running, or the portal has no Kubernetes access.</Empty>
         : <Table headers={['Cluster', 'Namespace', 'Service', 'Type', 'Dashboard']} rows={snap.clusters.map(c => [text(c.name), text(c.namespace), text(c.service), text(c.type),
           c.proxyPath ? (c.available ? <ScopedLink to={c.proxyPath} external className="back">open ↗</ScopedLink> : <span className="back disabled-link" title="Ray dashboard unreachable: head pod not Ready">open ↗</span>) : <span className="warn">—</span>])}/>}
       <h2>RayJob history</h2><Note>history: {snap.historyState || 'live-only'}</Note><HistoryDiagnostic state={snap.historyState} diagnostic={snap.historyDiagnostic} ray/>
       {!snap.history?.length ? <Empty>{snap.historyState === 'available' ? 'No durable RayJob records in this scope yet.' : 'Durable RayJob history is not configured for this portal; only live dashboards are shown.'}</Empty>
-        : <Table headers={['Name', 'Namespace', 'Status', 'Age', 'Run ID']} rows={snap.history.map(r => [r.resourceUid && r.name ? <ScopedLink to={'/portal/ray/history/' + encodeURIComponent(r.resourceUid)}>{r.name}</ScopedLink> : text(r.name), r.namespace || snap.namespace || '—', <Status value={r.status}/>, text(r.age), text(r.runId)])}/>}
+        : <Table headers={['Name', 'Namespace', 'Status', 'Age', 'Run ID']} rows={snap.history.map(r => [r.resourceUid && r.name ? <ScopedLink to={historyRangeURL('/portal/ray/history/' + encodeURIComponent(r.resourceUid), historyRange.params)}>{r.name}</ScopedLink> : text(r.name), r.namespace || snap.namespace || '—', <Status value={r.status}/>, text(r.age), text(r.runId)])}/>}
     </>}</BoardResult></>;
 }
 export function RayHistoryBoard() {
   const { resourceUID = '' } = useParams();
-  const query = useBoard<RayHistory>('/api/portal/ray/history/' + encodeURIComponent(resourceUID), !!resourceUID);
-  return <><ScopedLink to="/portal/ray" className="back">← Ray</ScopedLink><PageTitle title="RayJob history">Durable lifecycle from ADX. This page does not read Kubernetes, so it remains available after RayCluster cleanup.</PageTitle>
+  const historyRange = useHistoryRange('24h');
+  const query = useBoard<RayHistory>(historyRange.path('/api/portal/ray/history/' + encodeURIComponent(resourceUID)), !!resourceUID);
+  return <><ScopedLink to={historyRangeURL('/portal/ray', historyRange.params)} className="back">← Ray</ScopedLink><PageTitle title="RayJob history">Durable lifecycle from ADX. This page does not read Kubernetes, so it remains available after RayCluster cleanup.</PageTitle>
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="24h"/>
     <BoardResult query={query} label="Durable RayJob history">{snap => {
       const last = snap.events?.at(-1);
       return !last ? <Empty>No durable lifecycle observations found.</Empty> : <><h2>Durable run metadata</h2><KV rows={[

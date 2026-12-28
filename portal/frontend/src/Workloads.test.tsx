@@ -2,12 +2,12 @@
 // Licensed under the MIT License.
 
 import { QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, createPortalQueryClient } from './data';
-import { JobDetailBoard } from './Workloads';
+import { JobDetailBoard, RayHistoryBoard, RunsBoard } from './Workloads';
 import type { JobDetail, WorkspaceScope } from './types';
 
 const scope: WorkspaceScope = {
@@ -52,6 +52,51 @@ function renderDetail(payload: JobDetail, initialEntry = '/portal/workloads/uid-
   </MemoryRouter></QueryClientProvider>);
 }
 
+function renderRuns(initialEntry: string) {
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    const body = url.includes('/api/portal/runs')
+      ? { total: 1, historyState: 'available', runs: [{
+        name: 'finished-job', namespace: 'team-a', kind: 'Job', status: 'Succeeded', age: '1h',
+        runId: 'run-1', experimentPath: '/stellar?target=run-1', experimentTracking: 'available',
+      }] }
+      : {
+        summary: { workloads: 0, pods: 0, readyPods: 0, pendingPods: 0, boundPods: 0,
+          requestedFullGpus: 0, pendingFullGpus: 0, boundFullGpus: 0, countUnknownPods: 0 },
+        workloads: [], sources: [], partial: false, truncated: false,
+      };
+    return Promise.resolve(new Response(JSON.stringify(body), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }));
+  }));
+  const client = createPortalQueryClient();
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
+    <WorkspaceProvider scope={scope} managed><LocationProbe/><Routes>
+      <Route path="/portal/runs" element={<RunsBoard/>}/>
+    </Routes></WorkspaceProvider>
+  </MemoryRouter></QueryClientProvider>);
+  return requests;
+}
+
+function renderRayHistory(initialEntry: string) {
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    requests.push(String(input));
+    return Promise.resolve(new Response(JSON.stringify({
+      events: [{ observedAt: '2026-09-16T10:00:00Z', state: 'Running', runId: 'ray-run' }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+  }));
+  const client = createPortalQueryClient();
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
+    <WorkspaceProvider scope={scope} managed><LocationProbe/><Routes>
+      <Route path="/portal/ray/history/:resourceUID" element={<RayHistoryBoard/>}/>
+    </Routes></WorkspaceProvider>
+  </MemoryRouter></QueryClientProvider>);
+  return requests;
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -71,6 +116,49 @@ describe('Workload detail lifecycle', () => {
     expect((await screen.findAllByText(expected, { exact: false })).length).toBeGreaterThan(0);
     expect(screen.getByLabelText('Workload lifecycle')).toHaveTextContent(`Admission ${payload.stages.admission}`);
     expect(screen.getByLabelText('Workload lifecycle')).toHaveTextContent(`Application ${payload.stages.application}`);
+  });
+
+  describe('Historical workload range', () => {
+    it('filters Jobs history, resets pagination, and carries the range into Stellar links', async () => {
+      const requests = renderRuns('/portal/runs?workspace=flex&window=24h&cursor=stale');
+      const user = userEvent.setup();
+
+      expect(await screen.findByRole('link', { name: 'open ↗' })).toBeVisible();
+      expect(requests.find(url => url.includes('/api/portal/runs'))).toContain('window=24h');
+
+      await user.selectOptions(screen.getByLabelText('History window'), 'custom');
+      await user.type(screen.getByLabelText('Start time'), '2026-09-16T10:00');
+      await user.type(screen.getByLabelText('End time'), '2026-09-16T11:00');
+      await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+
+      const start = encodeURIComponent(new Date('2026-09-16T10:00').toISOString());
+      const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
+      await waitFor(() => expect(requests.some(url => url.includes('/api/portal/runs') &&
+        url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+      expect(screen.getByTestId('location').textContent).not.toContain('cursor=');
+      expect(screen.getByRole('link', { name: 'open ↗' }).getAttribute('href')).toContain(`start=${start}`);
+      expect(screen.getByRole('link', { name: 'open ↗' }).getAttribute('href')).toContain(`end=${end}`);
+    });
+
+    it('filters the durable Ray timeline and preserves its range on the back link', async () => {
+      const requests = renderRayHistory('/portal/ray/history/uid-1?workspace=flex&window=24h&cursor=stale');
+      const user = userEvent.setup();
+
+      await screen.findByText('ray-run');
+      expect(requests[0]).toContain('window=24h');
+      expect(screen.getByRole('link', { name: '← Ray' }).getAttribute('href')).toContain('window=24h');
+      expect(screen.getByRole('link', { name: '← Ray' }).getAttribute('href')).not.toContain('cursor=');
+
+      await user.selectOptions(screen.getByLabelText('History window'), 'custom');
+      await user.type(screen.getByLabelText('Start time'), '2026-09-16T10:00');
+      await user.type(screen.getByLabelText('End time'), '2026-09-16T11:00');
+      await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+
+      const start = encodeURIComponent(new Date('2026-09-16T10:00').toISOString());
+      const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
+      await waitFor(() => expect(requests.some(url => url.includes('/api/portal/ray/history/uid-1') &&
+        url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+    });
   });
 
   it('shows temperature and power consumption gauges with absolute readings', async () => {

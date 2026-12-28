@@ -139,6 +139,20 @@ The native UI uses only the narrow canonical reads:
 
 List reads use bounded limits and opaque query-bound cursors. Responses carry
 freshness, provenance, availability, partial-result warnings, and typed errors.
+Use `window` for a relative duration or `start` and `end` for an absolute
+half-open RFC3339 interval, up to 30 days. Keep the same range when following
+`next_cursor`; relative windows are anchored to the first page until a new
+search starts. Exact run and metric reads are independent of the list range.
+Unscoped Kusto experiment discovery also honors the configured discovery
+limit. For a preset or an absolute range, the limit applies to the length
+of the selected interval, not its age.
+
+The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
+to 30 days or both `start` and `end` aligned to whole UTC hours. It returns
+HTTP 400 for an invalid window instead of substituting the default; values
+longer than 30 days are no longer accepted. Omitting the range still uses the
+default seven-day window.
+
 Canonical v2 reads are typed-only and fail closed. Experiment and run discovery
 call `TauExpSeriesCatalogRows()` and `TauExpRunCatalogRows()`; bounded series
 reads call `TauExpMetricEventRows()`. ADX and Function failures remain visible

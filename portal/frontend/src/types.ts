@@ -116,7 +116,7 @@ export interface CostCoverage {
   observedSamples: number; gpuHoursSamples: number; costSamples: number; utilizationSamples: number;
 }
 export interface Cost extends Scoped {
-  window: string; totalGPUHours: number; totalEstimatedCostUSD: number;
+  window: string; start?: string; end?: string; totalGPUHours: number; totalEstimatedCostUSD: number;
   costAvailable: boolean; gpuHoursAvailable: boolean; costCoverage: CostCoverage; idleAvailable: boolean;
   idleCoverage: { observedGPUs: number; measuredGPUs: number; eligibleGPUs: number; observedSamples: number; validSamples: number };
   workspaces: {

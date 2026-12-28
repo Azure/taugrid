@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { boardScopeKey, fetchJSON, scopedURL, useWorkspace } from '../data';
 import { stellarURL } from './api';
+import { historyRangeURL } from '../HistoryRangeControl';
 import {
   decodeExperimentPage, decodeMetricCatalog, decodeMetricSeries, decodeRunDetail, decodeRunPage,
 } from './contracts';
@@ -23,10 +24,11 @@ function useStellarQuery<T>(path: string, decode: (value: unknown) => T, enabled
   });
 }
 
-export function useExperimentsQuery(input: { q: string; project: string; cursor: string }) {
-  return useStellarQuery(stellarURL('experiments/search', {
+export function useExperimentsQuery(input: { q: string; project: string; cursor: string; range: URLSearchParams }) {
+  const path = stellarURL('experiments/search', {
     q: input.q || undefined, project: input.project || undefined, limit: 50, cursor: input.cursor || undefined,
-  }), decodeExperimentPage);
+  });
+  return useStellarQuery(historyRangeURL(path, input.range, { resetCursor: false }), decodeExperimentPage);
 }
 
 export function useLegacyExperimentResolverQuery(experimentID: string, project: string) {
@@ -73,16 +75,19 @@ const lifecycleFilters = new Map([
   ['incomplete', 'incomplete'],
 ]);
 
-export function useRunsQuery(experiment: string, input: { project: string; filter: string; cursor: string }) {
+export function useRunsQuery(experiment: string, input: {
+  project: string; filter: string; cursor: string; range: URLSearchParams;
+}) {
   const normalizedFilter = input.filter.trim().toLowerCase();
   const lifecycle = lifecycleFilters.get(normalizedFilter);
-  return useStellarQuery(stellarURL(`experiments/${segment(experiment)}/runs`, {
+  const path = stellarURL(`experiments/${segment(experiment)}/runs`, {
     project: input.project || undefined,
     q: lifecycle ? undefined : input.filter || undefined,
     lifecycle,
     limit: 100,
     cursor: input.cursor || undefined,
-  }), decodeRunPage, !!experiment);
+  });
+  return useStellarQuery(historyRangeURL(path, input.range, { resetCursor: false }), decodeRunPage, !!experiment);
 }
 
 export function useRunDetailQuery(experiment: string, runID: string, project: string) {

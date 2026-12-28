@@ -67,6 +67,66 @@ afterEach(() => {
 });
 
 describe('typed experiment dashboard', () => {
+  it('reports conflicting bookmarked ranges and recovers when a preset is applied', async () => {
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const query = new URL(String(input), 'https://portal.example').searchParams;
+      requests.push(query);
+      if (query.has('start')) {
+        return Promise.resolve(json({ error: { code: 'INVALID_ARGUMENT', message: 'start must be specified exactly once' } }, 400));
+      }
+      return Promise.resolve(json({
+        metadata: metadata(), experiments: [experiment('exp-one', 'vision', 'One')],
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?window=168h&start=&start=bad&cursor=stale');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('start must be specified exactly once');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].getAll('start')).toEqual(['', 'bad']);
+    expect(requests[0].get('window')).toBe('168h');
+    expect(requests[0].get('cursor')).toBe('stale');
+
+    await user.selectOptions(screen.getByLabelText('History window'), '168h');
+    await user.click(screen.getByRole('button', {name: 'Apply time range'}));
+    expect(await screen.findByRole('button', {name: /One/})).toBeVisible();
+    expect(requests[1].has('start')).toBe(false);
+    expect(requests[1].has('cursor')).toBe(false);
+  });
+
+  it('applies an absolute range to experiment and run searches and clears stale cursors', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes('/experiments/exp-one/runs')) return Promise.resolve(json({
+        metadata: metadata(), target: 'exp-one', runs: [run('run-1', 'vision')],
+      }));
+      return Promise.resolve(json({
+        metadata: metadata(), experiments: [experiment('exp-one', 'vision', 'One')],
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?q=one&cursor=stale&window=168h');
+
+    await screen.findByRole('button', { name: /One/ });
+    await user.selectOptions(screen.getByLabelText('History window'), 'custom');
+    await user.type(screen.getByLabelText('Start time'), '2026-09-16T10:00');
+    await user.type(screen.getByLabelText('End time'), '2026-09-16T11:00');
+    await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+
+    const start = encodeURIComponent(new Date('2026-09-16T10:00').toISOString());
+    const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
+    await waitFor(() => expect(requests.some(url => url.includes('/experiments/search') &&
+      url.includes(`start=${start}`) && url.includes(`end=${end}`) && !url.includes('cursor='))).toBe(true));
+    expect(screen.getByLabelText('location').textContent).not.toContain('cursor=');
+
+    await user.click(await screen.findByRole('button', { name: /One/ }));
+    await waitFor(() => expect(requests.some(url => url.includes('/experiments/exp-one/runs') &&
+      url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+  });
+
   it('navigates through the canonical endpoints within a five-request budget', async () => {
     const requests: string[] = [];
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
