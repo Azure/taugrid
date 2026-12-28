@@ -281,6 +281,13 @@ func capacityClusterProfileClient(t *testing.T, shared bool) (dynamic.Interface,
 func TestCapacityJobPolicyGuards(t *testing.T) {
 	originalClient := newClusterProfileClient
 	t.Cleanup(func() { newClusterProfileClient = originalClient })
+	managedManifest := writeFinetuneManifest(t, `
+schema_version: 1
+name: cap-workflow
+compute: { gpus: 1, workers: 1 }
+runtime:
+  pip: [torch]
+`)
 	for _, tt := range []struct {
 		name   string
 		shared bool
@@ -328,7 +335,7 @@ func TestCapacityJobPolicyGuards(t *testing.T) {
 			o.profileName = "requested"
 		}, want: "requested"},
 		{name: "Ray requires profile", change: func(o *unresolvedRunOptions, _ *unstructured.Unstructured) { o.engine = runconfig.EngineRayJob }, want: "no ready workload profile"},
-		{name: "managed workflow requires profile", change: func(o *unresolvedRunOptions, _ *unstructured.Unstructured) { o.file = "workflow.yaml" }, want: "no ready workload profile"},
+		{name: "managed workflow requires profile", change: func(o *unresolvedRunOptions, _ *unstructured.Unstructured) { o.file = managedManifest }, want: "no ready workload profile"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client, cluster := capacityClusterProfileClient(t, tt.shared)
@@ -820,6 +827,279 @@ func TestRunSelectionUsesExplicitGPUCountToDisambiguate(t *testing.T) {
 	}
 }
 
+func TestRunSelectionUsesWorkerCountToDisambiguate(t *testing.T) {
+	xl := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, 11)
+	xl.Name = "azure.research.large-memory.xl"
+	xl.Applicability.Namespaces = []string{"research"}
+	xl.Applicability.Teams = []string{"research"}
+	xl.Applicability.Lanes = []string{"large-memory"}
+	xl.Placement = profile.PlacementSameHost
+	xl.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	twoNode := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, 11)
+	twoNode.Name = "azure.research.large-memory.2node"
+	twoNode.Applicability.Namespaces = []string{"research"}
+	twoNode.Applicability.Teams = []string{"research"}
+	twoNode.Applicability.Lanes = []string{"large-memory"}
+	twoNode.Placement = profile.PlacementSameNetworkDomain
+	twoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	snapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{twoNode, xl})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := profile.NewSnapshotProvider(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseOptions := func() unresolvedRunOptions {
+		options := defaultRunDispatchOptions()
+		options.namespace = "research"
+		options.team = "research"
+		options.lane = "large-memory"
+		return options
+	}
+
+	t.Run("direct job defaults to single-node profile when execution.nodes is omitted", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile: %v", err)
+		}
+		if got.profileName != xl.Name || got.nodes != 1 {
+			t.Fatalf("selected = %q (nodes=%d), want %q (nodes=1)", got.profileName, got.nodes, xl.Name)
+		}
+	})
+
+	t.Run("torchrun direct job omitting execution.nodes still selects sole multi-node profile", func(t *testing.T) {
+		onlyTwoNodeSnapshot, err := profile.NewProfileSetSnapshot(11, []profile.ResolvedWorkloadProfile{twoNode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		onlyTwoNodeProvider, err := profile.NewSnapshotProvider(onlyTwoNodeSnapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		options.launcher = "torchrun"
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		got, err := selectRunWorkloadProfile(context.Background(), options, onlyTwoNodeProvider)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile(sole 2-node): %v", err)
+		}
+		if got.profileName != twoNode.Name || got.nodes != 2 {
+			t.Fatalf("selected = %q (nodes=%d), want %q (nodes=2)", got.profileName, got.nodes, twoNode.Name)
+		}
+	})
+
+	t.Run("direct job without torchrun keeps deferred single-node profile eligible when two-node profile is ready", func(t *testing.T) {
+		xlDeferred := hotVolumeCapacityDeferredProfile(xl, 11)
+		deferredProvider := clusterProfileProviderWithConditions(t, 11, twoNode, xlDeferred)
+
+		for _, tc := range []struct {
+			name   string
+			mutate func(*unresolvedRunOptions)
+		}{
+			{name: "without torchrun", mutate: func(*unresolvedRunOptions) {}},
+			{name: "torchrun with metrics offload", mutate: func(o *unresolvedRunOptions) {
+				o.launcher = "torchrun"
+				o.metricsOffloadEnabled = true
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				options := baseOptions()
+				options.engine = runconfig.EngineJob
+				gpus := 8
+				options.jobGPUs = &gpus
+				options.jobGPUsExplicit = true
+				options.deferHotVolumeCapacity = true
+				tc.mutate(&options)
+				got, err := selectRunWorkloadProfile(context.Background(), options, deferredProvider)
+				if err != nil {
+					t.Fatalf("selectRunWorkloadProfile: %v", err)
+				}
+				if got.profileName != xl.Name || got.nodes != 1 || !hotVolumeCapacityDeferred(got) {
+					t.Fatalf("selected = %q (nodes=%d, deferred=%t), want %q (nodes=1, deferred=true)", got.profileName, got.nodes, hotVolumeCapacityDeferred(got), xl.Name)
+				}
+			})
+		}
+
+		onlyTwoNodeProvider := clusterProfileProviderWithConditions(t, 11, twoNode)
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, onlyTwoNodeProvider)
+		if err == nil || !strings.Contains(err.Error(), "workerCount=1") || !strings.Contains(err.Error(), twoNode.Name) {
+			t.Fatalf("non-torchrun sole 2-node error = %v", err)
+		}
+	})
+
+	t.Run("direct job disambiguates by explicit execution.nodes", func(t *testing.T) {
+		for _, tc := range []struct {
+			nodes int
+			want  string
+		}{
+			{nodes: 1, want: xl.Name},
+			{nodes: 2, want: twoNode.Name},
+		} {
+			options := baseOptions()
+			options.engine = runconfig.EngineJob
+			gpus := 8
+			options.jobGPUs = &gpus
+			options.jobGPUsExplicit = true
+			options.nodes = tc.nodes
+			options.nodesExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select with nodes=%d: %v", tc.nodes, err)
+			}
+			if got.profileName != tc.want || got.nodes != tc.nodes {
+				t.Fatalf("select with nodes=%d = %q (nodes=%d), want %q", tc.nodes, got.profileName, got.nodes, tc.want)
+			}
+		}
+	})
+
+	t.Run("direct job reports worker count mismatch for unmatched execution.nodes", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.nodes = 4
+		options.nodesExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err == nil ||
+			!strings.Contains(err.Error(), "workerCount=4") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.2node (workerCount=2)") ||
+			!strings.Contains(err.Error(), "azure.research.large-memory.xl (workerCount=1)") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("explicit named profile preserves cardinality conflict error", func(t *testing.T) {
+		options := baseOptions()
+		options.engine = runconfig.EngineJob
+		options.profileName = twoNode.Name
+		options.profileNameExplicit = true
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.nodes = 1
+		options.nodesExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, provider)
+		if err == nil || !strings.Contains(err.Error(), "execution.nodes=1 conflicts with authoritative workload profile") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+
+	t.Run("direct rayjob disambiguates by explicit compute.workers", func(t *testing.T) {
+		for _, tc := range []struct {
+			workers int
+			want    string
+		}{
+			{workers: 1, want: xl.Name},
+			{workers: 2, want: twoNode.Name},
+		} {
+			options := baseOptions()
+			options.engine = runconfig.EngineRayJob
+			options.gpusPerWorker = 8
+			options.gpusPerWorkerExplicit = true
+			options.workers = tc.workers
+			options.workersExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select rayjob with workers=%d: %v", tc.workers, err)
+			}
+			if got.profileName != tc.want || got.workers != tc.workers {
+				t.Fatalf("select rayjob with workers=%d = %q (workers=%d), want %q", tc.workers, got.profileName, got.workers, tc.want)
+			}
+		}
+
+		ambiguous := baseOptions()
+		ambiguous.engine = runconfig.EngineRayJob
+		ambiguous.gpusPerWorker = 8
+		ambiguous.gpusPerWorkerExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), ambiguous, provider)
+		if err == nil || !strings.Contains(err.Error(), "multiple ready workload profiles") {
+			t.Fatalf("rayjob without explicit workers error = %v", err)
+		}
+	})
+
+	t.Run("managed workflow disambiguates by manifest effective GPU and worker counts", func(t *testing.T) {
+		for _, tc := range []struct {
+			workers int
+			want    string
+		}{
+			{workers: 1, want: xl.Name},
+			{workers: 2, want: twoNode.Name},
+		} {
+			manifestPath := writeFinetuneManifest(t, fmt.Sprintf(`
+schema_version: 1
+name: wf-%d
+compute: { gpus: 8, workers: %d }
+runtime:
+  pip: [torch]
+`, tc.workers, tc.workers))
+			options := baseOptions()
+			options.file = manifestPath
+			options.workers = tc.workers
+			options.workersExplicit = true
+			got, err := selectRunWorkloadProfile(context.Background(), options, provider)
+			if err != nil {
+				t.Fatalf("select managed workflow with workers=%d: %v", tc.workers, err)
+			}
+			if got.profileName != tc.want || got.workers != tc.workers || got.gpusPerWorker != 8 {
+				t.Fatalf("select managed workflow with workers=%d = %q (workers=%d, gpus=%d), want %q", tc.workers, got.profileName, got.workers, got.gpusPerWorker, tc.want)
+			}
+		}
+
+		// Wrapper specifies compute.workers=1 while only the manifest specifies gpus=8.
+		// Must not select a 1-worker/4-GPU profile over a 2-worker/8-GPU profile.
+		fourGPU := xl
+		fourGPU.Name = "azure.research.large-memory.4gpu"
+		fourGPU.GPUsPerWorker = 4
+		incompatibleProvider := clusterProfileProviderWithConditions(t, 11, fourGPU, twoNode)
+		wrapperManifest := writeFinetuneManifest(t, `
+schema_version: 1
+name: wf-wrapper-8gpu
+compute: { gpus: 8 }
+runtime:
+  pip: [torch]
+`)
+		options := baseOptions()
+		options.file = wrapperManifest
+		options.workers = 1
+		options.workersExplicit = true
+		_, err := selectRunWorkloadProfile(context.Background(), options, incompatibleProvider)
+		if err == nil ||
+			!strings.Contains(err.Error(), "gpusPerWorker=8, workerCount=1") ||
+			!strings.Contains(err.Error(), fourGPU.Name) ||
+			!strings.Contains(err.Error(), twoNode.Name) {
+			t.Fatalf("wrapper manifest mismatch error = %v", err)
+		}
+
+		// Named profile with incompatible GPU count is rejected before submission/deletion.
+		options.profileName = fourGPU.Name
+		options.profileNameExplicit = true
+		_, err = selectRunWorkloadProfile(context.Background(), options, incompatibleProvider)
+		if err == nil || !strings.Contains(err.Error(), `compute.gpus=8 conflicts with authoritative workload profile`) {
+			t.Fatalf("named profile manifest mismatch error = %v", err)
+		}
+	})
+}
+
 func TestRunSelectionAuthorizesReadyProfileForCustomWorkspaceNamespace(t *testing.T) {
 	resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, 11)
 	resolved.Name = "azure.research.training.l"
@@ -1088,6 +1368,8 @@ func TestProfileRefreshDistinguishesConfigAssertionsFromPriorRevisionValues(t *t
 	changed.Mode = profile.ModeElastic
 	changed.DefaultLocalQueue = "next-queue"
 	changed.LocalQueues[0].Name = "next-queue"
+	changed.LocalQueues[0].ClusterQueue = "next-cq"
+	changed.ClusterQueues = []string{"next-cq"}
 	refreshed, err := selectRunWorkloadProfile(
 		context.Background(),
 		first,
@@ -1097,7 +1379,9 @@ func TestProfileRefreshDistinguishesConfigAssertionsFromPriorRevisionValues(t *t
 		t.Fatalf("refresh treated prior profile values as explicit config: %v", err)
 	}
 	if refreshed.queue != "next-queue" || refreshed.mode != profile.ModeElastic ||
-		refreshed.jobGPUs == nil || *refreshed.jobGPUs != 2 {
+		refreshed.jobGPUs == nil || *refreshed.jobGPUs != 2 ||
+		refreshed.selectedWorkloadProfile == nil ||
+		refreshed.selectedWorkloadProfile.ClusterQueue != "next-cq" {
 		t.Fatalf("refreshed profile values = %#v", refreshed.runPlacement)
 	}
 
@@ -1421,5 +1705,360 @@ func TestAwaitHotVolumeCapacity(t *testing.T) {
 		}, unresolvedRunOptions{}, time.Minute, time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "does not authorize team") {
 		t.Fatalf("resolution error = %v", err)
+	}
+}
+
+func TestAwaitHotVolumeCapacityKeepsPreflightProfileSelected(t *testing.T) {
+	const generation int64 = 11
+	newPair := func() (profile.ResolvedWorkloadProfile, profile.ResolvedWorkloadProfile) {
+		return testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	}
+
+	baseInput := func() unresolvedRunOptions {
+		options := defaultRunDispatchOptions()
+		options.engine = runconfig.EngineJob
+		options.launcher = "torchrun"
+		options.script = "train.py"
+		options.namespace = "research"
+		options.team = "research"
+		options.lane = "large-memory"
+		gpus := 8
+		options.jobGPUs = &gpus
+		options.jobGPUsExplicit = true
+		options.deferHotVolumeCapacity = true
+		return options
+	}
+
+	t.Run("preflight single-worker profile stays selected when two-worker profile becomes ready first", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		seq := twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)
+
+		input := baseInput()
+		preflightProvider := clusterProfileProviderWithConditions(t, generation, seq[0]...)
+		preflight, err := selectRunWorkloadProfile(context.Background(), input, preflightProvider)
+		if err != nil {
+			t.Fatalf("preflight selectRunWorkloadProfile: %v", err)
+		}
+		if preflight.profileName != xlReady.Name || !hotVolumeCapacityDeferred(preflight) {
+			t.Fatalf("preflight = %q (deferred=%t), want %q (deferred=true)", preflight.profileName, hotVolumeCapacityDeferred(preflight), xlReady.Name)
+		}
+
+		resolve, polls := sequentialProfileResolver(t, generation, seq[1:]...)
+		var out bytes.Buffer
+		got, err := awaitHotVolumeCapacity(
+			context.Background(),
+			&out,
+			resolve,
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("awaitHotVolumeCapacity: %v", err)
+		}
+		if *polls != 2 {
+			t.Fatalf("polls = %d, want 2", *polls)
+		}
+		if got.profileName != xlReady.Name || got.nodes != 1 || hotVolumeCapacityDeferred(got) {
+			t.Fatalf("resolved = %q (nodes=%d, deferred=%t), want %q (nodes=1, deferred=false)", got.profileName, got.nodes, hotVolumeCapacityDeferred(got), xlReady.Name)
+		}
+		if got.pinnedProfileName != "" {
+			t.Fatalf("pinnedProfileName = %q, want empty after capacity wait", got.pinnedProfileName)
+		}
+	})
+
+	t.Run("unpinned await pins first deferred selection for subsequent polls", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		resolve, polls := sequentialProfileResolver(t, generation, twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)...)
+		got, err := awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			resolve,
+			baseInput(),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err != nil {
+			t.Fatalf("awaitHotVolumeCapacity: %v", err)
+		}
+		if *polls != 3 || got.profileName != xlReady.Name || got.nodes != 1 {
+			t.Fatalf("got = %q (nodes=%d, polls=%d), want %q (nodes=1, polls=3)", got.profileName, got.nodes, *polls, xlReady.Name)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately when authorization is revoked", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		xlUnauthorized := xlDeferred
+		xlUnauthorized.Applicability.Teams = []string{"other-team"}
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlUnauthorized))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "does not authorize team") {
+			t.Fatalf("error = %v, want authorization error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately on non-capacity NotReady condition", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		xlBroken := xlDeferred
+		xlBroken.Conditions = append([]metav1.Condition(nil), xlDeferred.Conditions...)
+		xlBroken.Conditions[2].Reason = "HotVolumeMisconfigured"
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlBroken))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "condition Ready is False") {
+			t.Fatalf("error = %v, want readiness error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+
+	t.Run("omitting the pin allows ready two-worker profile to win for torchrun", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		seq := twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)
+
+		got, err := selectRunWorkloadProfile(
+			context.Background(),
+			baseInput(),
+			clusterProfileProviderWithConditions(t, generation, seq[1]...),
+		)
+		if err != nil {
+			t.Fatalf("selectRunWorkloadProfile: %v", err)
+		}
+		if got.profileName != twoNodeReady.Name || got.nodes != 2 || hotVolumeCapacityDeferred(got) {
+			t.Fatalf("unpinned = %q (nodes=%d, deferred=%t), want %q (nodes=2, deferred=false)",
+				got.profileName, got.nodes, hotVolumeCapacityDeferred(got), twoNodeReady.Name)
+		}
+	})
+
+	t.Run("pinned preflight profile fails immediately if removed while waiting", func(t *testing.T) {
+		xlReady, twoNodeReady := newPair()
+		xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+		twoNodeDeferred := hotVolumeCapacityDeferredProfile(twoNodeReady, generation)
+
+		input := baseInput()
+		preflight, err := selectRunWorkloadProfile(
+			context.Background(),
+			input,
+			clusterProfileProviderWithConditions(t, generation, twoNodeDeferred, xlDeferred),
+		)
+		if err != nil {
+			t.Fatalf("preflight: %v", err)
+		}
+
+		polls := 0
+		_, err = awaitHotVolumeCapacity(
+			context.Background(),
+			io.Discard,
+			func(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+				polls++
+				return selectRunWorkloadProfile(ctx, o, clusterProfileProviderWithConditions(t, generation, twoNodeReady))
+			},
+			pinDeferredWorkloadProfile(input, preflight),
+			time.Minute,
+			time.Millisecond,
+		)
+		if err == nil || !strings.Contains(err.Error(), "is unavailable") {
+			t.Fatalf("error = %v, want unavailable error", err)
+		}
+		if polls != 1 {
+			t.Fatalf("polls = %d, want 1", polls)
+		}
+	})
+}
+
+func TestClusterProfileClientFixtureCountsReadyConditions(t *testing.T) {
+	const generation int64 = 11
+	readyA := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	readyA.Name = "profile-a"
+	readyB := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	readyB.Name = "profile-b"
+	deferredA := hotVolumeCapacityDeferredProfile(readyA, generation)
+	deferredB := hotVolumeCapacityDeferredProfile(readyB, generation)
+
+	for _, tc := range []struct {
+		name              string
+		profiles          []profile.ResolvedWorkloadProfile
+		wantReady         int64
+		wantDrifted       int64
+		wantAggregateCond string
+	}{
+		{
+			name:              "both deferred",
+			profiles:          []profile.ResolvedWorkloadProfile{deferredA, deferredB},
+			wantReady:         0,
+			wantDrifted:       2,
+			wantAggregateCond: string(metav1.ConditionFalse),
+		},
+		{
+			name:              "one ready one deferred",
+			profiles:          []profile.ResolvedWorkloadProfile{readyA, deferredB},
+			wantReady:         1,
+			wantDrifted:       1,
+			wantAggregateCond: string(metav1.ConditionFalse),
+		},
+		{
+			name:              "both ready",
+			profiles:          []profile.ResolvedWorkloadProfile{readyA, readyB},
+			wantReady:         2,
+			wantDrifted:       0,
+			wantAggregateCond: string(metav1.ConditionTrue),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := clusterProfileClientForProfiles(t, generation, false, tc.profiles...)
+			cluster, err := client.Resource(profile.TauClusterGVR).Get(context.Background(), profile.TauClusterName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotObserved, _, _ := unstructured.NestedInt64(cluster.Object, "status", "workloadProfiles", "observed")
+			gotReady, _, _ := unstructured.NestedInt64(cluster.Object, "status", "workloadProfiles", "ready")
+			gotDrifted, _, _ := unstructured.NestedInt64(cluster.Object, "status", "workloadProfiles", "drifted")
+			if gotObserved != int64(len(tc.profiles)) || gotReady != tc.wantReady || gotDrifted != tc.wantDrifted {
+				t.Fatalf("status observed=%d ready=%d drifted=%d, want observed=%d ready=%d drifted=%d",
+					gotObserved, gotReady, gotDrifted, len(tc.profiles), tc.wantReady, tc.wantDrifted)
+			}
+			conds, _, _ := unstructured.NestedSlice(cluster.Object, "status", "conditions")
+			if len(conds) != 1 || conds[0].(map[string]any)["status"] != tc.wantAggregateCond {
+				t.Fatalf("aggregate conditions = %#v, want status %q", conds, tc.wantAggregateCond)
+			}
+		})
+	}
+}
+
+func TestRunSelectionAutoQueueWorkspaceBinding(t *testing.T) {
+	const generation int64 = 11
+	managedCQ := managedWorkspaceClusterQueueName("sample")
+	for _, tc := range []struct {
+		name               string
+		workspaceNamespace string
+		workspaceQueue     string
+		selectedNamespace  string
+		profileQueue       string
+		wantClusterQueue   string
+	}{
+		{
+			name:               "matching namespace and LocalQueue keeps managed workspace ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "jobqueue",
+			selectedNamespace:  "alpha",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   managedCQ,
+		},
+		{
+			name:               "different LocalQueue uses profile ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "workspace-default",
+			selectedNamespace:  "alpha",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   "gpu-cq",
+		},
+		{
+			name:               "different namespace uses profile ClusterQueue",
+			workspaceNamespace: "alpha",
+			workspaceQueue:     "jobqueue",
+			selectedNamespace:  "beta",
+			profileQueue:       "jobqueue",
+			wantClusterQueue:   "gpu-cq",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 1, 1, generation)
+			resolved.Name = "azure.research.training.l"
+			resolved.Applicability.Namespaces = []string{tc.selectedNamespace}
+			resolved.DefaultLocalQueue = tc.profileQueue
+			resolved.LocalQueues = []profile.ResolvedLocalQueue{{
+				Namespace: tc.selectedNamespace, Name: tc.profileQueue, ClusterQueue: "gpu-cq",
+			}}
+			resolved.ClusterQueues = []string{"gpu-cq"}
+
+			workspace := readyWorkspace()
+			workspace.Metadata.Name = "sample"
+			workspace.Spec.Target.Namespace = tc.workspaceNamespace
+			workspace.Status.Target.ResolvedNamespace = tc.workspaceNamespace
+			workspace.Status.Queue.LocalQueue = tc.workspaceQueue
+			workspace.Status.Queue.ClusterQueue = managedCQ
+
+			options := defaultRunDispatchOptions()
+			options.engine = runconfig.EngineJob
+			options.profileName = resolved.Name
+			options.profileNameExplicit = true
+			options.team = "research"
+			options.lane = "training"
+			options.queue = "auto"
+			options.explicitPolicyFields = map[string]bool{"queue": true, "profile": true}
+			options, err := applyWorkspaceDefaults(options, workspace, "train")
+			if err != nil {
+				t.Fatalf("applyWorkspaceDefaults: %v", err)
+			}
+			options.namespace = tc.selectedNamespace
+
+			selected, err := selectRunWorkloadProfile(
+				context.Background(),
+				options,
+				testRunProviderForResolved(t, generation, resolved),
+			)
+			if err != nil {
+				t.Fatalf("selectRunWorkloadProfile: %v", err)
+			}
+			if selected.queue != tc.profileQueue ||
+				selected.selectedWorkloadProfile == nil ||
+				selected.selectedWorkloadProfile.ClusterQueue != tc.wantClusterQueue {
+				t.Fatalf("selected queue=%q cq=%q, want %q/%q",
+					selected.queue,
+					selected.selectedWorkloadProfile.ClusterQueue,
+					tc.profileQueue,
+					tc.wantClusterQueue,
+				)
+			}
+		})
 	}
 }

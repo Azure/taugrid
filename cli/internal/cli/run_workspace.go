@@ -119,6 +119,8 @@ func applyWorkspaceDefaultsWithConnection(
 	o.experiment.Workspace = placement.Workspace
 	o.workspace = placement.Workspace
 	o.workspaceResultScope = w.Spec.Defaults.OutputRoot
+	o.workspaceNamespace = placement.Namespace
+	o.workspaceLocalQueue = placement.LocalQueue
 	o.workspaceClusterQueue = placement.ClusterQueue
 	if w.Spec.TeamRef != nil {
 		o.workspaceTeam = strings.TrimSpace(w.Spec.TeamRef.Name)

@@ -1612,6 +1612,7 @@ policy:
 	command := newResumeTestCommand(
 		func(*cobra.Command) runConnectionEnsurer { return ensurer },
 		resumeCommandHooks{
+			capacityPollInterval: time.Millisecond,
 			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
 				snapshot := failedJobSnapshot(name)
 				snapshot.Events = []status.Event{{Reason: "Evicted"}}
@@ -1662,5 +1663,279 @@ policy:
 	want := "profile(deferred=true) validate delete profile(deferred=true) profile(deferred=false) execute"
 	if got := strings.Join(calls, " "); got != want {
 		t.Fatalf("resume calls = %q, want %q", got, want)
+	}
+}
+
+func TestResumeKeepsPreflightSingleWorkerProfileDuringHotVolumeCapacityWait(t *testing.T) {
+	const generation int64 = 11
+	root := multiProjectRunRoutingRepo(t)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	writeRunRoutingFile(t, filepath.Join(root, "alpha", "resume.py"), "print('resume')\n")
+	config := filepath.Join(root, "alpha", "experiments", "resume-hot-implicit.yaml")
+	writeRunRoutingFile(t, config, `name: resume-job
+engine: job
+entrypoint: ../resume.py
+compute:
+  gpus: 8
+execution:
+  launcher: torchrun
+runtime:
+  image: busybox:1.36
+policy:
+  workspace: sample
+  team: research
+  lane: large-memory
+`)
+	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+		Workspace:   "sample",
+		ContextName: "catalog-context",
+		Namespace:   "catalog-namespace",
+	}}
+	currentWorkspace := readyWorkspace()
+	currentWorkspace.Spec.Queue = "jobqueue"
+	currentWorkspace.Spec.Target.Namespace = "catalog-namespace"
+	currentWorkspace.Spec.Defaults.OutputRoot = "/data/workspaces/sample"
+	currentWorkspace.Status.Target.ResolvedNamespace = "catalog-namespace"
+	currentWorkspace.Status.Queue.LocalQueue = "tau-ws-sample"
+	currentWorkspace.Status.Queue.ClusterQueue = "legacy-cq"
+
+	xlReady, twoNodeReady := testSingleAndTwoNodeLargeMemoryProfiles(generation, "catalog-namespace", "legacy-cq")
+	resolveProfile, profileCalls := sequentialProfileResolver(
+		t,
+		generation,
+		twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady)...,
+	)
+
+	var submittedProfile string
+	var submittedNodes int
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return ensurer },
+		resumeCommandHooks{
+			capacityPollInterval: time.Millisecond,
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+				return currentWorkspace, nil
+			},
+			resolveProfile: resolveProfile,
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil || job.Options.selectedWorkloadProfile == nil {
+					t.Fatalf("missing resolved job profile: %#v", target)
+				}
+				submittedProfile = job.Options.profileName
+				submittedNodes = job.Options.nodes
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "resume-job", "--project", "alpha", "--config", config})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if *profileCalls != 3 {
+		t.Fatalf("profileCalls = %d, want 3", *profileCalls)
+	}
+	if submittedProfile != xlReady.Name || submittedNodes != 1 {
+		t.Fatalf("submitted = %q (nodes=%d), want %q (nodes=1)", submittedProfile, submittedNodes, xlReady.Name)
+	}
+}
+
+func TestResumeDefersSingleWorkerProfileWhenTwoNodeIsReadyWithoutTorchrun(t *testing.T) {
+	const generation int64 = 11
+	root := multiProjectRunRoutingRepo(t)
+	withRunRoutingCWD(t, root)
+	configureRunRoutingProfile(t)
+	writeRunRoutingFile(t, filepath.Join(root, "alpha", "resume.sh"), "#!/bin/sh\necho resume\n")
+	config := filepath.Join(root, "alpha", "experiments", "resume-hot-ready-2node.yaml")
+	writeRunRoutingFile(t, config, `name: resume-job
+engine: job
+entrypoint: ../resume.sh
+compute:
+  gpus: 8
+runtime:
+  image: busybox:1.36
+policy:
+  workspace: sample
+  team: research
+  lane: large-memory
+`)
+	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+		Workspace:   "sample",
+		ContextName: "catalog-context",
+		Namespace:   "catalog-namespace",
+	}}
+	currentWorkspace := readyWorkspace()
+	currentWorkspace.Spec.Queue = "jobqueue"
+	currentWorkspace.Spec.Target.Namespace = "catalog-namespace"
+	currentWorkspace.Spec.Defaults.OutputRoot = "/data/workspaces/sample"
+	currentWorkspace.Status.Target.ResolvedNamespace = "catalog-namespace"
+	currentWorkspace.Status.Queue.LocalQueue = "tau-ws-sample"
+	currentWorkspace.Status.Queue.ClusterQueue = "legacy-cq"
+
+	xlReady, twoNodeReady := testSingleAndTwoNodeLargeMemoryProfiles(generation, "catalog-namespace", "legacy-cq")
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+	resolveProfile, profileCalls := sequentialProfileResolver(
+		t,
+		generation,
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlDeferred},
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlDeferred},
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlReady},
+	)
+
+	deleteCalls := 0
+	var submittedProfile string
+	var submittedNodes int
+	command := newResumeTestCommand(
+		func(*cobra.Command) runConnectionEnsurer { return ensurer },
+		resumeCommandHooks{
+			capacityPollInterval: time.Millisecond,
+			fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+				snapshot := failedJobSnapshot(name)
+				snapshot.Events = []status.Event{{Reason: "Evicted"}}
+				return snapshot, nil
+			},
+			fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+				return currentWorkspace, nil
+			},
+			resolveProfile: resolveProfile,
+			validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+				return nil
+			},
+			deleteOld: func(context.Context, string, string, string, io.Writer) error {
+				deleteCalls++
+				return nil
+			},
+			executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+				job := resolvedJobRequestForTest(target)
+				if job == nil || job.Options.selectedWorkloadProfile == nil {
+					t.Fatalf("missing resolved job profile: %#v", target)
+				}
+				submittedProfile = job.Options.profileName
+				submittedNodes = job.Options.nodes
+				return nil
+			},
+		},
+	)
+	command.SetArgs([]string{"resume", "resume-job", "--project", "alpha", "--config", config})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if *profileCalls != 3 || deleteCalls != 1 {
+		t.Fatalf("profileCalls=%d deleteCalls=%d, want 3/1", *profileCalls, deleteCalls)
+	}
+	if submittedProfile != xlReady.Name || submittedNodes != 1 {
+		t.Fatalf("submitted = %q (nodes=%d), want %q (nodes=1)", submittedProfile, submittedNodes, xlReady.Name)
+	}
+}
+
+func TestResumeAutoQueueKeepsVerifiedWorkspaceClusterQueueWhenRouteMatches(t *testing.T) {
+	const generation int64 = 11
+	for _, tc := range []struct {
+		name             string
+		profileQueue     string
+		wantClusterQueue string
+	}{
+		{
+			name:             "matching workspace namespace and LocalQueue keeps managed workspace binding",
+			profileQueue:     "jobqueue",
+			wantClusterQueue: managedWorkspaceClusterQueueName("sample"),
+		},
+		{
+			name:             "different LocalQueue uses profile catalog binding",
+			profileQueue:     "alt-jobqueue",
+			wantClusterQueue: "catalog-cq",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := multiProjectRunRoutingRepo(t)
+			withRunRoutingCWD(t, root)
+			configureRunRoutingProfile(t)
+			writeRunRoutingFile(t, filepath.Join(root, "alpha", "resume.py"), "print('resume')\n")
+			config := filepath.Join(root, "alpha", "experiments", "resume-auto-queue.yaml")
+			writeRunRoutingFile(t, config, `name: resume-job
+engine: job
+entrypoint: ../resume.py
+compute:
+  gpus: 8
+runtime:
+  image: busybox:1.36
+policy:
+  workspace: sample
+  queue: auto
+  team: research
+  lane: large-memory
+`)
+			ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
+				Workspace:   "sample",
+				ContextName: "catalog-context",
+				Namespace:   "catalog-namespace",
+			}}
+			currentWorkspace := readyWorkspace()
+			currentWorkspace.Spec.Queue = "jobqueue"
+			currentWorkspace.Spec.Target.Namespace = "catalog-namespace"
+			currentWorkspace.Spec.Defaults.OutputRoot = "/data/workspaces/sample"
+			currentWorkspace.Status.Target.ResolvedNamespace = "catalog-namespace"
+			currentWorkspace.Status.Queue.LocalQueue = "jobqueue"
+			currentWorkspace.Status.Queue.ClusterQueue = managedWorkspaceClusterQueueName("sample")
+
+			xlReady, _ := testSingleAndTwoNodeLargeMemoryProfiles(generation, "catalog-namespace", "catalog-cq")
+			xlReady.DefaultLocalQueue = tc.profileQueue
+			xlReady.LocalQueues = []profile.ResolvedLocalQueue{{
+				Namespace: "catalog-namespace", Name: tc.profileQueue, ClusterQueue: "catalog-cq",
+			}}
+
+			var submittedQueue, submittedClusterQueue string
+			command := newResumeTestCommand(
+				func(*cobra.Command) runConnectionEnsurer { return ensurer },
+				resumeCommandHooks{
+					capacityPollInterval: time.Millisecond,
+					fetchStatus: func(_ context.Context, _, _, name string) (status.Snapshot, error) {
+						snapshot := failedJobSnapshot(name)
+						snapshot.Events = []status.Event{{Reason: "Evicted"}}
+						return snapshot, nil
+					},
+					fetchWorkspace: func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error) {
+						return currentWorkspace, nil
+					},
+					resolveProfile: func(ctx context.Context, options unresolvedRunOptions) (unresolvedRunOptions, error) {
+						return selectRunWorkloadProfile(ctx, options, clusterProfileProviderWithConditions(t, generation, xlReady))
+					},
+					validateTarget: func(*cobra.Command, resolvedRunTarget, string, runExperimentMetadata) error {
+						return nil
+					},
+					deleteOld: func(context.Context, string, string, string, io.Writer) error {
+						return nil
+					},
+					executeTarget: func(_ *cobra.Command, target resolvedRunTarget, _ string, _ runExperimentMetadata) error {
+						job := resolvedJobRequestForTest(target)
+						if job == nil || job.Options.selectedWorkloadProfile == nil {
+							t.Fatalf("missing resolved job profile: %#v", target)
+						}
+						submittedQueue = job.Options.queue
+						submittedClusterQueue = job.Options.selectedWorkloadProfile.ClusterQueue
+						return nil
+					},
+				},
+			)
+			command.SetArgs([]string{"resume", "resume-job", "--project", "alpha", "--config", config})
+			if err := command.Execute(); err != nil {
+				t.Fatalf("resume: %v", err)
+			}
+			if submittedQueue != tc.profileQueue || submittedClusterQueue != tc.wantClusterQueue {
+				t.Fatalf("submitted queue=%q clusterQueue=%q, want %q/%q",
+					submittedQueue, submittedClusterQueue, tc.profileQueue, tc.wantClusterQueue)
+			}
+		})
 	}
 }

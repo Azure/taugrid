@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Azure/taugrid/cli/internal/resume"
+	profile "github.com/Azure/taugrid/core/resourceprofile"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -808,5 +810,511 @@ func TestAppendRetryEnvDedup(t *testing.T) {
 	}
 	if attemptCount != 1 {
 		t.Errorf("expected exactly 1 TAU_RETRY_ATTEMPT, got %d in %v", attemptCount, got)
+	}
+}
+
+func TestRetryResubmitKeepsPreflightProfileDuringCapacityWaitAndResetsForNextAttempt(t *testing.T) {
+	const generation int64 = 11
+	xlReady, twoNodeReady := testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	replacementReady := xlReady
+	replacementReady.Name = "azure.research.large-memory.xl-v2"
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.launcher = "torchrun"
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	gpus := 8
+	initialDispatch.jobGPUs = &gpus
+	initialDispatch.jobGPUsExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+
+	steps := append(
+		twoNodeBecomesReadyFirstSequence(generation, xlReady, twoNodeReady),
+		[]profile.ResolvedWorkloadProfile{replacementReady},
+	)
+	resolveProfile, calls := sequentialProfileResolver(t, generation, steps...)
+	state := &retryResubmitState{
+		opts:           opts,
+		w:              io.Discard,
+		waitTimeout:    time.Minute,
+		pollInterval:   time.Millisecond,
+		resolveProfile: resolveProfile,
+	}
+
+	if err := state.prepare(context.Background(), 1, "Preempted"); err != nil {
+		t.Fatalf("attempt 1 prepare: %v", err)
+	}
+	if !state.deferred {
+		t.Fatal("attempt 1 expected deferred hot-volume capacity")
+	}
+	if err := state.awaitCapacity(context.Background()); err != nil {
+		t.Fatalf("attempt 1 awaitCapacity: %v", err)
+	}
+	job := resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.profileName != xlReady.Name || job.Options.nodes != 1 {
+		t.Fatalf("attempt 1 target = %#v, want profile %q (nodes=1)", job, xlReady.Name)
+	}
+	if *calls != 3 {
+		t.Fatalf("attempt 1 calls = %d, want 3", *calls)
+	}
+
+	if err := state.prepare(context.Background(), 2, "Preempted"); err != nil {
+		t.Fatalf("attempt 2 prepare: %v", err)
+	}
+	if state.deferred {
+		t.Fatal("attempt 2 expected ready replacement profile")
+	}
+	job = resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.profileName != replacementReady.Name || job.Options.nodes != 1 {
+		t.Fatalf("attempt 2 target = %#v, want fresh implicit profile %q", job, replacementReady.Name)
+	}
+}
+
+func TestRetryResubmitDefersSingleWorkerProfileWhenTwoNodeIsReadyWithoutTorchrun(t *testing.T) {
+	const generation int64 = 11
+	xlReady, twoNodeReady := testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	xlDeferred := hotVolumeCapacityDeferredProfile(xlReady, generation)
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	gpus := 8
+	initialDispatch.jobGPUs = &gpus
+	initialDispatch.jobGPUsExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+
+	resolveProfile, calls := sequentialProfileResolver(
+		t,
+		generation,
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlDeferred},
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlDeferred},
+		[]profile.ResolvedWorkloadProfile{twoNodeReady, xlReady},
+	)
+	state := &retryResubmitState{
+		opts:           opts,
+		w:              io.Discard,
+		waitTimeout:    time.Minute,
+		pollInterval:   time.Millisecond,
+		resolveProfile: resolveProfile,
+	}
+
+	if err := state.prepare(context.Background(), 1, "Preempted"); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if !state.deferred {
+		t.Fatal("expected deferred single-node profile when two-node profile is ready without torchrun")
+	}
+	if err := state.awaitCapacity(context.Background()); err != nil {
+		t.Fatalf("awaitCapacity: %v", err)
+	}
+	job := resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.profileName != xlReady.Name || job.Options.nodes != 1 {
+		t.Fatalf("retry target = %#v, want profile %q (nodes=1)", job, xlReady.Name)
+	}
+	if *calls != 3 {
+		t.Fatalf("calls = %d, want 3", *calls)
+	}
+}
+
+func TestRetryResubmitRecomputesClusterQueueWhenSwitchingProfiles(t *testing.T) {
+	const generation int64 = 11
+	twoNodeReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 2, generation)
+	twoNodeReady.Name = "azure.research.large-memory.2node"
+	twoNodeReady.Applicability.Namespaces = []string{"research"}
+	twoNodeReady.Applicability.Teams = []string{"research"}
+	twoNodeReady.Applicability.Lanes = []string{"large-memory"}
+	twoNodeReady.Placement = profile.PlacementSameNetworkDomain
+	twoNodeReady.DefaultLocalQueue = "queue-2node"
+	twoNodeReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "queue-2node", ClusterQueue: "cq-2node",
+	}}
+	twoNodeReady.ClusterQueues = []string{"cq-2node"}
+
+	xlReady := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xlReady.Name = "azure.research.large-memory.xl"
+	xlReady.Applicability.Namespaces = []string{"research"}
+	xlReady.Applicability.Teams = []string{"research"}
+	xlReady.Applicability.Lanes = []string{"large-memory"}
+	xlReady.Placement = profile.PlacementSameHost
+	xlReady.DefaultLocalQueue = "queue-1node"
+	xlReady.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "queue-1node", ClusterQueue: "cq-1node",
+	}}
+	xlReady.ClusterQueues = []string{"cq-1node"}
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.launcher = "torchrun"
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	gpus := 8
+	initialDispatch.jobGPUs = &gpus
+	initialDispatch.jobGPUsExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNodeReady),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+	if initialDispatch.queue != "queue-2node" || initialDispatch.selectedWorkloadProfile.ClusterQueue != "cq-2node" {
+		t.Fatalf("initial queue=%q cq=%q, want queue-2node/cq-2node", initialDispatch.queue, initialDispatch.selectedWorkloadProfile.ClusterQueue)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
+		},
+	}
+	if err := state.prepare(context.Background(), 1, "Preempted"); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	job := resolvedJobRequestForTest(state.target)
+	if job == nil || job.Options.selectedWorkloadProfile == nil {
+		t.Fatalf("missing resolved job target: %#v", state.target)
+	}
+	if job.Options.profileName != xlReady.Name ||
+		job.Options.nodes != 1 ||
+		job.Options.queue != "queue-1node" ||
+		job.Options.selectedWorkloadProfile.ClusterQueue != "cq-1node" {
+		t.Fatalf("switched retry target = profile=%q nodes=%d queue=%q cq=%q, want %q/1/queue-1node/cq-1node",
+			job.Options.profileName,
+			job.Options.nodes,
+			job.Options.queue,
+			job.Options.selectedWorkloadProfile.ClusterQueue,
+			xlReady.Name,
+		)
+	}
+
+	// Verified managed workspace ClusterQueue continues to govern the binding on retry.
+	wsTwoNode := twoNodeReady
+	wsTwoNode.DefaultLocalQueue = "jobqueue"
+	wsTwoNode.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "cq-2node",
+	}}
+	wsXL := xlReady
+	wsXL.DefaultLocalQueue = "jobqueue"
+	wsXL.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "cq-1node",
+	}}
+	wsDispatch := defaultRunDispatchOptions()
+	wsDispatch.engine = runconfig.EngineJob
+	wsDispatch.launcher = "torchrun"
+	wsDispatch.script = writeMainScript(t)
+	wsDispatch.image = "busybox:1.36"
+	wsDispatch.namespace = "research"
+	wsDispatch.team = "research"
+	wsDispatch.lane = "large-memory"
+	wsDispatch.workspace = "sample"
+	wsDispatch.queue = "jobqueue"
+	wsDispatch.workspaceQueueResolved = true
+	wsDispatch.workspaceClusterQueue = managedWorkspaceClusterQueueName("sample")
+	wsDispatch.jobGPUs = &gpus
+	wsDispatch.jobGPUsExplicit = true
+	wsDispatch, err = selectRunWorkloadProfile(
+		context.Background(),
+		wsDispatch,
+		clusterProfileProviderWithConditions(t, generation, wsTwoNode),
+	)
+	if err != nil {
+		t.Fatalf("workspace initial selectRunWorkloadProfile: %v", err)
+	}
+	wsOpts := baseRetryOpts()
+	wsOpts.namespace = "research"
+	wsOpts.dispatch = wsDispatch
+	wsState := &retryResubmitState{
+		opts:         wsOpts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, wsTwoNode, wsXL))
+		},
+	}
+	if err := wsState.prepare(context.Background(), 1, "Preempted"); err != nil {
+		t.Fatalf("workspace prepare: %v", err)
+	}
+	wsJob := resolvedJobRequestForTest(wsState.target)
+	wantManagedCQ := managedWorkspaceClusterQueueName("sample")
+	if wsJob == nil || wsJob.Options.selectedWorkloadProfile == nil ||
+		wsJob.Options.profileName != wsXL.Name ||
+		wsJob.Options.selectedWorkloadProfile.ClusterQueue != wantManagedCQ {
+		t.Fatalf("workspace retry target = %#v, want profile %q with managed ClusterQueue %q", wsJob, wsXL.Name, wantManagedCQ)
+	}
+}
+
+func TestRetryLoopRejectsIncompatibleWorkflowFileReplacementBeforeDeletion(t *testing.T) {
+	const generation int64 = 11
+	manifestPath := writeFinetuneManifest(t, `
+schema_version: 1
+name: retry-wf
+compute: { gpus: 8 }
+runtime:
+  pip: [torch]
+`)
+	mainScript := writeMainScript(t)
+
+	xl8 := testRunResolvedProfile(profile.ExecutionTargetSingleCluster, 8, 1, generation)
+	xl8.Name = "azure.research.large-memory.xl"
+	xl8.Applicability.Namespaces = []string{"research"}
+	xl8.Applicability.Teams = []string{"research"}
+	xl8.Applicability.Lanes = []string{"large-memory"}
+	xl8.Placement = profile.PlacementSameHost
+	xl8.LocalQueues = []profile.ResolvedLocalQueue{{
+		Namespace: "research", Name: "jobqueue", ClusterQueue: "gpu-cq",
+	}}
+	small4 := xl8
+	small4.Name = "azure.research.large-memory.4gpu"
+	small4.GPUsPerWorker = 4
+	twoNode8 := xl8
+	twoNode8.Name = "azure.research.large-memory.2node"
+	twoNode8.WorkerCount = 2
+	twoNode8.Placement = profile.PlacementSameNetworkDomain
+
+	// Wrapper specifies only compute.workers=1 while manifest specifies compute.gpus=8.
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.file = manifestPath
+	initialDispatch.mainScript = mainScript
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	initialDispatch.workers = 1
+	initialDispatch.workersExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, xl8),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, small4, twoNode8))
+		},
+	}
+
+	deleteCalls := 0
+	var buf bytes.Buffer
+	err = retryLoopWithHooks(&buf, opts, retryHooks{
+		waitForTerminal: func() (status.Snapshot, terminalState, error) {
+			return preemptedSnapshot(), terminalFailed, nil
+		},
+		prepareResubmit: func(attempt int, reason string) error {
+			return state.prepare(context.Background(), attempt, reason)
+		},
+		deleteWorkload: func() error {
+			deleteCalls++
+			return nil
+		},
+		sleep: func(time.Duration) error { return nil },
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "before deleting failed workload") ||
+		!strings.Contains(err.Error(), "gpusPerWorker=8, workerCount=1") {
+		t.Fatalf("retry error = %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("failed workload was deleted despite incompatible replacement (%d calls)", deleteCalls)
+	}
+}
+
+func TestRetryLoopRejectsHotSizeExceedingSwitchedProfileMaxSizeBeforeDeletion(t *testing.T) {
+	const generation int64 = 11
+	xlReady, twoNodeReady := testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	twoNodeReady.HotVolume = &profile.HotVolume{
+		StorageClassName: "tau-hot",
+		DefaultSize:      "1Ti",
+		MaxSize:          "4Ti",
+	}
+	xlReady.HotVolume = &profile.HotVolume{
+		StorageClassName: "tau-hot",
+		DefaultSize:      "1Ti",
+		MaxSize:          "2Ti",
+	}
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.launcher = "torchrun"
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	initialDispatch.hotSize = "3Ti"
+	gpus := 8
+	initialDispatch.jobGPUs = &gpus
+	initialDispatch.jobGPUsExplicit = true
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNodeReady),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+	if err := validateRunDispatchOptions(initialDispatch); err != nil {
+		t.Fatalf("initial validateRunDispatchOptions: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, twoNodeReady, xlReady))
+		},
+	}
+
+	deleteCalls := 0
+	var buf bytes.Buffer
+	err = retryLoopWithHooks(&buf, opts, retryHooks{
+		waitForTerminal: func() (status.Snapshot, terminalState, error) {
+			return preemptedSnapshot(), terminalFailed, nil
+		},
+		prepareResubmit: func(attempt int, reason string) error {
+			return state.prepare(context.Background(), attempt, reason)
+		},
+		deleteWorkload: func() error {
+			deleteCalls++
+			return nil
+		},
+		sleep: func(time.Duration) error { return nil },
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "before deleting failed workload") ||
+		!strings.Contains(err.Error(), "exceeds the profile's hotVolume.maxSize 2Ti") {
+		t.Fatalf("retry error = %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("failed workload was deleted despite hot_size exceeding switched profile maxSize (%d calls)", deleteCalls)
+	}
+}
+
+func TestRetryLoopRejectsProcessesPerNodeExceedingSwitchedProfileGPUsBeforeDeletion(t *testing.T) {
+	const generation int64 = 11
+	oneNode4, twoNode8 := testSingleAndTwoNodeLargeMemoryProfiles(generation, "research", "gpu-cq")
+	oneNode4.Name = "azure.research.large-memory.4gpu"
+	oneNode4.GPUsPerWorker = 4
+
+	initialDispatch := defaultRunDispatchOptions()
+	initialDispatch.engine = runconfig.EngineJob
+	initialDispatch.launcher = "torchrun"
+	initialDispatch.processesPerNode = 8
+	initialDispatch.script = writeMainScript(t)
+	initialDispatch.image = "busybox:1.36"
+	initialDispatch.namespace = "research"
+	initialDispatch.team = "research"
+	initialDispatch.lane = "large-memory"
+	initialDispatch, err := selectRunWorkloadProfile(
+		context.Background(),
+		initialDispatch,
+		clusterProfileProviderWithConditions(t, generation, twoNode8),
+	)
+	if err != nil {
+		t.Fatalf("initial selectRunWorkloadProfile: %v", err)
+	}
+	initialRender := initialDispatch
+	initialRender.dryRun = "client"
+	initialTarget, err := resolveRunTarget(initialRender, "test-job")
+	if err != nil {
+		t.Fatalf("initial resolveRunTarget: %v", err)
+	}
+	if err := initialTarget.execute(context.Background(), io.Discard, io.Discard, "tau run"); err != nil {
+		t.Fatalf("initial client render: %v", err)
+	}
+
+	opts := baseRetryOpts()
+	opts.namespace = "research"
+	opts.dispatch = initialDispatch
+	state := &retryResubmitState{
+		opts:         opts,
+		w:            io.Discard,
+		waitTimeout:  time.Minute,
+		pollInterval: time.Millisecond,
+		resolveProfile: func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
+			return selectRunWorkloadProfile(ctx, dispatch, clusterProfileProviderWithConditions(t, generation, twoNode8, oneNode4))
+		},
+	}
+
+	deleteCalls := 0
+	var buf bytes.Buffer
+	err = retryLoopWithHooks(&buf, opts, retryHooks{
+		waitForTerminal: func() (status.Snapshot, terminalState, error) {
+			return preemptedSnapshot(), terminalFailed, nil
+		},
+		prepareResubmit: func(attempt int, reason string) error {
+			return state.prepare(context.Background(), attempt, reason)
+		},
+		deleteWorkload: func() error {
+			deleteCalls++
+			return nil
+		},
+		sleep: func(time.Duration) error { return nil },
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "before deleting failed workload") ||
+		!strings.Contains(err.Error(), "validating replacement workload") ||
+		!strings.Contains(err.Error(), "processes_per_node (8) exceeds profile GPU count (4)") {
+		t.Fatalf("retry error = %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("failed workload was deleted despite processes_per_node exceeding switched profile GPUs (%d calls)", deleteCalls)
+	}
+	if state.target != nil {
+		t.Fatalf("expected state.target to remain nil after failed preflight, got %#v", state.target)
 	}
 }
