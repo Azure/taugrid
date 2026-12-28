@@ -166,16 +166,18 @@ func TestDashboardShapedAndAliasRoutesAdvertiseDeprecation(t *testing.T) {
 }
 
 type stubV2CatalogSource struct {
-	experimentCalls int
-	experiments     []expstore.ExperimentSummary
-	experimentErr   error
-	runs            runSearchResponse
-	runErr          error
-	lastRunOpts     expstore.RunSearchOptions
+	experimentCalls    int
+	experiments        []expstore.ExperimentSummary
+	experimentErr      error
+	lastExperimentOpts expstore.ExperimentSearchOptions
+	runs               runSearchResponse
+	runErr             error
+	lastRunOpts        expstore.RunSearchOptions
 }
 
 func (s *stubV2CatalogSource) searchExperiments(_ context.Context, source string, opts expstore.ExperimentSearchOptions) (v2ExperimentCatalogResult, error) {
 	s.experimentCalls++
+	s.lastExperimentOpts = opts
 	if s.experimentErr != nil {
 		return v2ExperimentCatalogResult{}, s.experimentErr
 	}
@@ -305,6 +307,156 @@ func TestV2ExperimentSearchPaginatesWithValidatedOpaqueCursor(t *testing.T) {
 	server.Handler().ServeHTTP(tampered, httptest.NewRequest(http.MethodGet, path+"x", nil))
 	if tampered.Code != http.StatusBadRequest {
 		t.Fatalf("tampered cursor status = %d, body=%s", tampered.Code, tampered.Body.String())
+	}
+}
+
+func TestV2CursorsBindAbsoluteRangesAndPreserveNoRangeCompatibility(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v2/stellar/experiments/search"
+	runPath := "/api/v2/stellar/experiments/experiment-alpha/runs"
+	absolute := "?start=2026-09-18T10:00:00Z&end=2026-09-18T11:00:00Z"
+	other := "?start=2026-09-18T11:00:00Z&end=2026-09-18T12:00:00Z"
+	for _, path := range []string{base, runPath} {
+		t.Run(path, func(t *testing.T) {
+			first := httptest.NewRequest(http.MethodGet, path+absolute, nil)
+			otherRequest := httptest.NewRequest(http.MethodGet, path+other, nil)
+			none := httptest.NewRequest(http.MethodGet, path, nil)
+			since := httptest.NewRequest(http.MethodGet, path+"?since=1d", nil)
+			var hashes []string
+			for _, request := range []*http.Request{first, otherRequest, none, since} {
+				if path == base {
+					opts, err := experimentSearchOptionsFromRequest(request, DefaultWorkspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hashes = append(hashes, v2ExperimentFilterHash("local", DefaultWorkspace, opts))
+				} else {
+					opts, err := runSearchOptionsFromRequest(request, DefaultWorkspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hashes = append(hashes, v2RunFilterHash("local", DefaultWorkspace, opts))
+				}
+			}
+			for i := 1; i < len(hashes); i++ {
+				if hashes[0] == hashes[i] {
+					t.Fatalf("absolute range shared cursor identity with request %d: %s", i, hashes[0])
+				}
+			}
+			token, err := server.encodeV2Cursor(v2CursorPayload{
+				Version: 2, FilterHash: hashes[0], SortAt: "2026-09-18T12:00:00Z", ItemID: "item",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := server.decodeV2Cursor(token, hashes[0]); err != nil {
+				t.Fatalf("same range cursor rejected: %v", err)
+			}
+			if _, err := server.decodeV2Cursor(token, hashes[1]); err == nil {
+				t.Fatal("a cursor was reused across different absolute ranges")
+			}
+			emptyToken, err := server.encodeV2Cursor(v2CursorPayload{
+				Version: 2, FilterHash: hashes[2], SortAt: "2026-09-18T12:00:00Z", ItemID: "item",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := server.decodeV2Cursor(emptyToken, hashes[2]); err != nil {
+				t.Fatalf("no-range cursor rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestV2RangeCursorMismatchReturnsInvalidCursor(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{
+		experiments: []expstore.ExperimentSummary{
+			{ExperimentRecord: expstore.ExperimentRecord{ExperimentID: "a", UpdatedAt: "2026-09-18T12:00:00Z"}},
+			{ExperimentRecord: expstore.ExperimentRecord{ExperimentID: "b", UpdatedAt: "2026-09-18T11:00:00Z"}},
+		},
+		runs: runSearchResponse{
+			RunSearchResult: expstore.RunSearchResult{Total: 2},
+			Runs: []sourcedRun{
+				{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{RunID: "a", ExperimentID: "experiment-alpha", CreatedAt: "2026-09-18T12:00:00Z"}}, Source: "local"},
+				{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{RunID: "b", ExperimentID: "experiment-alpha", CreatedAt: "2026-09-18T11:00:00Z"}}, Source: "local"},
+			},
+		},
+	}
+	server.v2Catalog = catalog
+	for _, path := range []string{"/api/v2/stellar/experiments/search", "/api/v2/stellar/experiments/experiment-alpha/runs"} {
+		t.Run(path, func(t *testing.T) {
+			request := func(query string) *httptest.ResponseRecorder {
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path+"?"+query, nil))
+				return recorder
+			}
+			bounds := "start=2026-09-18T10:00:00Z&end=2026-09-18T11:00:00Z"
+			first := request(bounds + "&limit=1")
+			var page struct {
+				NextCursor string `json:"next_cursor"`
+			}
+			if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+				t.Fatalf("initial page: %d %s", first.Code, first.Body.String())
+			}
+			same := request(bounds + "&limit=1&cursor=" + url.QueryEscape(page.NextCursor))
+			if same.Code != http.StatusOK {
+				t.Fatalf("same-range cursor: %d %s", same.Code, same.Body.String())
+			}
+			for _, changed := range []string{
+				"start=2026-09-18T11:00:00Z&end=2026-09-18T12:00:00Z",
+				"start=2026-09-18T10:00:00Z&end=2026-09-18T12:00:00Z",
+				"since=1d",
+				"",
+			} {
+				result := request(changed + "&limit=1&cursor=" + url.QueryEscape(page.NextCursor))
+				var envelope v2ErrorEnvelope
+				if result.Code != http.StatusBadRequest || json.Unmarshal(result.Body.Bytes(), &envelope) != nil || envelope.Error.Code != "INVALID_CURSOR" {
+					t.Fatalf("changed range %q: %d %s", changed, result.Code, result.Body.String())
+				}
+			}
+			t.Run("relative window", func(t *testing.T) {
+				getBounds := func() (time.Time, time.Time) {
+					if strings.HasSuffix(path, "/runs") {
+						return catalog.lastRunOpts.Start, catalog.lastRunOpts.End
+					}
+					return catalog.lastExperimentOpts.Start, catalog.lastExperimentOpts.End
+				}
+				first := request("window=168h&limit=1")
+				var page struct {
+					NextCursor string `json:"next_cursor"`
+				}
+				if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+					t.Fatalf("first window page: %d %s", first.Code, first.Body.String())
+				}
+				start, end := getBounds()
+				if end.Sub(start) != 168*time.Hour {
+					t.Fatalf("window duration = %v", end.Sub(start))
+				}
+				cursor := "&limit=1&cursor=" + url.QueryEscape(page.NextCursor)
+				next := request("window=168h0m" + cursor)
+				if next.Code != http.StatusOK {
+					t.Fatalf("next window page: %d %s", next.Code, next.Body.String())
+				}
+				nextStart, nextEnd := getBounds()
+				if !start.Equal(nextStart) || !end.Equal(nextEnd) {
+					t.Fatalf("window advanced during paging: (%v, %v) -> (%v, %v)", start, end, nextStart, nextEnd)
+				}
+				for _, changed := range []string{"window=24h", bounds, "since=1d", ""} {
+					result := request(changed + cursor)
+					var envelope v2ErrorEnvelope
+					if result.Code != http.StatusBadRequest || json.Unmarshal(result.Body.Bytes(), &envelope) != nil || envelope.Error.Code != "INVALID_CURSOR" {
+						t.Fatalf("changed window %q: %d %s", changed, result.Code, result.Body.String())
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -516,6 +668,101 @@ func TestV2CatalogFunctionsSurfaceFailure(t *testing.T) {
 	}
 	if !strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
 		t.Fatalf("function-backed discovery did not query the stable run catalog:\n%s", query)
+	}
+}
+
+func TestV2DiscoveryRangeLimitReturnsClientError(t *testing.T) {
+	calls := 0
+	server, err := NewServer(Options{
+		Source: "kusto", Workspace: "workspace-a", KustoMaxDiscoverySince: "1h",
+		KustoNativeQuery: func(context.Context, string) (string, error) {
+			calls++
+			return "[]", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"since=2h", "window=2h", "start=2026-09-18T10:00:00Z&end=2026-09-18T12:00:00Z",
+	} {
+		t.Run(query, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/experiments/search?"+query, nil))
+			var body v2ErrorEnvelope
+			if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &body) != nil ||
+				body.Error.Code != "INVALID_ARGUMENT" || body.Error.Retryable || calls != 0 {
+				t.Fatalf("expected a non-retryable error before querying ADX: %d %s (%d calls)", rec.Code, rec.Body.String(), calls)
+			}
+		})
+	}
+}
+
+func TestKustoFileSearchSeparatesExperimentRunIdentities(t *testing.T) {
+	metricsFile := filepath.Join(t.TempDir(), "shared-run.jsonl")
+	if err := os.WriteFile(metricsFile, []byte(
+		`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g","run_id":"shared","metric_name":"loss","step":10,"wall_time":"2026-09-18T12:00:00Z","value":0.25}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g","run_id":"shared","metric_name":"tau/run_status","step":10,"wall_time":"2026-09-18T12:00:01Z","value":1,"tags":"{\"tau.status.state\":\"succeeded\"}"}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-b","run_group_id":"g","run_id":"shared","metric_name":"accuracy","step":20,"wall_time":"2026-09-18T12:00:00Z","value":0.75}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a", KustoMetricsFile: metricsFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	const bounds = "?start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"
+	for _, test := range []struct{ experiment, metric string }{{"exp-a", "loss"}, {"exp-b", "accuracy"}} {
+		t.Run(test.experiment, func(t *testing.T) {
+			rec := get("/api/v2/stellar/experiments/" + test.experiment + "/runs" + bounds)
+			var page v2RunListResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
+				len(page.Runs) != 1 || page.Runs[0].RunID != "shared" ||
+				len(page.Runs[0].MetricNames) != 1 || page.Runs[0].MetricNames[0] != test.metric ||
+				(page.Runs[0].LifecycleState == "succeeded") != (test.experiment == "exp-a") {
+				t.Fatalf("unexpected scoped run list: %d %s", rec.Code, rec.Body.String())
+			}
+			detail := get("/api/v2/stellar/runs/shared?target=" + test.experiment + "&project=project-a")
+			var result v2RunDetailResponse
+			if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &result) != nil || result.Run.ExperimentID != test.experiment {
+				t.Fatalf("unexpected run detail: %d %s", detail.Code, detail.Body.String())
+			}
+		})
+	}
+	ambiguous := get("/api/v2/stellar/runs/shared?project=project-a")
+	if ambiguous.Code != http.StatusConflict || !strings.Contains(ambiguous.Body.String(), "experiment") {
+		t.Errorf("expected an experiment-specific conflict: %d %s", ambiguous.Code, ambiguous.Body.String())
+	}
+	broad := get("/api/stellar/runs" + bounds)
+	var result runSearchResponse
+	if broad.Code != http.StatusOK || json.Unmarshal(broad.Body.Bytes(), &result) != nil ||
+		len(result.Runs) != 2 || result.Runs[0].ExperimentID == result.Runs[1].ExperimentID {
+		t.Fatalf("unexpected broad run list: %d %s", broad.Code, broad.Body.String())
+	}
+	wantValues := map[string]float64{"exp-a": 0.25, "exp-b": 0.75}
+	for _, run := range result.Runs {
+		if len(run.Metrics) != 1 || run.Metrics[0].LatestValue != wantValues[run.ExperimentID] {
+			t.Fatalf("incorrect metric summary for %q: %+v", run.ExperimentID, run.Metrics)
+		}
+	}
+}
+
+func TestAutoSearchDeduplicatesOnlyTheSameExperimentRun(t *testing.T) {
+	run := func(experiment, source string) sourcedRun {
+		return sourcedRun{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{
+			Project: "project-a", ExperimentID: experiment, RunID: "shared",
+		}}, Source: source}
+	}
+	result := mergeRunSearchResults(
+		runSearchResponse{Runs: []sourcedRun{run("exp-a", "local")}},
+		runSearchResponse{Runs: []sourcedRun{run("exp-a", "kusto"), run("exp-b", "kusto")}}, 10)
+	if len(result.Runs) != 2 || result.Runs[0].Source != "local" || result.Runs[1].ExperimentID != "exp-b" {
+		t.Fatalf("lost distinct experiment or local precedence: %+v", result.Runs)
 	}
 }
 

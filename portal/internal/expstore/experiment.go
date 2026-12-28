@@ -148,6 +148,9 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 	opts.CursorAt = strings.TrimSpace(opts.CursorAt)
 	opts.CursorID = strings.TrimSpace(opts.CursorID)
 	opts.Lifecycle = normalizeLifecycle(opts.Lifecycle)
+	if err := validateSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return ExperimentSearchResult{}, err
+	}
 	if opts.Limit < 0 {
 		return ExperimentSearchResult{}, fmt.Errorf("limit must be non-negative")
 	}
@@ -283,6 +286,18 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
   WHERE re.experiment_id = e.experiment_id AND coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) >= ?
 ))`)
 		args = append(args, since, since)
+	} else if !opts.Start.IsZero() {
+		clauses = append(clauses, "("+timeRangePredicate("e.created_at")+" OR "+
+			timeRangePredicate("e.updated_at")+" OR EXISTS ("+
+			"SELECT 1 FROM workspace_run_experiments re JOIN runs r ON r.run_id = re.run_id "+
+			"WHERE re.experiment_id = e.experiment_id AND ("+
+			timeRangePredicate("r.created_at")+" OR "+timeRangePredicate("r.started_at")+" OR "+
+			timeRangePredicate("r.completed_at")+" OR EXISTS ("+
+			"SELECT 1 FROM events ev WHERE ev.run_id = r.run_id AND "+timeRangePredicate("ev.time")+") OR EXISTS ("+
+			"SELECT 1 FROM metric_files mf WHERE mf.run_id = r.run_id AND "+timeRangePredicate("mf.created_at")+"))) )")
+		for range 7 {
+			args = append(args, timeRangeArgs(opts.Start, opts.End)...)
+		}
 	}
 	where := ""
 	if len(clauses) > 0 {

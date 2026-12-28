@@ -6,9 +6,49 @@ package expkusto
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 )
+
+func TestBuildRunHistoryQuerySelectsInRangeMembershipBeforeLatestState(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildRunHistoryQuery(RunHistoryQueryOptions{Start: start, End: end, Limit: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained, afterRetained, ok := strings.Cut(query, ");\nlet eligible = retained\n")
+	if !ok || strings.Contains(retained, "| where observed_at") {
+		t.Fatalf("range must select identities without truncating retained lifecycle evidence:\n%s", query)
+	}
+	for _, want := range []string{
+		"| where observed_at >= datetime(2026-09-16T10:00:00Z) and observed_at < datetime(2026-09-16T11:00:00Z)",
+		"| distinct cluster, namespace, durable_identity;",
+		"let scoped = materialize(\nretained\n| join kind=leftsemi eligible on cluster, namespace, durable_identity",
+		"| summarize arg_max(terminal_rank, *) by cluster, namespace, durable_identity",
+	} {
+		if !strings.Contains(afterRetained, want) {
+			t.Fatalf("range history query missing %q:\n%s", want, query)
+		}
+	}
+}
+
+func TestBuildRunHistoryTimelineQueryAppliesHalfOpenRangeBeforeLimit(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildRunHistoryTimelineQuery(RunHistoryQueryOptions{
+		Start: start, End: end, Limit: 25,
+	}, "uid-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeIndex := strings.Index(query, "| where observed_at >= datetime(2026-09-16T10:00:00Z) and observed_at < datetime(2026-09-16T11:00:00Z)")
+	takeIndex := strings.Index(query, "| take 25")
+	if rangeIndex < 0 || takeIndex < 0 || rangeIndex > takeIndex {
+		t.Fatalf("timeline range must be applied before the limit:\n%s", query)
+	}
+}
 
 func TestBuildMetricsQueryScopesAndDownsamples(t *testing.T) {
 	query, err := BuildMetricsQuery(MetricsQueryOptions{
@@ -44,6 +84,49 @@ func TestBuildMetricsQueryScopesAndDownsamples(t *testing.T) {
 		if !strings.Contains(query, want) {
 			t.Fatalf("query missing %q:\n%s", want, query)
 		}
+	}
+}
+
+func TestBuildExperimentSearchQueryAppliesCustomHalfOpenRange(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for _, ingestion := range []string{"projection", "remote-write"} {
+		t.Run(ingestion, func(t *testing.T) {
+			query, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+				Start: start, End: end, Ingestion: ingestion, Limit: 25,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			timeColumn := "wall_time"
+			if ingestion == "remote-write" {
+				timeColumn = "Timestamp"
+			}
+			if !strings.Contains(query, timeColumn+" >= todatetime('2026-09-16T10:00:00Z') and "+timeColumn+" < todatetime('2026-09-16T11:00:00Z')") {
+				t.Fatalf("query missing custom half-open range:\n%s", query)
+			}
+			if strings.Contains(query, "ago(7d)") {
+				t.Fatalf("custom range was narrowed to the default lookback:\n%s", query)
+			}
+		})
+	}
+	if _, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+		Since: "1d", Start: start, End: end,
+	}); err == nil {
+		t.Fatal("expected since/custom range conflict")
+	}
+}
+
+func TestBuildMetricsQueryConvertsProjectionWallTimeForCustomRange(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildMetricsQuery(MetricsQueryOptions{Start: start, End: end, Ingestion: "projection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const predicate = "| where todatetime(wall_time) >= todatetime('2026-09-16T10:00:00Z') and todatetime(wall_time) < todatetime('2026-09-16T11:00:00Z')"
+	if !strings.Contains(query, predicate) {
+		t.Fatalf("projection raw wall_time must be converted before range comparison:\n%s", query)
 	}
 }
 

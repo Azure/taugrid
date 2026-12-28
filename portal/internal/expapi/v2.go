@@ -150,6 +150,7 @@ type v2CursorPayload struct {
 	SortAt     string `json:"t"`
 	Project    string `json:"p"`
 	ItemID     string `json:"i"`
+	WindowEnd  string `json:"e,omitempty"`
 }
 
 type v2ErrorEnvelope struct {
@@ -251,6 +252,11 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
 		return
 	}
+	opts.Start, opts.End, err = v2CursorBounds(cursor, opts.Window, opts.Start, opts.End)
+	if err != nil {
+		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
+		return
+	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
 	if cursor != nil {
@@ -291,6 +297,7 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 		nextCursor, err = s.encodeV2Cursor(v2CursorPayload{
 			Version: 2, FilterHash: filterHash, SortAt: v2ExperimentSortAt(last),
 			Project: strings.TrimSpace(last.Project), ItemID: strings.TrimSpace(last.ExperimentID),
+			WindowEnd: v2WindowEnd(opts.Window, opts.End),
 		})
 		if err != nil {
 			s.writeV2ClassifiedError(w, err)
@@ -391,6 +398,11 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
 		return
 	}
+	opts.Start, opts.End, err = v2CursorBounds(cursor, opts.Window, opts.Start, opts.End)
+	if err != nil {
+		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
+		return
+	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
 	if cursor != nil {
@@ -436,6 +448,7 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		nextCursor, err = s.encodeV2Cursor(v2CursorPayload{
 			Version: 2, FilterHash: filterHash, SortAt: v2RunSortAt(last),
 			Project: strings.TrimSpace(last.Project), ItemID: strings.TrimSpace(last.RunID),
+			WindowEnd: v2WindowEnd(opts.Window, opts.End),
 		})
 		if err != nil {
 			s.writeV2ClassifiedError(w, err)
@@ -579,7 +592,7 @@ func (s *Server) v2ExactRun(r *http.Request, source, workspace, runID string) (s
 		matches = append(matches, run)
 	}
 	if len(matches) > 1 {
-		return sourcedRun{}, result.Warnings, fmt.Errorf("%w: run ID %q exists in multiple projects; specify project", expstore.ErrConflict, runID)
+		return sourcedRun{}, result.Warnings, fmt.Errorf("%w: run ID %q matches multiple runs; specify the project and experiment ID (target)", expstore.ErrConflict, runID)
 	}
 	if len(matches) == 1 {
 		return matches[0], result.Warnings, nil
@@ -671,32 +684,71 @@ func decodeV2PathID(raw string) (string, error) {
 }
 
 func v2RunFilterHash(source, workspace string, opts expstore.RunSearchOptions) string {
+	start, end := v2RangeIdentity(opts.Window, opts.Start, opts.End)
 	payload, _ := json.Marshal(struct {
 		Source, Workspace, Target, ExactExperimentID, Query, Project, Group, State, Lifecycle, Since string
 		Tags                                                                                         map[string]string
 		Metrics                                                                                      []string
 		Filters                                                                                      []expstore.MetricFilter
 		MinStep                                                                                      *int64
+		Start, End                                                                                   string        `json:",omitempty"`
+		Window                                                                                       time.Duration `json:",omitempty"`
 	}{
 		source, workspace, opts.Target, opts.ExactExperimentID, opts.Query, opts.Project, opts.RunGroupID,
 		opts.State, opts.Lifecycle, opts.Since, opts.Tags, opts.MetricNames, opts.MetricFilters, opts.MinStep,
+		start, end, opts.Window,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }
 
 func v2ExperimentFilterHash(source, workspace string, opts expstore.ExperimentSearchOptions) string {
+	start, end := v2RangeIdentity(opts.Window, opts.Start, opts.End)
 	payload, _ := json.Marshal(struct {
 		Source, Workspace, Target, Query, Project, Lifecycle, Since string
 		Tags                                                        map[string]string
 		Metrics                                                     []string
 		Filters                                                     []expstore.MetricFilter
+		Start, End                                                  string        `json:",omitempty"`
+		Window                                                      time.Duration `json:",omitempty"`
 	}{
 		source, workspace, opts.Target, opts.Query, opts.Project, opts.Lifecycle, opts.Since,
-		opts.Tags, opts.MetricNames, opts.MetricFilters,
+		opts.Tags, opts.MetricNames, opts.MetricFilters, start, end, opts.Window,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+func v2RangeIdentity(window time.Duration, start, end time.Time) (string, string) {
+	if window > 0 {
+		return "", ""
+	}
+	return v2RangeTimestamp(start), v2RangeTimestamp(end)
+}
+
+func v2WindowEnd(window time.Duration, end time.Time) string {
+	if window == 0 {
+		return ""
+	}
+	return v2RangeTimestamp(end)
+}
+
+func v2CursorBounds(cursor *v2CursorPayload, window time.Duration, start, end time.Time) (time.Time, time.Time, error) {
+	if cursor == nil || window == 0 {
+		return start, end, nil
+	}
+	anchor, err := time.Parse(time.RFC3339Nano, cursor.WindowEnd)
+	if err != nil || anchor.IsZero() {
+		return time.Time{}, time.Time{}, fmt.Errorf("cursor window end is invalid")
+	}
+	return anchor.Add(-window), anchor, nil
+}
+
+func v2RangeTimestamp(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339Nano)
 }
 
 func (s *Server) encodeV2Cursor(payload v2CursorPayload) (string, error) {

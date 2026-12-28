@@ -29,6 +29,7 @@ import (
 	"github.com/Azure/taugrid/portal/internal/blobstore"
 	"github.com/Azure/taugrid/portal/internal/expcockpit"
 	"github.com/Azure/taugrid/portal/internal/expstore"
+	"github.com/Azure/taugrid/portal/internal/historyrange"
 )
 
 const (
@@ -1678,6 +1679,10 @@ func seriesOptionsFromRequest(r *http.Request, workspace, target, metric string,
 
 func runSearchOptionsFromRequest(r *http.Request, workspace string) (expstore.RunSearchOptions, error) {
 	q := r.URL.Query()
+	selectedRange, err := historyrange.Parse(q, true)
+	if err != nil {
+		return expstore.RunSearchOptions{}, err
+	}
 	limit := 200
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -1713,7 +1718,10 @@ func runSearchOptionsFromRequest(r *http.Request, workspace string) (expstore.Ru
 		Tags:          tags,
 		MetricNames:   compactStrings(metricNames),
 		MetricFilters: metricFilters,
-		Since:         strings.TrimSpace(q.Get("since")),
+		Since:         selectedRange.Since,
+		Start:         selectedRange.Start,
+		End:           selectedRange.End,
+		Window:        selectedRange.RelativeWindow(),
 		Limit:         limit,
 		MinStep:       minStep,
 	}, nil
@@ -1721,6 +1729,10 @@ func runSearchOptionsFromRequest(r *http.Request, workspace string) (expstore.Ru
 
 func experimentSearchOptionsFromRequest(r *http.Request, workspace string) (expstore.ExperimentSearchOptions, error) {
 	q := r.URL.Query()
+	selectedRange, err := historyrange.Parse(q, true)
+	if err != nil {
+		return expstore.ExperimentSearchOptions{}, err
+	}
 	limit := 200
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -1749,7 +1761,10 @@ func experimentSearchOptionsFromRequest(r *http.Request, workspace string) (exps
 		Tags:          tags,
 		MetricNames:   compactStrings(metricNames),
 		MetricFilters: metricFilters,
-		Since:         strings.TrimSpace(q.Get("since")),
+		Since:         selectedRange.Since,
+		Start:         selectedRange.Start,
+		End:           selectedRange.End,
+		Window:        selectedRange.RelativeWindow(),
 		Limit:         limit,
 	}, nil
 }

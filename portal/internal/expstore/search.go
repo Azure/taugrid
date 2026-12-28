@@ -43,6 +43,9 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	opts.CursorID = strings.TrimSpace(opts.CursorID)
 	opts.State = normalizeRunState(opts.State)
 	opts.Lifecycle = normalizeLifecycle(opts.Lifecycle)
+	if err := validateSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return RunSearchResult{}, err
+	}
 	if opts.Limit < 0 {
 		return RunSearchResult{}, fmt.Errorf("limit must be non-negative")
 	}
@@ -304,6 +307,14 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		}
 		clauses = append(clauses, "r.created_at >= ?")
 		args = append(args, since)
+	} else if !opts.Start.IsZero() {
+		clauses = append(clauses, "("+timeRangePredicate("r.created_at")+" OR "+
+			timeRangePredicate("r.started_at")+" OR "+timeRangePredicate("r.completed_at")+" OR EXISTS ("+
+			"SELECT 1 FROM events e WHERE e.run_id = r.run_id AND "+timeRangePredicate("e.time")+") OR EXISTS ("+
+			"SELECT 1 FROM metric_files mf WHERE mf.run_id = r.run_id AND "+timeRangePredicate("mf.created_at")+"))")
+		for range 5 {
+			args = append(args, timeRangeArgs(opts.Start, opts.End)...)
+		}
 	}
 	if opts.CursorAt != "" || opts.CursorID != "" {
 		project, runID, err := searchCursorParts(opts.CursorAt, opts.CursorID)

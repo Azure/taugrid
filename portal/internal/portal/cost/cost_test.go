@@ -8,9 +8,28 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/taugrid/core/kustoquery"
 )
+
+func TestBoardUsesAndReportsCustomHourlyBounds(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	q := &scriptedQuerier{results: [][]kustoquery.Row{nil, nil}}
+	snapshot, err := Board(context.Background(), q, Options{Start: start, End: end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Start != start.Format(time.RFC3339Nano) || snapshot.End != end.Format(time.RFC3339Nano) || snapshot.Window != time.Hour.String() {
+		t.Fatalf("snapshot range = %+v, want %s to %s", snapshot, start, end)
+	}
+	for _, query := range q.kqls {
+		if !strings.Contains(query, "| where Timestamp >= datetime(2026-09-16T10:00:00Z) and Timestamp < datetime(2026-09-16T11:00:00Z)") {
+			t.Fatalf("query did not use the requested half-open range:\n%s", query)
+		}
+	}
+}
 
 type scriptedQuerier struct {
 	results [][]kustoquery.Row

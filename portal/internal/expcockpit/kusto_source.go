@@ -71,6 +71,9 @@ type KustoMetricRow struct {
 	Tags                string   `json:"tags"`
 	FirstActivityAt     string   `json:"first_activity_at,omitempty"`
 	LatestActivityAt    string   `json:"latest_activity_at,omitempty"`
+	FirstMetricAt       string   `json:"first_metric_at,omitempty"`
+	LatestMetricAt      string   `json:"latest_metric_at,omitempty"`
+	LatestObservationAt string   `json:"latest_observation_at,omitempty"`
 	MinStep             *int64   `json:"min_step,omitempty"`
 	MaxStep             *int64   `json:"max_step,omitempty"`
 	LatestStep          *int64   `json:"latest_step,omitempty"`
@@ -492,6 +495,19 @@ func normalizeKustoRunSearchOptions(opts expstore.RunSearchOptions) expstore.Run
 	return opts
 }
 
+func validateKustoSearchRange(since string, start, end time.Time) error {
+	if start.IsZero() && end.IsZero() {
+		return nil
+	}
+	if strings.TrimSpace(since) != "" {
+		return fmt.Errorf("since cannot be combined with start/end")
+	}
+	if start.IsZero() || end.IsZero() || !end.After(start) || end.Sub(start) > 30*24*time.Hour {
+		return fmt.Errorf("start and end must define an increasing range no longer than 30 days")
+	}
+	return nil
+}
+
 func normalizeKustoSearchLimit(limit int) (int, error) {
 	switch {
 	case limit < 0:
@@ -509,6 +525,9 @@ func (s KustoSource) SearchExperiments(ctx context.Context, opts expstore.Experi
 
 func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.ExperimentSearchOptions, canonical bool) (expstore.ExperimentSearchResult, error) {
 	opts = normalizeKustoExperimentSearchOptions(opts)
+	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+	}
 	var err error
 	s, err = s.scopedToWorkspace(opts.Workspace)
 	if err != nil {
@@ -518,12 +537,12 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 	if err != nil {
 		return expstore.ExperimentSearchResult{}, err
 	}
-	if strings.TrimSpace(opts.Since) == "" && s.hasRemoteQuery() {
+	if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() && s.hasRemoteQuery() {
 		opts.Since = s.effectiveDiscoverySince()
 	}
 	if s.hasRemoteQuery() {
-		if err := s.validateDiscoverySince(opts.Since, opts.Project); err != nil {
-			return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+		if err := s.validateDiscoveryRange(opts); err != nil {
+			return expstore.ExperimentSearchResult{}, err
 		}
 	}
 	rows, warnings, err := s.loadRowsForExperimentSearch(ctx, opts)
@@ -543,6 +562,11 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 			return expstore.ExperimentSearchResult{}, err
 		}
 		warnings = append(warnings, sinceWarnings...)
+	}
+	if !opts.Start.IsZero() {
+		var rangeWarnings []string
+		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
+		warnings = append(warnings, rangeWarnings...)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	summaries := kustoExperimentSummaries(rows, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
@@ -584,6 +608,9 @@ func (s KustoSource) SearchRuns(ctx context.Context, opts expstore.RunSearchOpti
 
 func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOptions, canonical bool) (expstore.RunSearchResult, error) {
 	opts = normalizeKustoRunSearchOptions(opts)
+	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return expstore.RunSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+	}
 	var err error
 	s, err = s.scopedToWorkspace(opts.Workspace)
 	if err != nil {
@@ -593,7 +620,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 	if err != nil {
 		return expstore.RunSearchResult{}, err
 	}
-	if strings.TrimSpace(opts.Since) == "" && s.hasRemoteQuery() {
+	if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() && s.hasRemoteQuery() {
 		opts.Since = s.effectiveTargetSince()
 	}
 	rows, warnings, err := s.loadRowsForRunSearch(ctx, opts)
@@ -613,6 +640,11 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 			return expstore.RunSearchResult{}, err
 		}
 		warnings = append(warnings, sinceWarnings...)
+	}
+	if !opts.Start.IsZero() {
+		var rangeWarnings []string
+		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
+		warnings = append(warnings, rangeWarnings...)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	runs := kustoRunSearchRuns(rows, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
@@ -656,6 +688,9 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 
 func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore.ExperimentSearchOptions) (expstore.ExperimentSearchResult, error) {
 	opts = normalizeKustoExperimentSearchOptions(opts)
+	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+	}
 	if err := validateKustoCatalogMetricFilters(opts.MetricFilters); err != nil {
 		return expstore.ExperimentSearchResult{}, err
 	}
@@ -674,10 +709,10 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	if err != nil {
 		return expstore.ExperimentSearchResult{}, err
 	}
-	if strings.TrimSpace(opts.Since) == "" {
+	if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
 		opts.Since = s.effectiveDiscoverySince()
 	}
-	if err := s.validateDiscoverySince(opts.Since, opts.Project); err != nil {
+	if err := s.validateDiscoveryRange(opts); err != nil {
 		return expstore.ExperimentSearchResult{}, err
 	}
 	projects, err := s.rawProjectScope(ctx, opts.Project)
@@ -688,11 +723,12 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	afterAt := opts.CursorAt
 	afterProject, afterExperiment := catalogCursorParts(opts.CursorID)
 	summariesByKey := map[string]expstore.ExperimentSummary{}
+	warnings := []string{}
 	sourceExhausted := false
 	for len(summariesByKey) <= opts.Limit && !sourceExhausted {
 		query, err := expkusto.BuildExperimentCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: opts.Target,
-			MetricNames: opts.MetricNames, Since: opts.Since, Limit: sourceBatchSize,
+			MetricNames: opts.MetricNames, Since: opts.Since, Start: opts.Start, End: opts.End, Limit: sourceBatchSize,
 			AfterAt: afterAt, AfterProject: afterProject, AfterExperimentID: afterExperiment,
 		})
 		if err != nil {
@@ -705,6 +741,11 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		if err := validateKustoCatalogRowsScope(runRows, s.WorkspaceID, projects); err != nil {
 			return expstore.ExperimentSearchResult{}, err
 		}
+		if !opts.Start.IsZero() {
+			var rangeWarnings []string
+			runRows, rangeWarnings = filterKustoRowsTimeRange(runRows, opts.Start, opts.End)
+			warnings = append(warnings, rangeWarnings...)
+		}
 		if len(runRows) == 0 {
 			sourceExhausted = true
 			break
@@ -712,6 +753,7 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		metricRows, err := s.catalogMetricRowsForRuns(ctx, projects, expstore.RunSearchOptions{
 			Target: opts.Target, Project: opts.Project, Workspace: opts.Workspace,
 			MetricNames: opts.MetricNames, Since: opts.Since, Limit: opts.Limit,
+			Start: opts.Start, End: opts.End,
 		}, runRows)
 		if err != nil {
 			return expstore.ExperimentSearchResult{}, err
@@ -719,7 +761,7 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		runs := catalogRunSearchRuns(runRows, metricRows, expstore.RunSearchOptions{
 			Target: opts.Target, Workspace: opts.Workspace, Query: opts.Query, Project: opts.Project,
 			Lifecycle: opts.Lifecycle, Tags: opts.Tags, MetricNames: opts.MetricNames,
-			MetricFilters: opts.MetricFilters, Since: opts.Since, Limit: opts.Limit,
+			MetricFilters: opts.MetricFilters, Since: opts.Since, Start: opts.Start, End: opts.End, Limit: opts.Limit,
 		})
 		for _, summary := range catalogExperimentSummaries(runRows, runs, s.sourcePath()) {
 			summariesByKey[summary.Project+"\x00"+summary.ExperimentID] = summary
@@ -758,6 +800,7 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		Total:         len(summaries),
 		Truncated:     truncated,
 		Experiments:   summaries,
+		Warnings:      warnings,
 	}, nil
 }
 
@@ -828,6 +871,9 @@ func catalogExperimentSummaries(rows []KustoMetricRow, runs []expstore.RunSearch
 
 func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSearchOptions) (expstore.RunSearchResult, error) {
 	opts = normalizeKustoRunSearchOptions(opts)
+	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return expstore.RunSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+	}
 	if err := validateKustoCatalogMetricFilters(opts.MetricFilters); err != nil {
 		return expstore.RunSearchResult{}, err
 	}
@@ -846,11 +892,13 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	if err != nil {
 		return expstore.RunSearchResult{}, err
 	}
-	if strings.TrimSpace(opts.Since) == "" {
+	if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
 		opts.Since = s.effectiveTargetSince()
 	}
-	if _, err := parseKustoLookbackDuration(opts.Since, s.effectiveNow()); err != nil {
-		return expstore.RunSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+	if opts.Since != "" {
+		if _, err := parseKustoLookbackDuration(opts.Since, s.effectiveNow()); err != nil {
+			return expstore.RunSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+		}
 	}
 	projects, err := s.rawProjectScope(ctx, opts.Project)
 	if err != nil {
@@ -860,12 +908,14 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	afterAt := opts.CursorAt
 	afterProject, afterRun := catalogCursorParts(opts.CursorID)
 	runsByKey := map[string]expstore.RunSearchRun{}
+	warnings := []string{}
 	sourceExhausted := false
 	for len(runsByKey) <= opts.Limit && !sourceExhausted {
 		query, err := expkusto.BuildRunCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: firstNonEmptyString(opts.ExactExperimentID, opts.Target),
 			TargetType: catalogTargetType(opts), RunIDs: compactExactRunID(opts.ExactRunID),
 			RunGroupID: opts.RunGroupID, MetricNames: opts.MetricNames, Since: opts.Since,
+			Start: opts.Start, End: opts.End,
 			Limit: sourceBatchSize, AfterAt: afterAt, AfterProject: afterProject, AfterRunID: afterRun,
 		})
 		if err != nil {
@@ -877,6 +927,11 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 		}
 		if err := validateKustoCatalogRowsScope(rows, s.WorkspaceID, projects); err != nil {
 			return expstore.RunSearchResult{}, err
+		}
+		if !opts.Start.IsZero() {
+			var rangeWarnings []string
+			rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
+			warnings = append(warnings, rangeWarnings...)
 		}
 		if len(rows) == 0 {
 			sourceExhausted = true
@@ -925,6 +980,7 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 		Total:         total,
 		Truncated:     truncated,
 		Runs:          runs,
+		Warnings:      warnings,
 	}, nil
 }
 
@@ -949,6 +1005,8 @@ func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []st
 		RunIDs:        runIDs,
 		RunIdentities: runIdentities,
 		Since:         opts.Since,
+		Start:         opts.Start,
+		End:           opts.End,
 		Limit:         1000,
 	})
 	if err != nil {
@@ -1570,6 +1628,8 @@ func (s KustoSource) loadRowsForRunSearch(ctx context.Context, opts expstore.Run
 			Project:     opts.Project,
 			MetricNames: opts.MetricNames,
 			Since:       opts.Since,
+			Start:       opts.Start,
+			End:         opts.End,
 			Limit:       opts.Limit,
 		}
 		rows, err := s.runKustoExperimentSearchCommand(ctx, searchOpts)
@@ -1693,12 +1753,18 @@ func (s KustoSource) runKustoExperimentSearchCommand(ctx context.Context, opts e
 	if targetPoints == 0 {
 		targetPoints = expkusto.DefaultTargetPoints
 	}
+	since := opts.Since
+	if strings.TrimSpace(since) == "" && opts.Start.IsZero() {
+		since = s.effectiveDiscoverySince()
+	}
 	query, err := expkusto.BuildExperimentSearchQuery(expkusto.MetricsQueryOptions{
 		WorkspaceID:  s.WorkspaceID,
 		Projects:     projects,
 		Target:       opts.Target,
 		MetricNames:  metricNamesWithKustoRunStatus(opts.MetricNames),
-		Since:        firstNonEmptyString(strings.TrimSpace(opts.Since), s.effectiveDiscoverySince()),
+		Since:        since,
+		Start:        opts.Start,
+		End:          opts.End,
 		Ingestion:    s.Ingestion,
 		TargetPoints: targetPoints,
 		Limit:        opts.Limit,
@@ -1914,24 +1980,26 @@ func (s KustoSource) effectiveTargetSince() string {
 	return firstNonEmptyString(strings.TrimSpace(s.TargetSince), strings.TrimSpace(s.Since), defaultKustoTargetSince)
 }
 
-func (s KustoSource) validateDiscoverySince(since, requestProject string) error {
-	since = strings.TrimSpace(since)
-	if since == "" {
+func (s KustoSource) validateDiscoveryRange(opts expstore.ExperimentSearchOptions) error {
+	if opts.Project != "" || len(normalizeProjectList(s.AllowedProjects)) > 0 {
 		return nil
 	}
-	if strings.TrimSpace(requestProject) != "" || len(normalizeProjectList(s.AllowedProjects)) > 0 {
-		return nil
+	now := s.effectiveNow()
+	duration := opts.End.Sub(opts.Start)
+	if opts.Start.IsZero() {
+		var err error
+		duration, err = parseKustoLookbackDuration(opts.Since, now)
+		if err != nil {
+			return fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
+		}
 	}
-	duration, err := parseKustoLookbackDuration(since, s.effectiveNow())
-	if err != nil {
-		return err
-	}
-	maxDuration, err := parseKustoLookbackDuration(s.effectiveMaxDiscoverySince(), s.effectiveNow())
+	maxSince := s.effectiveMaxDiscoverySince()
+	maxDuration, err := parseKustoLookbackDuration(maxSince, now)
 	if err != nil {
 		return fmt.Errorf("max discovery since: %w", err)
 	}
 	if duration > maxDuration {
-		return fmt.Errorf("unscoped Kusto discovery since %q exceeds max discovery since %q", since, s.effectiveMaxDiscoverySince())
+		return fmt.Errorf("%w: unscoped Kusto discovery range %s exceeds max discovery since %q", expstore.ErrInvalidArgument, duration, maxSince)
 	}
 	return nil
 }
@@ -2169,11 +2237,13 @@ func kustoMetricSummariesByRun(rows []KustoMetricRow, sourcePath string) map[str
 		if isKustoRunStatusMetric(row) {
 			continue
 		}
-		rowsByRun[row.RunID] = append(rowsByRun[row.RunID], kustoMetricRow(row))
+		key := kustoSearchRunKey(row)
+		rowsByRun[key] = append(rowsByRun[key], kustoMetricRow(row))
 	}
 	out := map[string][]expstore.MetricSummaryRecord{}
 	now := time.Now().UTC().Format(time.RFC3339)
-	for runID, metricRows := range rowsByRun {
+	for key, metricRows := range rowsByRun {
+		runID := metricRows[0].RunID
 		file := expstore.MetricFileRecord{
 			FileID:        "kusto:" + runID,
 			Path:          sourcePath,
@@ -2182,9 +2252,14 @@ func kustoMetricSummariesByRun(rows []KustoMetricRow, sourcePath string) map[str
 			RunID:         runID,
 			CreatedAt:     now,
 		}
-		out[runID] = expstore.SummarizeMetricRows(file, metricRows)
+		out[key] = expstore.SummarizeMetricRows(file, metricRows)
 	}
 	return out
+}
+
+func kustoSearchRunKey(row KustoMetricRow) string {
+	experimentID := firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID))
+	return catalogRunKey(row.Project, experimentID, row.RunID)
 }
 
 func kustoMetricRow(row KustoMetricRow) expstore.MetricRow {
@@ -2215,7 +2290,8 @@ func kustoRunSearchRuns(rows []KustoMetricRow, opts expstore.RunSearchOptions, s
 		if strings.TrimSpace(row.RunID) == "" {
 			continue
 		}
-		byID[row.RunID] = append(byID[row.RunID], row)
+		key := kustoSearchRunKey(row)
+		byID[key] = append(byID[key], row)
 	}
 	summariesByRun := kustoMetricSummariesByRun(rows, sourcePath)
 	ids := make([]string, 0, len(byID))
@@ -2225,13 +2301,14 @@ func kustoRunSearchRuns(rows []KustoMetricRow, opts expstore.RunSearchOptions, s
 	sort.Strings(ids)
 	out := make([]expstore.RunSearchRun, 0, len(ids))
 	for _, id := range ids {
-		view := kustoRunView(id, byID[id], now, staleAfter)
+		runRows := byID[id]
+		view := kustoRunView(runRows[0].RunID, runRows, now, staleAfter)
 		tags := view.Tags
 		summaries := summariesByRun[id]
 		run := expstore.RunRecord{
 			RunID:        view.RunID,
 			Project:      view.Project,
-			ExperimentID: firstKustoExperimentID(byID[id]),
+			ExperimentID: firstKustoExperimentID(runRows),
 			RunGroupID:   view.RunGroupID,
 			State:        view.State,
 			CreatedAt:    view.CreatedAt,
@@ -2587,6 +2664,52 @@ func filterKustoRowsSince(rows []KustoMetricRow, since string) ([]KustoMetricRow
 		warnings = append(warnings, fmt.Sprintf("source=kusto skipped %d rows with unparsable wall_time while applying since", skippedInvalidTime))
 	}
 	return out, warnings, nil
+}
+
+func filterKustoRowsTimeRange(rows []KustoMetricRow, start, end time.Time) ([]KustoMetricRow, []string) {
+	out := make([]KustoMetricRow, 0, len(rows))
+	skippedWithoutTime := 0
+	for _, row := range rows {
+		values := []string{
+			row.WallTime, row.FirstActivityAt, row.LatestActivityAt,
+			row.FirstMetricAt, row.LatestMetricAt, row.LatestObservationAt,
+			row.SubmitTime, row.CreatedTime, row.PodStartTime,
+			row.TerminalAt, row.CompletionTime,
+		}
+		first, firstErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.FirstActivityAt))
+		latest, latestErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.LatestActivityAt))
+		if firstErr == nil && latestErr == nil && first.Before(end) && !latest.Before(start) {
+			out = append(out, row)
+			continue
+		}
+		hasTimestamp := false
+		matches := false
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				continue
+			}
+			observedAt, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				continue
+			}
+			hasTimestamp = true
+			if !observedAt.Before(start) && observedAt.Before(end) {
+				matches = true
+				break
+			}
+		}
+		if matches {
+			out = append(out, row)
+		} else if !hasTimestamp {
+			skippedWithoutTime++
+		}
+	}
+	warnings := []string{}
+	if skippedWithoutTime > 0 {
+		warnings = append(warnings, fmt.Sprintf("source=kusto skipped %d rows without a parseable timestamp while applying start/end", skippedWithoutTime))
+	}
+	return out, warnings
 }
 
 func parseKustoSince(value string, now time.Time) (time.Time, error) {

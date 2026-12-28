@@ -6,6 +6,7 @@ package expkusto
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 )
@@ -145,6 +146,63 @@ func TestBuildRunCatalogQueryAppliesCursorBeforeBoundedTake(t *testing.T) {
 	}
 }
 
+func TestBuildCatalogQueriesApplyCustomRangeBeforeBoundedResults(t *testing.T) {
+	start := time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	runQuery, err := BuildRunCatalogQuery(CatalogQueryOptions{
+		Start: start, End: end, Limit: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeFilter := strings.Index(runQuery, "created_time >= todatetime('2026-03-01T00:00:00Z')")
+	take := strings.Index(runQuery, "| take 1000")
+	if rangeFilter < 0 || take < 0 || rangeFilter > take {
+		t.Fatalf("run membership must be filtered before bounded paging:\n%s", runQuery)
+	}
+	for _, field := range []string{"submit_time", "pod_start_time", "completion_time", "terminal_at", "first_activity_at", "latest_activity_at"} {
+		if !strings.Contains(runQuery, field+" >= todatetime('2026-03-01T00:00:00Z')") {
+			t.Errorf("run range membership omitted %s:\n%s", field, runQuery)
+		}
+	}
+	if strings.Contains(runQuery, "ago(7d)") {
+		t.Fatalf("custom range must not be narrowed by the default lookback:\n%s", runQuery)
+	}
+
+	seriesQuery, err := BuildSeriesCatalogQuery(CatalogQueryOptions{Start: start, End: end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seriesQuery, "first_activity_at < todatetime('2026-03-02T00:00:00Z')") ||
+		!strings.Contains(seriesQuery, "latest_activity_at >= todatetime('2026-03-01T00:00:00Z')") {
+		t.Fatalf("series query must select identities with activity overlapping the range:\n%s", seriesQuery)
+	}
+}
+
+func TestBuildCatalogQueriesRequireGroupedActivityOverlap(t *testing.T) {
+	start := time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	overlap := "(first_activity_at < todatetime('2026-03-02T00:00:00Z') and latest_activity_at >= todatetime('2026-03-01T00:00:00Z'))"
+	for name, build := range map[string]func(CatalogQueryOptions) (string, error){
+		"runs": BuildRunCatalogQuery, "experiments": BuildExperimentCatalogQuery, "series": BuildSeriesCatalogQuery,
+	} {
+		t.Run(name, func(t *testing.T) {
+			query, err := build(CatalogQueryOptions{Start: start, End: end})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(query, overlap) {
+				t.Fatalf("activity spanning the interval must satisfy the grouped overlap predicate:\n%s", query)
+			}
+			for _, boundary := range []string{"| take ", "| top "} {
+				if position := strings.Index(query, boundary); position >= 0 && strings.Index(query, overlap) > position {
+					t.Fatalf("overlap must precede bounded selection:\n%s", query)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildExperimentCatalogQueryPagesGroupedExperiments(t *testing.T) {
 	query, err := BuildExperimentCatalogQuery(CatalogQueryOptions{
 		AfterAt:           "2026-09-18T18:10:00Z",
@@ -174,6 +232,17 @@ func TestBuildCatalogQueryRejectsInvalidOptions(t *testing.T) {
 	}
 	if _, err := BuildRunCatalogQuery(CatalogQueryOptions{Limit: -1}); err == nil {
 		t.Fatal("expected negative limit error")
+	}
+	if _, err := BuildRunCatalogQuery(CatalogQueryOptions{
+		Start: time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC),
+		Since: "1d",
+	}); err == nil {
+		t.Fatal("expected range/since conflict error")
+	}
+	if _, err := BuildRunCatalogQuery(CatalogQueryOptions{
+		Start: time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC),
+	}); err == nil {
+		t.Fatal("expected incomplete range error")
 	}
 	if _, err := BuildRunCatalogQuery(CatalogQueryOptions{
 		AfterAt: "not-a-time", AfterProject: "project-a", AfterRunID: "run-a",

@@ -148,5 +148,9 @@ func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchR
 }
 
 func runSearchIdentity(run sourcedRun) string {
-	return strings.TrimSpace(run.Project) + "\x00" + strings.TrimSpace(run.RunID)
+	experimentID := strings.TrimSpace(run.ExperimentID)
+	if experimentID == "" {
+		experimentID = strings.TrimSpace(run.RunGroupID)
+	}
+	return strings.TrimSpace(run.Project) + "\x00" + experimentID + "\x00" + strings.TrimSpace(run.RunID)
 }

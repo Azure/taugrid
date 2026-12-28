@@ -29,6 +29,8 @@ type CatalogQueryOptions struct {
 	RunIdentities     []CatalogRunIdentity
 	MetricNames       []string
 	Since             string
+	Start             time.Time
+	End               time.Time
 	Limit             int
 	AfterAt           string
 	AfterProject      string
@@ -168,6 +170,9 @@ func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions
 	opts.AfterProject = strings.TrimSpace(opts.AfterProject)
 	opts.AfterRunID = strings.TrimSpace(opts.AfterRunID)
 	opts.AfterExperimentID = strings.TrimSpace(opts.AfterExperimentID)
+	if err := validateCatalogRange(opts.Since, opts.Start, opts.End); err != nil {
+		return CatalogQueryOptions{}, nil, err
+	}
 	if opts.AfterAt != "" {
 		if _, err := time.Parse(time.RFC3339Nano, opts.AfterAt); err != nil {
 			return CatalogQueryOptions{}, nil, fmt.Errorf("--after-at must be an RFC3339 timestamp")
@@ -184,11 +189,13 @@ func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions
 	default:
 		return CatalogQueryOptions{}, nil, fmt.Errorf("--target-type must be auto, experiment, run_group, or run")
 	}
-	if opts.Since == "" {
+	if opts.Since == "" && opts.Start.IsZero() {
 		opts.Since = "7d"
 	}
-	if _, err := catalogSinceExpression(opts.Since); err != nil {
-		return CatalogQueryOptions{}, nil, err
+	if opts.Since != "" {
+		if _, err := catalogSinceExpression(opts.Since); err != nil {
+			return CatalogQueryOptions{}, nil, err
+		}
 	}
 	if opts.Limit == 0 {
 		opts.Limit = 200
@@ -201,7 +208,21 @@ func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions
 }
 
 func writeCatalogFilters(b *strings.Builder, opts CatalogQueryOptions, projects []string, includeMetrics bool) {
-	if opts.Since != "" {
+	if !opts.Start.IsZero() {
+		fields := []string{"created_time", "submit_time", "pod_start_time", "completion_time", "terminal_at",
+			"first_activity_at", "latest_activity_at", "first_metric_at", "latest_metric_at", "latest_observation_at"}
+		if includeMetrics {
+			fields = []string{"first_activity_at", "latest_activity_at"}
+		}
+		predicates := make([]string, 0, len(fields))
+		start := kqlDateTime(opts.Start)
+		end := kqlDateTime(opts.End)
+		for _, field := range fields {
+			predicates = append(predicates, fmt.Sprintf("(%s >= %s and %s < %s)", field, start, field, end))
+		}
+		predicates = append(predicates, fmt.Sprintf("(first_activity_at < %s and latest_activity_at >= %s)", end, start))
+		fmt.Fprintf(b, "| where %s\n", strings.Join(predicates, " or "))
+	} else if opts.Since != "" {
 		since, _ := catalogSinceExpression(opts.Since)
 		fmt.Fprintf(b, "| where latest_activity_at > %s\n", since)
 	}
@@ -232,6 +253,23 @@ func writeCatalogFilters(b *strings.Builder, opts CatalogQueryOptions, projects 
 	if includeMetrics && len(opts.MetricNames) > 0 {
 		fmt.Fprintf(b, "| where metric_name in (%s)\n", kqlStringList(opts.MetricNames))
 	}
+}
+
+func validateCatalogRange(since string, start, end time.Time) error {
+	if start.IsZero() && end.IsZero() {
+		return nil
+	}
+	if strings.TrimSpace(since) != "" {
+		return fmt.Errorf("--since cannot be combined with --start/--end")
+	}
+	if start.IsZero() || end.IsZero() || !end.After(start) || end.Sub(start) > 30*24*time.Hour {
+		return fmt.Errorf("--start and --end must define an increasing range no longer than 30 days")
+	}
+	return nil
+}
+
+func kqlDateTime(value time.Time) string {
+	return "todatetime(" + kqlString(value.UTC().Format(time.RFC3339Nano)) + ")"
 }
 
 func catalogSinceExpression(value string) (string, error) {

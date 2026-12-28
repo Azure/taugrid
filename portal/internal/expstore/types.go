@@ -3,7 +3,10 @@
 
 package expstore
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 const (
 	SchemaVersion = "expstore.v5"
@@ -321,6 +324,9 @@ type RunSearchOptions struct {
 	MetricNames       []string
 	MetricFilters     []MetricFilter
 	Since             string
+	Start             time.Time
+	End               time.Time
+	Window            time.Duration
 	Limit             int
 	MinStep           *int64
 	CursorAt          string
@@ -370,6 +376,9 @@ type ExperimentSearchOptions struct {
 	MetricNames   []string
 	MetricFilters []MetricFilter
 	Since         string
+	Start         time.Time
+	End           time.Time
+	Window        time.Duration
 	Limit         int
 	CursorAt      string
 	CursorID      string

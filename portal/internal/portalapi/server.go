@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/taugrid/core/queue"
 	"github.com/Azure/taugrid/core/runs"
 	"github.com/Azure/taugrid/portal/internal/expapi"
+	"github.com/Azure/taugrid/portal/internal/historyrange"
 	"github.com/Azure/taugrid/portal/internal/portal/cluster"
 	"github.com/Azure/taugrid/portal/internal/portal/cost"
 	"github.com/Azure/taugrid/portal/internal/portal/gpuinventory"
@@ -1098,6 +1099,14 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
+	if !ok {
+		return
+	}
+	if selectedRange.Custom && !selectedRange.IsHourAligned() {
+		writeScopedError(w, http.StatusBadRequest, scope, "custom cost ranges must align to whole UTC hours")
+		return
+	}
 	if s.cost.Querier == nil {
 		writeScopedError(w, http.StatusServiceUnavailable, scope, "cost board unavailable: portal started without a Kusto query command")
 		return
@@ -1113,11 +1122,12 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		Namespace:    namespaceScope,
 		Cluster:      clusterScope,
 		CostDatabase: s.cost.CostDatabase,
+		Start:        selectedRange.Start,
+		End:          selectedRange.End,
+		CustomRange:  selectedRange.Custom,
 	}
-	if window := q.Get("window"); window != "" {
-		if d, err := time.ParseDuration(window); err == nil {
-			opts.Window = d
-		}
+	if selectedRange.Window > 0 && !selectedRange.Custom {
+		opts.Window = selectedRange.Window
 	}
 	if threshold := q.Get("idle-threshold"); threshold != "" {
 		if v, err := strconv.ParseFloat(threshold, 64); err == nil {
@@ -1139,12 +1149,25 @@ func workloadMetricsNamespace(scope WorkspaceScope) string {
 	return scope.Namespace
 }
 
+func parsePortalHistoryRange(w http.ResponseWriter, r *http.Request, scope WorkspaceScope, allowSince bool) (historyrange.Range, bool) {
+	selectedRange, err := historyrange.Parse(r.URL.Query(), allowSince)
+	if err != nil {
+		writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+		return historyrange.Range{}, false
+	}
+	return selectedRange, true
+}
+
 func (s *Server) handleRay(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	scope, ok := s.localWorkspaceScope(w, r)
+	if !ok {
+		return
+	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
 	if !ok {
 		return
 	}
@@ -1174,6 +1197,8 @@ func (s *Server) handleRay(w http.ResponseWriter, r *http.Request) {
 			Cluster:     historyCluster,
 			Namespace:   historyNamespace,
 			WorkspaceID: historyWorkspaceID,
+			Start:       selectedRange.Start,
+			End:         selectedRange.End,
 			Limit:       s.runs.HistoryLimit,
 		},
 	})
@@ -1193,6 +1218,10 @@ func (s *Server) handleRayHistory(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
+	if !ok {
+		return
+	}
 	resourceUID := strings.TrimPrefix(r.URL.Path, "/api/portal/ray/history/")
 	if resourceUID == "" || strings.Contains(resourceUID, "/") {
 		writeScopedError(w, http.StatusNotFound, scope, "not found: expected /api/portal/ray/history/{resourceUID}")
@@ -1206,6 +1235,7 @@ func (s *Server) handleRayHistory(w http.ResponseWriter, r *http.Request) {
 	historyScope := runs.HistoryScope{
 		Table: s.runs.HistoryTable, Cluster: scope.Cluster, Namespace: scope.Namespace,
 		LocalQueue: scope.LocalQueue, WorkspaceID: scope.WorkspaceID, Kind: "RayJob", Limit: s.runs.HistoryLimit,
+		Start: selectedRange.Start, End: selectedRange.End,
 	}
 	if !scope.Managed {
 		historyScope.Cluster = s.singleWorkspaceScope.Cluster
@@ -1299,6 +1329,10 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
+	if !ok {
+		return
+	}
 	if s.runs.Reader == nil {
 		writeScopedError(w, http.StatusServiceUnavailable, scope, "runs board unavailable: portal started without Kubernetes access")
 		return
@@ -1328,6 +1362,8 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 			Namespace:   historyNamespace,
 			LocalQueue:  scope.LocalQueue,
 			WorkspaceID: historyWorkspaceID,
+			Start:       selectedRange.Start,
+			End:         selectedRange.End,
 			Limit:       s.runs.HistoryLimit,
 		},
 	})

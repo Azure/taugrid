@@ -16,6 +16,44 @@ import (
 	"github.com/Azure/taugrid/portal/internal/expstore"
 )
 
+func TestKustoDiscoveryLimitAppliesToResolvedRange(t *testing.T) {
+	now := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	old := now.AddDate(-1, 0, 0)
+	for _, test := range []struct {
+		name   string
+		opts   expstore.ExperimentSearchOptions
+		reject bool
+	}{
+		{name: "legacy too wide", opts: expstore.ExperimentSearchOptions{Since: "2h"}, reject: true},
+		{name: "preset too wide", opts: expstore.ExperimentSearchOptions{Window: 2 * time.Hour, Start: now.Add(-2 * time.Hour), End: now}, reject: true},
+		{name: "absolute too wide", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(2 * time.Hour)}, reject: true},
+		{name: "old exact limit", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(time.Hour)}},
+		{name: "project exemption", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(2 * time.Hour), Project: "project-a"}},
+	} {
+		for _, canonical := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/canonical=%t", test.name, canonical), func(t *testing.T) {
+				calls := 0
+				source := KustoSource{
+					MaxDiscoverySince: "1h", Now: func() time.Time { return now },
+					NativeQuery: func(context.Context, string) (string, error) { calls++; return "[]", nil },
+				}
+				search := source.SearchExperiments
+				if canonical {
+					search = source.SearchCatalogExperiments
+				}
+				_, err := search(t.Context(), test.opts)
+				if test.reject {
+					if !errors.Is(err, expstore.ErrInvalidArgument) || calls != 0 {
+						t.Fatalf("expected invalid argument without querying ADX, got %v (%d calls)", err, calls)
+					}
+				} else if err != nil || calls != 1 {
+					t.Fatalf("expected successful discovery, got %v (%d calls)", err, calls)
+				}
+			})
+		}
+	}
+}
+
 func TestKustoCatalogSearchUsesStableFunctions(t *testing.T) {
 	var queries []string
 	source := KustoSource{
@@ -106,6 +144,122 @@ func TestKustoCatalogSearchUsesStableFunctions(t *testing.T) {
 	if !strings.Contains(joined, exptelemetry.SeriesCatalogRowsFunction+"()") ||
 		!strings.Contains(joined, exptelemetry.RunCatalogRowsFunction+"()") {
 		t.Fatalf("queries did not use both stable catalog functions:\n%s", joined)
+	}
+}
+
+func TestKustoCatalogRangeKeepsSameRunIDAcrossExperiments(t *testing.T) {
+	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	var queries []string
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		Now:         func() time.Time { return end },
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			queries = append(queries, query)
+			if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+				return `[
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","first_activity_at":"2026-09-18T18:05:00Z","latest_activity_at":"2026-09-18T18:10:00Z","state":"running","has_lifecycle":true},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_id":"shared","first_activity_at":"2026-09-18T18:15:00Z","latest_activity_at":"2026-09-18T18:20:00Z","state":"succeeded","completion_time":"2026-09-18T18:20:00Z","has_lifecycle":true}
+				]`, nil
+			}
+			return `[
+				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","metric_name":"loss","first_activity_at":"2026-09-18T18:05:00Z","latest_activity_at":"2026-09-18T18:10:00Z","latest_step":10,"latest_value":0.5},
+				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_id":"shared","metric_name":"accuracy","first_activity_at":"2026-09-18T18:15:00Z","latest_activity_at":"2026-09-18T18:20:00Z","latest_step":10,"latest_value":0.9}
+			]`, nil
+		},
+	}
+
+	result, err := source.SearchCatalogRuns(context.Background(), expstore.RunSearchOptions{
+		Workspace: "workspace-a", Start: start, End: end, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Runs) != 2 || result.Runs[0].ExperimentID == result.Runs[1].ExperimentID {
+		t.Fatalf("same run ID in separate experiments was collapsed: %+v", result.Runs)
+	}
+	metricsByExperiment := map[string]string{}
+	for _, run := range result.Runs {
+		if len(run.MetricNames) != 1 {
+			t.Fatalf("unexpected metrics for %+v", run)
+		}
+		metricsByExperiment[run.ExperimentID] = run.MetricNames[0]
+	}
+	if metricsByExperiment["experiment-a"] != "loss" || metricsByExperiment["experiment-b"] != "accuracy" {
+		t.Fatalf("metrics were not kept with their full run identity: %v", metricsByExperiment)
+	}
+	for _, query := range queries {
+		if strings.Contains(query, "ago(365d)") {
+			t.Fatalf("custom range query was narrowed by default lookback:\n%s", query)
+		}
+	}
+	if !strings.Contains(queries[0], "created_time >= todatetime('2026-09-18T18:00:00Z')") ||
+		!strings.Contains(queries[1], "first_activity_at < todatetime('2026-09-18T19:00:00Z')") {
+		t.Fatalf("custom range was not passed to both bounded catalog queries:\n%s", strings.Join(queries, "\n"))
+	}
+}
+
+func TestFilterKustoRowsTimeRangeUsesAnyLifecycleTimestampAndHalfOpenEnd(t *testing.T) {
+	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	rows, warnings := filterKustoRowsTimeRange([]KustoMetricRow{
+		{WallTime: start.Add(-time.Minute).Format(time.RFC3339), CompletionTime: start.Format(time.RFC3339)},
+		{WallTime: end.Add(-time.Second).Format(time.RFC3339)},
+		{WallTime: end.Format(time.RFC3339)},
+		{WallTime: "not-a-timestamp"},
+	}, start, end)
+	if len(rows) != 2 {
+		t.Fatalf("range selected %d rows, want lifecycle and in-range wall-time membership", len(rows))
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "without a parseable timestamp") {
+		t.Fatalf("missing timestamp diagnostic = %v", warnings)
+	}
+}
+
+func TestFilterKustoRowsTimeRangeKeepsSpanningActivity(t *testing.T) {
+	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	rows := []KustoMetricRow{
+		{RunID: "spanning", FirstActivityAt: "2026-09-18T17:00:00Z", LatestActivityAt: "2026-09-18T20:00:00Z", WallTime: "2026-09-18T20:00:00Z"},
+		{RunID: "ends-at-start", FirstActivityAt: "2026-09-18T17:00:00Z", LatestActivityAt: "2026-09-18T18:00:00Z"},
+		{RunID: "starts-at-end", FirstActivityAt: "2026-09-18T19:00:00Z", LatestActivityAt: "2026-09-18T20:00:00Z"},
+		{RunID: "point-at-start", FirstActivityAt: "2026-09-18T18:00:00Z"},
+		{RunID: "point-at-end", LatestActivityAt: "2026-09-18T19:00:00Z"},
+		{RunID: "metric-point", FirstMetricAt: "2026-09-18T18:15:00Z"},
+		{RunID: "observation-point", LatestObservationAt: "2026-09-18T18:30:00Z"},
+		{RunID: "before", FirstActivityAt: "2026-09-18T17:00:00Z", LatestActivityAt: "2026-09-18T17:30:00Z"},
+		{RunID: "invalid", FirstActivityAt: "invalid", LatestActivityAt: "invalid"},
+	}
+	filtered, warnings := filterKustoRowsTimeRange(rows, start, end)
+	if len(filtered) != 5 || filtered[0].RunID != "spanning" || filtered[1].RunID != "ends-at-start" ||
+		filtered[2].RunID != "point-at-start" || filtered[3].RunID != "metric-point" || filtered[4].RunID != "observation-point" {
+		t.Fatalf("activity overlap and half-open boundaries returned %+v", filtered)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "1 rows without a parseable timestamp") {
+		t.Fatalf("invalid timestamp warning = %v", warnings)
+	}
+}
+
+func TestKustoCatalogRangeKeepsSpanningRunAfterTransport(t *testing.T) {
+	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+				return `[{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"spanning","first_activity_at":"2026-09-18T17:00:00Z","latest_activity_at":"2026-09-18T20:00:00Z","state":"running","has_lifecycle":true}]`, nil
+			}
+			return `[]`, nil
+		},
+	}
+	result, err := source.SearchCatalogRuns(context.Background(), expstore.RunSearchOptions{
+		Workspace: "workspace-a", Start: start, End: end, Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Runs) != 1 || result.Runs[0].RunID != "spanning" {
+		t.Fatalf("spanning catalog run was discarded: %+v", result)
 	}
 }
 

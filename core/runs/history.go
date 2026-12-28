@@ -26,6 +26,8 @@ type HistoryScope struct {
 	LocalQueue  string
 	WorkspaceID string
 	Kind        string
+	Start       time.Time
+	End         time.Time
 	Limit       int
 }
 
@@ -80,6 +82,8 @@ func NewKustoHistoryReader(querier kustoquery.Querier) KustoHistoryReader {
 				LocalQueue:  scope.LocalQueue,
 				WorkspaceID: scope.WorkspaceID,
 				Kind:        scope.Kind,
+				Start:       scope.Start,
+				End:         scope.End,
 				Limit:       scope.Limit,
 			})
 		},
@@ -118,7 +122,8 @@ func (r KustoHistoryReader) GetHistoryTimeline(ctx context.Context, scope Histor
 	}
 	kql, err := expkusto.BuildRunHistoryTimelineQuery(expkusto.RunHistoryQueryOptions{
 		Table: scope.Table, Cluster: scope.Cluster, Namespace: scope.Namespace,
-		LocalQueue: scope.LocalQueue, WorkspaceID: scope.WorkspaceID, Kind: scope.Kind, Limit: scope.Limit,
+		LocalQueue: scope.LocalQueue, WorkspaceID: scope.WorkspaceID, Kind: scope.Kind,
+		Start: scope.Start, End: scope.End, Limit: scope.Limit,
 	}, resourceUID)
 	if err != nil {
 		return nil, fmt.Errorf("build durable history timeline query: %w", err)

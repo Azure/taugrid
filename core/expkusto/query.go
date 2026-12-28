@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 )
@@ -30,6 +31,8 @@ type MetricsQueryOptions struct {
 	StartStep                   *int64
 	EndStep                     *int64
 	Since                       string
+	Start                       time.Time
+	End                         time.Time
 	Ingestion                   string
 	TargetPoints                int
 	Limit                       int
@@ -71,6 +74,8 @@ type RunHistoryQueryOptions struct {
 	LocalQueue  string
 	WorkspaceID string
 	Kind        string
+	Start       time.Time
+	End         time.Time
 	Limit       int
 }
 
@@ -83,6 +88,9 @@ func BuildMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	opts.RunGroupID = strings.TrimSpace(opts.RunGroupID)
 	opts.Since = strings.TrimSpace(opts.Since)
 	opts.Ingestion = strings.ToLower(strings.TrimSpace(opts.Ingestion))
+	if err := validateMetricsTimeRange(opts.Since, opts.Start, opts.End); err != nil {
+		return "", err
+	}
 	if opts.TargetType == "" {
 		opts.TargetType = "auto"
 	}
@@ -94,7 +102,7 @@ func BuildMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	if opts.Ingestion == "" {
 		opts.Ingestion = "projection"
 	}
-	if opts.Since == "" {
+	if opts.Since == "" && opts.Start.IsZero() {
 		opts.Since = "7d"
 	}
 	if opts.Ingestion != "projection" && opts.Ingestion != "remote-write" {
@@ -116,7 +124,9 @@ func BuildMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	fmt.Fprintf(&b, "let target_points = %d;\n", opts.TargetPoints)
 	b.WriteString("let scoped = materialize(\n")
 	b.WriteString(DefaultProjectionTable + "\n")
-	if opts.Since != "" {
+	if !opts.Start.IsZero() {
+		writeMetricsTimeRange(&b, "todatetime(wall_time)", "", opts.Start, opts.End)
+	} else if opts.Since != "" {
 		fmt.Fprintf(&b, "| where exported_at > ago(%s)\n", kqlDuration(opts.Since))
 	}
 	b.WriteString("| extend workspace_id=tostring(parse_json(tostring(tags))['tau_workspace'])\n")
@@ -144,6 +154,9 @@ func BuildTypedMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	opts.TargetType = strings.ToLower(strings.TrimSpace(opts.TargetType))
 	opts.RunGroupID = strings.TrimSpace(opts.RunGroupID)
 	opts.Since = strings.TrimSpace(opts.Since)
+	if err := validateMetricsTimeRange(opts.Since, opts.Start, opts.End); err != nil {
+		return "", err
+	}
 	if opts.TargetType == "" {
 		opts.TargetType = "auto"
 	}
@@ -152,7 +165,7 @@ func BuildTypedMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	default:
 		return "", fmt.Errorf("--target-type must be auto, experiment, run_group, or run")
 	}
-	if opts.Since == "" {
+	if opts.Since == "" && opts.Start.IsZero() {
 		opts.Since = "7d"
 	}
 	if opts.TargetPoints == 0 {
@@ -169,9 +182,7 @@ func BuildTypedMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	fmt.Fprintf(&b, "let target_points = %d;\n", opts.TargetPoints)
 	b.WriteString("let scoped = materialize(\n")
 	b.WriteString(exptelemetry.MetricEventRowsFunction + "()\n")
-	if opts.Since != "" {
-		fmt.Fprintf(&b, "| where wall_time > ago(%s)\n", kqlDuration(opts.Since))
-	}
+	writeMetricsTimeRange(&b, "wall_time", opts.Since, opts.Start, opts.End)
 	writeProjectFilter(&b, "['project']", projects)
 	writeMetricScopeFilters(&b, opts)
 	writeStepRangeFilters(&b, opts)
@@ -196,6 +207,9 @@ func BuildExperimentSearchQuery(opts MetricsQueryOptions) (string, error) {
 	opts.RunGroupID = strings.TrimSpace(opts.RunGroupID)
 	opts.Since = strings.TrimSpace(opts.Since)
 	opts.Ingestion = strings.ToLower(strings.TrimSpace(opts.Ingestion))
+	if err := validateMetricsTimeRange(opts.Since, opts.Start, opts.End); err != nil {
+		return "", err
+	}
 	if opts.TargetType == "" {
 		opts.TargetType = "auto"
 	}
@@ -207,7 +221,7 @@ func BuildExperimentSearchQuery(opts MetricsQueryOptions) (string, error) {
 	if opts.Ingestion == "" {
 		opts.Ingestion = "projection"
 	}
-	if opts.Since == "" {
+	if opts.Since == "" && opts.Start.IsZero() {
 		opts.Since = "7d"
 	}
 	if opts.Ingestion != "projection" && opts.Ingestion != "remote-write" {
@@ -233,9 +247,7 @@ func BuildExperimentSearchQuery(opts MetricsQueryOptions) (string, error) {
 	b.WriteString("| project exported_at, cluster='', source_store_id, metric_file_id, metric_file_path, project_id=tostring(['project']), experiment_id=experimentIdOf, run_group_id, run_id, metric_name, step=tolong(step), wall_time=todatetime(wall_time), value=todouble(value), unit, source, split, tags, workspace_id\n")
 	writeProjectFilter(&b, "project_id", projects)
 	writeMetricFilters(&b, opts)
-	if opts.Since != "" {
-		fmt.Fprintf(&b, "| where wall_time > ago(%s)\n", kqlDuration(opts.Since))
-	}
+	writeMetricsTimeRange(&b, "wall_time", opts.Since, opts.Start, opts.End)
 	b.WriteString("| where isnotnull(step) and isnotnull(value)\n")
 	b.WriteString(");\n")
 	b.WriteString("let deduped = materialize(scoped\n")
@@ -323,6 +335,9 @@ func BuildRunLifecycleQuery(opts RunLifecycleQueryOptions) (string, error) {
 }
 
 func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
+	if err := validateHistoryRange(opts.Start, opts.End); err != nil {
+		return "", err
+	}
 	table := strings.TrimSpace(opts.Table)
 	if table == "" {
 		table = DefaultRunLifecycleTable
@@ -346,7 +361,12 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 	}
 
 	var b strings.Builder
-	b.WriteString("let scoped = materialize(\n")
+	ranged := !opts.Start.IsZero()
+	if ranged {
+		b.WriteString("let retained = materialize(\n")
+	} else {
+		b.WriteString("let scoped = materialize(\n")
+	}
 	b.WriteString(table + "\n")
 	if opts.Cluster != "" {
 		fmt.Fprintf(&b, "| where cluster == %s\n", kqlString(opts.Cluster))
@@ -368,6 +388,11 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 	b.WriteString("| extend observation_identity=iff(isnotempty(observation_id), observation_id, strcat(durable_identity, ':', state, ':', tostring(observed_at)))\n")
 	b.WriteString("| summarize arg_max(observed_at, *) by cluster, namespace, durable_identity, observation_identity\n")
 	b.WriteString(");\n")
+	if ranged {
+		fmt.Fprintf(&b, "let eligible = retained\n| where observed_at >= datetime(%s) and observed_at < datetime(%s)\n| distinct cluster, namespace, durable_identity;\n",
+			opts.Start.UTC().Format(time.RFC3339Nano), opts.End.UTC().Format(time.RFC3339Nano))
+		b.WriteString("let scoped = materialize(\nretained\n| join kind=leftsemi eligible on cluster, namespace, durable_identity\n);\n")
+	}
 	b.WriteString("let latest_by_state = scoped\n")
 	b.WriteString("| extend is_terminal=tolower(state) in ('succeeded', 'failed', 'cancelled')\n")
 	b.WriteString("| summarize arg_max(observed_at, *) by cluster, namespace, durable_identity, is_terminal;\n")
@@ -381,6 +406,9 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 }
 
 func BuildRunHistoryTimelineQuery(opts RunHistoryQueryOptions, resourceUID string) (string, error) {
+	if err := validateHistoryRange(opts.Start, opts.End); err != nil {
+		return "", err
+	}
 	resourceUID = strings.TrimSpace(resourceUID)
 	if resourceUID == "" {
 		return "", fmt.Errorf("resource UID is required")
@@ -416,11 +444,46 @@ func BuildRunHistoryTimelineQuery(opts RunHistoryQueryOptions, resourceUID strin
 		fmt.Fprintf(&b, "| where tolower(owning_resource_kind) == %s\n", kqlString(strings.ToLower(kind)))
 	}
 	fmt.Fprintf(&b, "| where resource_uid == %s\n", kqlString(resourceUID))
+	if !opts.Start.IsZero() {
+		fmt.Fprintf(&b, "| where observed_at >= datetime(%s) and observed_at < datetime(%s)\n",
+			opts.Start.UTC().Format(time.RFC3339Nano), opts.End.UTC().Format(time.RFC3339Nano))
+	}
 	b.WriteString("| project observed_at, observation_id, run_id, durable_id, workspace_id, owning_resource_kind, owning_resource_name, namespace, cluster, local_queue, cluster_queue, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, state, reason, message, artifact_uri, checkpoint_uri, image, image_digest, config_hash, tau_command, result_path, result_pvc\n")
 	b.WriteString("| order by observed_at desc\n")
 	fmt.Fprintf(&b, "| take %d\n", opts.Limit)
 	b.WriteString("| order by observed_at asc\n")
 	return b.String(), nil
+}
+
+func validateHistoryRange(start, end time.Time) error {
+	if start.IsZero() && end.IsZero() {
+		return nil
+	}
+	if start.IsZero() || end.IsZero() || !end.After(start) {
+		return fmt.Errorf("history range requires both bounds and end must be after start")
+	}
+	return nil
+}
+
+func validateMetricsTimeRange(since string, start, end time.Time) error {
+	if start.IsZero() && end.IsZero() {
+		return nil
+	}
+	if strings.TrimSpace(since) != "" {
+		return fmt.Errorf("--since cannot be combined with --start/--end")
+	}
+	if start.IsZero() || end.IsZero() || !end.After(start) || end.Sub(start) > 30*24*time.Hour {
+		return fmt.Errorf("--start and --end must define an increasing range no longer than 30 days")
+	}
+	return nil
+}
+
+func writeMetricsTimeRange(b *strings.Builder, column, since string, start, end time.Time) {
+	if !start.IsZero() {
+		fmt.Fprintf(b, "| where %s >= %s and %s < %s\n", column, kqlDateTime(start), column, kqlDateTime(end))
+	} else if since != "" {
+		fmt.Fprintf(b, "| where %s > ago(%s)\n", column, kqlDuration(since))
+	}
 }
 
 func buildRemoteWriteMetricsQuery(opts MetricsQueryOptions) string {
@@ -429,9 +492,7 @@ func buildRemoteWriteMetricsQuery(opts MetricsQueryOptions) string {
 	fmt.Fprintf(&b, "let target_points = %d;\n", opts.TargetPoints)
 	b.WriteString("let scoped = materialize(\n")
 	b.WriteString(DefaultRemoteWriteTable + "\n")
-	if opts.Since != "" {
-		fmt.Fprintf(&b, "| where Timestamp > ago(%s)\n", kqlDuration(opts.Since))
-	}
+	writeMetricsTimeRange(&b, "Timestamp", opts.Since, opts.Start, opts.End)
 	b.WriteString("| extend workspace_id=tostring(Labels.workspace_id), cluster=tostring(Cluster), source_store_id=tostring(Labels.source_store_id), experiment_id=coalesce(tostring(Labels.experiment_id), tostring(Labels.question_id), ''), ['project']=tostring(Labels['project']), run_group_id=tostring(Labels.run_group_id), run_id=tostring(Labels.run_id), metric_name=tostring(Labels.metric_name), source=tostring(Labels.source), unit=tostring(Labels.unit), split=tostring(Labels.split), metric_file_id=tostring(Labels.metric_file_id), metric_file_path=tostring(Labels.metric_file_path), tags=tostring(Labels.tags), step=tolong(Labels.step), wall_time=Timestamp, value=todouble(Value)\n")
 	writeProjectFilter(&b, "['project']", projects)
 	writeMetricScopeFilters(&b, opts)
@@ -452,9 +513,7 @@ func buildRemoteWriteExperimentSearchQuery(opts MetricsQueryOptions, projects []
 	var b strings.Builder
 	b.WriteString("let latest_metrics = materialize(\n")
 	b.WriteString(DefaultRemoteWriteTable + "\n")
-	if opts.Since != "" {
-		fmt.Fprintf(&b, "| where Timestamp > ago(%s)\n", kqlDuration(opts.Since))
-	}
+	writeMetricsTimeRange(&b, "Timestamp", opts.Since, opts.Start, opts.End)
 	b.WriteString("| extend workspace_id=tostring(Labels.workspace_id), cluster=tostring(Cluster), source_store_id=tostring(Labels.source_store_id), experiment_id=coalesce(tostring(Labels.experiment_id), tostring(Labels.question_id), ''), project_id=tostring(Labels['project']), run_group_id=tostring(Labels.run_group_id), run_id=tostring(Labels.run_id), metric_name=tostring(Labels.metric_name), source=tostring(Labels.source), unit=tostring(Labels.unit), split=tostring(Labels.split), metric_file_id=tostring(Labels.metric_file_id), metric_file_path=tostring(Labels.metric_file_path), tags=tostring(Labels.tags), step=tolong(Labels.step), wall_time=Timestamp, value=todouble(Value)\n")
 	writeProjectFilter(&b, "project_id", projects)
 	writeMetricFilters(&b, opts)
