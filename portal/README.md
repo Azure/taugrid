@@ -142,13 +142,19 @@ freshness, provenance, availability, partial-result warnings, and typed errors.
 Use `window` for a relative duration or `start` and `end` for an absolute
 half-open RFC3339 interval, up to 30 days. Keep the same range when following
 `next_cursor`; relative windows are anchored to the first page until a new
-search starts. Exact run and metric reads are independent of the list range.
+search starts. Exact run and metric reads are independent of the list range
+and of the Kusto discovery lookback: they resolve one run within the
+authorized workspace and project, and return 409 when a run ID is ambiguous.
+A range decides which runs and experiments appear and which metric values they
+show. Lifecycle is the run's latest retained state, so a run that finished
+after the range end still matches `lifecycle=succeeded`.
 Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
 of the selected interval, not its age.
 
 Local history uses recorded run activity and indexed measurement wall times, not
-metric import time. For an existing local store, run
+metric import time. An experiment matches through its runs; its creation time
+counts only when it has no runs. For an existing local store, run
 `taugrid-portal experiment index-measurements --store /path/to/store`. Run another
 batch with `--after-file` set to the reported `next_file` until no continuation
 remains. Review any warnings, then retry without `--after-file` to recheck files
