@@ -67,6 +67,29 @@ afterEach(() => {
 });
 
 describe('typed experiment dashboard', () => {
+  it.each([
+    ['/portal/experiments?q=one&cursor=old', '/experiments/search'],
+    ['/portal/experiments?experiment=exp-one&project=vision&cursor=old', '/experiments/exp-one/runs'],
+  ])('starts a fresh default page for the legacy bookmark %s', async (bookmark, route) => {
+    const queries: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      if (url.pathname.endsWith(route)) queries.push(url.searchParams);
+      return Promise.resolve(json(url.pathname.endsWith('/runs') ? {
+        metadata: metadata(), target: 'exp-one', runs: [], next_cursor: 'fresh',
+      } : {metadata: metadata(), experiments: [], next_cursor: 'fresh'}));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace(bookmark);
+    const next = await screen.findByRole('button', {name: /^Next (experiments|runs)$/});
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries.every(query => query.get('window') === '168h' && !query.has('cursor'))).toBe(true);
+    expect(screen.getByLabelText('location')).not.toHaveTextContent('cursor=');
+    await user.click(next);
+    await waitFor(() => expect(queries.at(-1)?.get('cursor')).toBe('fresh'));
+    expect(queries.at(-1)?.get('window')).toBe('168h');
+  });
+
   it('reports conflicting bookmarked ranges and recovers when a preset is applied', async () => {
     const requests: URLSearchParams[] = [];
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {

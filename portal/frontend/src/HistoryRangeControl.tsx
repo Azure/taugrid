@@ -153,6 +153,7 @@ export function useHistoryRange(defaultWindow: string) {
     if (hasRange) return;
     const params = new URLSearchParams(location.search);
     params.set('window', defaultWindow);
+    params.delete('cursor');
     navigate(location.pathname + `?${params}` + location.hash, { replace: true });
   }, [defaultWindow, hasRange, location.hash, location.pathname, location.search, navigate]);
 
@@ -170,6 +171,7 @@ export function useHistoryRange(defaultWindow: string) {
   return {
     value,
     params,
+    cursor: hasRange ? current.get('cursor') ?? '' : '',
     apply,
     path: (path: string) => historyRangeURL(path, params, { resetCursor: false }),
   };

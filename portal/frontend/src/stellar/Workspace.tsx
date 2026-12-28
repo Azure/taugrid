@@ -57,9 +57,9 @@ function ExperimentDashboard() {
   return <div className="thin-dashboard">
     <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="168h"/>
     <RefreshExperimentData/>
-    <ExperimentSearch range={historyRange.params}/>
+    <ExperimentSearch range={historyRange.params} cursor={historyRange.cursor}/>
     {state.target ? <LegacyTargetResolver targetID={state.target}/> : unresolvedRun ? <RunTargetResolver runID={unresolvedRun}/> : <>
-      {state.experiment && <RunsTable key={`${state.project}:${state.experiment}`} experiment={state.experiment} range={historyRange.params}/>}
+      {state.experiment && <RunsTable key={`${state.project}:${state.experiment}`} experiment={state.experiment} range={historyRange.params} cursor={historyRange.cursor}/>}
       {state.experiment && state.run && <RunDetailPanel key={`${state.project}:${state.experiment}:${state.run}`} experiment={state.experiment} runID={state.run}/>}
       {!state.experiment && <div className="stellar-state">Choose an experiment to load runs.</div>}
     </>}
@@ -151,7 +151,7 @@ function ResolvedRunTarget({ runID, query }: {
   }</QueryState>;
 }
 
-function ExperimentSearch({ range }: { range: URLSearchParams }) {
+function ExperimentSearch({ range, cursor }: { range: URLSearchParams; cursor: string }) {
   const { state, update } = useExperimentURLState();
   const [draft, setDraft] = useState(state.q);
   const [draftProject, setDraftProject] = useState(state.project);
@@ -164,7 +164,7 @@ function ExperimentSearch({ range }: { range: URLSearchParams }) {
   const query = useExperimentsQuery({
     q: state.q,
     project: queryProject,
-    cursor: state.experiment ? '' : state.cursor,
+    cursor: state.experiment ? '' : cursor,
     range,
   });
   return <section className="thin-panel" aria-labelledby="experiment-search-title">
@@ -195,11 +195,11 @@ function ExperimentSearch({ range }: { range: URLSearchParams }) {
   </section>;
 }
 
-function RunsTable({ experiment, range }: { experiment: string; range: URLSearchParams }) {
+function RunsTable({ experiment, range, cursor }: { experiment: string; range: URLSearchParams; cursor: string }) {
   const { state, update } = useExperimentURLState();
   const [draft, setDraft] = useState(state.filter);
   useEffect(() => setDraft(state.filter), [state.filter]);
-  const query = useRunsQuery(experiment, { project: state.project, filter: state.filter, cursor: state.cursor, range });
+  const query = useRunsQuery(experiment, { project: state.project, filter: state.filter, cursor, range });
   return <section className="thin-panel" aria-labelledby="runs-title">
     <h2 id="runs-title">2. Runs</h2>
     <p className="thin-context">{experiment}</p>
