@@ -8,7 +8,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/Azure/taugrid/core v0.0.0
 	github.com/golang/snappy v1.0.0
-	github.com/parquet-go/parquet-go v0.34.0
+	github.com/parquet-go/parquet-go v0.34.1
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
