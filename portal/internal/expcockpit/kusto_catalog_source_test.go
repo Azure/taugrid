@@ -867,3 +867,40 @@ func TestKustoCatalogExperimentSearchScansPastFilteredSourcePage(t *testing.T) {
 		t.Fatalf("runCalls=%d result=%+v", runCalls, result)
 	}
 }
+
+func TestKustoExactReadsRejectRangesCursorsAndMissingIdentity(t *testing.T) {
+	calls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(context.Context, string) (string, error) {
+			calls++
+			return `[]`, nil
+		},
+	}
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for name, opts := range map[string]expstore.RunSearchOptions{
+		"missing run": {ExactRead: true},
+		"since":       {ExactRead: true, ExactRunID: "needle", Since: "30d"},
+		"absolute":    {ExactRead: true, ExactRunID: "needle", Start: start, End: start.Add(time.Hour)},
+		"window":      {ExactRead: true, ExactRunID: "needle", Window: time.Hour},
+		"cursor":      {ExactRead: true, ExactRunID: "needle", CursorAt: "2026-09-16T10:00:00Z", CursorID: "p\x00r"},
+	} {
+		opts.Workspace, opts.Limit = "workspace-a", 2
+		if _, err := source.SearchCatalogRuns(context.Background(), opts); !errors.Is(err, expstore.ErrInvalidArgument) {
+			t.Fatalf("%s: err=%v, want invalid argument", name, err)
+		}
+	}
+	for name, opts := range map[string]SeriesOptions{
+		"missing project":    {ExactRun: true, RunID: "needle", ExperimentID: "experiment-a"},
+		"missing experiment": {ExactRun: true, RunID: "needle", Project: "project-a"},
+		"missing run":        {ExactRun: true, Project: "project-a", ExperimentID: "experiment-a"},
+	} {
+		opts.Workspace, opts.Target, opts.Metric = "workspace-a", "experiment-a", "loss"
+		if _, err := source.BuildTypedSeries(context.Background(), opts); !errors.Is(err, expstore.ErrInvalidArgument) {
+			t.Fatalf("%s: err=%v, want invalid argument", name, err)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid exact reads reached the transport %d times", calls)
+	}
+}

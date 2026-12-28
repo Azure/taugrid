@@ -36,6 +36,11 @@ type CatalogQueryOptions struct {
 	AfterProject      string
 	AfterRunID        string
 	AfterExperimentID string
+	// ExactRun marks a read of run identities the caller already resolved
+	// within its authorized scope. It omits the implicit relative lookback
+	// and therefore requires RunIDs or RunIdentities and rejects explicit
+	// Since/Start/End bounds, so it can never become an unbounded scan.
+	ExactRun bool
 }
 
 type CatalogRunIdentity struct {
@@ -189,7 +194,14 @@ func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions
 	default:
 		return CatalogQueryOptions{}, nil, fmt.Errorf("--target-type must be auto, experiment, run_group, or run")
 	}
-	if opts.Since == "" && opts.Start.IsZero() {
+	if opts.ExactRun {
+		if !hasExactRunID(opts.RunIDs) && len(opts.RunIdentities) == 0 {
+			return CatalogQueryOptions{}, nil, fmt.Errorf("exact run reads require run IDs")
+		}
+		if opts.Since != "" || !opts.Start.IsZero() {
+			return CatalogQueryOptions{}, nil, fmt.Errorf("exact run reads cannot be combined with --since or --start/--end")
+		}
+	} else if opts.Since == "" && opts.Start.IsZero() {
 		opts.Since = "7d"
 	}
 	if opts.Since != "" {

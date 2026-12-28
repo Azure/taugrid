@@ -3830,3 +3830,126 @@ func containsWarning(warnings []string, want string) bool {
 	}
 	return false
 }
+
+// TestV2ExactReadsOpenRunsOlderThanTheDiscoveryLookback follows one run from a
+// historical list into detail, metric catalog, and a step-bounded chart. The
+// fake transport filters like ADX: any relative lookback excludes the run, so
+// each exact read must query by resolved identity without a date predicate.
+func TestV2ExactReadsOpenRunsOlderThanTheDiscoveryLookback(t *testing.T) {
+	const oldRun = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","created_time":"2024-03-01T10:00:00Z","first_activity_at":"2024-03-01T10:00:00Z","latest_activity_at":"2024-03-01T11:00:00Z","state":"succeeded","has_lifecycle":true,"has_metrics":true}`
+	var queries []string
+	server, err := NewServer(Options{
+		Source: "kusto", Workspace: "workspace-a", KustoAllowedProjects: []string{"project-a"}, KustoTargetSince: "90d",
+		KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+			queries = append(queries, query)
+			if strings.Contains(query, "ago(") || !strings.Contains(query, "'project-a'") {
+				return `[]`, nil
+			}
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				rows := []string{}
+				if strings.Contains(query, "'old-run'") || strings.Contains(query, "todatetime('2024-03-01T00:00:00Z')") {
+					rows = append(rows, oldRun)
+				}
+				if strings.Contains(query, "'dup-run'") {
+					rows = append(rows,
+						`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"dup-run","created_time":"2024-03-01T10:00:00Z","state":"succeeded","has_lifecycle":true}`,
+						`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_group_id":"group-b","run_id":"dup-run","created_time":"2024-03-01T10:00:00Z","state":"succeeded","has_lifecycle":true}`)
+				}
+				return "[" + strings.Join(rows, ",") + "]", nil
+			case strings.Contains(query, exptelemetry.MetricEventRowsFunction+"()"):
+				return `[
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":10,"wall_time":"2024-03-01T10:10:00Z","value":0.9},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":20,"wall_time":"2024-03-01T10:20:00Z","value":0.7},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-other","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":15,"wall_time":"2024-03-01T10:15:00Z","value":99}
+				]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") && strings.Contains(query, "'old-run'"):
+				return `[{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","latest_step":30,"latest_value":0.5}]`, nil
+			}
+			return `[]`, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		queries = nil
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	assertExactQueries := func(name string) {
+		t.Helper()
+		if len(queries) == 0 {
+			t.Fatalf("%s issued no source query", name)
+		}
+		for _, query := range queries {
+			if strings.Contains(query, "ago(") {
+				t.Fatalf("%s kept an implicit lookback:\n%s", name, query)
+			}
+			for _, want := range []string{"run_id in ('old-run')", "'project-a'", "workspace_id == 'workspace-a'"} {
+				if !strings.Contains(query, want) {
+					t.Fatalf("%s query missing exact identity predicate %q:\n%s", name, want, query)
+				}
+			}
+		}
+	}
+
+	list := get("/api/v2/stellar/experiments/experiment-a/runs?project=project-a&start=2024-03-01T00:00:00Z&end=2024-03-02T00:00:00Z")
+	var listed v2RunListResponse
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &listed) != nil || len(listed.Runs) != 1 || listed.Runs[0].RunID != "old-run" {
+		t.Fatalf("historical list status=%d body=%s", list.Code, list.Body.String())
+	}
+
+	detail := get("/api/v2/stellar/runs/old-run?project=project-a&target=experiment-a")
+	var detailed v2RunDetailResponse
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &detailed) != nil || detailed.Run.ExperimentID != "experiment-a" {
+		t.Fatalf("detail status=%d body=%s", detail.Code, detail.Body.String())
+	}
+	assertExactQueries("detail")
+
+	catalog := get("/api/v2/stellar/runs/old-run/metrics?project=project-a&target=experiment-a")
+	var metrics v2MetricCatalogResponse
+	if catalog.Code != http.StatusOK || json.Unmarshal(catalog.Body.Bytes(), &metrics) != nil || len(metrics.Metrics) != 1 || metrics.Metrics[0].Name != "loss" {
+		t.Fatalf("metric catalog status=%d body=%s", catalog.Code, catalog.Body.String())
+	}
+	assertExactQueries("metric catalog")
+
+	chart := get("/api/v2/stellar/runs/old-run/series?project=project-a&target=group-a&metric=loss&start_step=10&end_step=20")
+	var series v2SeriesResponse
+	if chart.Code != http.StatusOK || json.Unmarshal(chart.Body.Bytes(), &series) != nil {
+		t.Fatalf("series status=%d body=%s", chart.Code, chart.Body.String())
+	}
+	assertExactQueries("series")
+	if got := fmt.Sprint(series.Points); got != "[{10 0.9} {20 0.7}]" {
+		t.Fatalf("series points = %s; want only the resolved identity within the step bounds", got)
+	}
+	seriesQuery := queries[len(queries)-1]
+	for _, want := range []string{"== 'experiment-a'", "step >= 10", "step <= 20"} {
+		if !strings.Contains(seriesQuery, want) {
+			t.Fatalf("series query missing %q (looser target alias must not widen the read):\n%s", want, seriesQuery)
+		}
+	}
+
+	for name, test := range map[string]struct {
+		path string
+		code int
+	}{
+		"missing":            {"/api/v2/stellar/runs/ghost?project=project-a", http.StatusNotFound},
+		"ambiguous":          {"/api/v2/stellar/runs/dup-run?project=project-a", http.StatusConflict},
+		"mismatched project": {"/api/v2/stellar/runs/old-run?project=project-b&target=experiment-a", http.StatusNotFound},
+		"foreign workspace":  {"/api/v2/stellar/runs/old-run?workspace=workspace-b&project=project-a", http.StatusForbidden},
+	} {
+		if rec := get(test.path); rec.Code != test.code {
+			t.Fatalf("%s: status=%d want %d body=%s", name, rec.Code, test.code, rec.Body.String())
+		}
+	}
+
+	if broad := get("/api/v2/stellar/experiments/experiment-a/runs?project=project-a"); broad.Code != http.StatusOK {
+		t.Fatalf("broad list status=%d body=%s", broad.Code, broad.Body.String())
+	}
+	if len(queries) == 0 || !strings.Contains(queries[0], "ago(90d)") {
+		t.Fatalf("broad discovery lost its configured lookback: %q", queries)
+	}
+}

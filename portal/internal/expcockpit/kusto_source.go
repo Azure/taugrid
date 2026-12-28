@@ -149,6 +149,11 @@ func (s KustoSource) buildSeries(ctx context.Context, opts SeriesOptions, typed 
 	opts.Target = strings.TrimSpace(opts.Target)
 	opts.Metric = strings.TrimSpace(opts.Metric)
 	opts.RunID = strings.TrimSpace(opts.RunID)
+	opts.Project = strings.TrimSpace(opts.Project)
+	opts.ExperimentID = strings.TrimSpace(opts.ExperimentID)
+	if opts.ExactRun && (opts.RunID == "" || opts.Project == "" || opts.ExperimentID == "") {
+		return SeriesDetail{}, fmt.Errorf("%w: exact series reads require a resolved project, experiment, and run", expstore.ErrInvalidArgument)
+	}
 	if opts.Target == "" {
 		return SeriesDetail{}, fmt.Errorf("dashboard target is required")
 	}
@@ -173,7 +178,11 @@ func (s KustoSource) buildSeries(ctx context.Context, opts SeriesOptions, typed 
 		return SeriesDetail{}, err
 	}
 	rows = filterKustoRowsByProjects(rows, projects)
-	rows, _ = filterKustoRows(rows, opts.Target)
+	if opts.ExactRun {
+		rows = filterKustoRowsByIdentity(rows, opts.Project, opts.ExperimentID, opts.RunID)
+	} else {
+		rows, _ = filterKustoRows(rows, opts.Target)
+	}
 	rows = filterKustoSeriesRows(rows, opts)
 	if len(rows) == 0 {
 		return SeriesDetail{}, expstore.ErrNotFound
@@ -258,6 +267,16 @@ func filterKustoSeriesRows(rows []KustoMetricRow, opts SeriesOptions) []KustoMet
 			continue
 		}
 		out = append(out, row)
+	}
+	return out
+}
+
+func filterKustoRowsByIdentity(rows []KustoMetricRow, project, experimentID, runID string) []KustoMetricRow {
+	out := make([]KustoMetricRow, 0, len(rows))
+	for _, row := range rows {
+		if row.Project == project && row.ExperimentID == experimentID && row.RunID == runID {
+			out = append(out, row)
+		}
 	}
 	return out
 }
@@ -493,6 +512,19 @@ func normalizeKustoRunSearchOptions(opts expstore.RunSearchOptions) expstore.Run
 	opts.State = normalizeKustoLifecycle(opts.State)
 	opts.Lifecycle = normalizeKustoLifecycle(opts.Lifecycle)
 	return opts
+}
+
+// validateKustoExactRead keeps exact reads narrow: they omit the discovery
+// lookback only because they name one run and carry no range or cursor.
+func validateKustoExactRead(opts expstore.RunSearchOptions) error {
+	if opts.ExactRunID == "" {
+		return fmt.Errorf("%w: exact run reads require a run ID", expstore.ErrInvalidArgument)
+	}
+	if strings.TrimSpace(opts.Since) != "" || !opts.Start.IsZero() || !opts.End.IsZero() || opts.Window != 0 ||
+		opts.CursorAt != "" || opts.CursorID != "" {
+		return fmt.Errorf("%w: exact run reads cannot be combined with time ranges or cursors", expstore.ErrInvalidArgument)
+	}
+	return nil
 }
 
 func validateKustoSearchRange(since string, start, end time.Time) error {
@@ -892,7 +924,11 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	if err != nil {
 		return expstore.RunSearchResult{}, err
 	}
-	if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
+	if opts.ExactRead {
+		if err := validateKustoExactRead(opts); err != nil {
+			return expstore.RunSearchResult{}, err
+		}
+	} else if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
 		opts.Since = s.effectiveTargetSince()
 	}
 	if opts.Since != "" {
@@ -915,7 +951,7 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: firstNonEmptyString(opts.ExactExperimentID, opts.Target),
 			TargetType: catalogTargetType(opts), RunIDs: compactExactRunID(opts.ExactRunID),
 			RunGroupID: opts.RunGroupID, MetricNames: opts.MetricNames, Since: opts.Since,
-			Start: opts.Start, End: opts.End,
+			Start: opts.Start, End: opts.End, ExactRun: opts.ExactRead,
 			Limit: sourceBatchSize, AfterAt: afterAt, AfterProject: afterProject, AfterRunID: afterRun,
 		})
 		if err != nil {
@@ -1007,6 +1043,7 @@ func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []st
 		Since:         opts.Since,
 		Start:         opts.Start,
 		End:           opts.End,
+		ExactRun:      opts.ExactRead,
 		Limit:         1000,
 	})
 	if err != nil {
@@ -1703,6 +1740,14 @@ func (s KustoSource) buildKustoSeriesQueryForSource(ctx context.Context, opts Se
 		TargetPoints:                targetPoints,
 		Raw:                         raw,
 		IncludeValidationMilestones: !raw,
+	}
+	if opts.ExactRun {
+		// The run identity was resolved under the authorized scope, so read
+		// it by that identity rather than the request's target alias and
+		// without the relative discovery lookback.
+		queryOptions.Since = ""
+		queryOptions.ExactRun = true
+		queryOptions.Target, queryOptions.TargetType = opts.ExperimentID, "experiment"
 	}
 	var query string
 	if typed {

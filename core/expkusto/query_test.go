@@ -798,3 +798,55 @@ func TestTelemetryNameConstantsPreserveKustoContracts(t *testing.T) {
 		t.Fatalf("projection schema must not name hosted remote-write metric %q:\n%s", defaultRemoteWriteMetricName, projection)
 	}
 }
+
+func TestExactRunMetricReadsOmitOnlyTheImplicitLookback(t *testing.T) {
+	startStep, endStep := int64(100), int64(200)
+	base := MetricsQueryOptions{
+		WorkspaceID: "workspace-a", Projects: []string{"project-a"}, Target: "experiment-a", TargetType: "experiment",
+		RunIDs: []string{"needle"}, MetricNames: []string{"train/loss"}, StartStep: &startStep, EndStep: &endStep,
+		TargetPoints: MinTargetPoints, ExactRun: true,
+	}
+	builders := map[string]func(MetricsQueryOptions) (string, error){
+		"typed": BuildTypedMetricsQuery,
+		"projection": func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "projection"
+			return BuildMetricsQuery(opts)
+		},
+		"remote-write": func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "remote-write"
+			return BuildMetricsQuery(opts)
+		},
+	}
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for name, build := range builders {
+		query, err := build(base)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(query, "ago(") || strings.Contains(query, ">= todatetime(") {
+			t.Fatalf("%s exact read kept a time predicate:\n%s", name, query)
+		}
+		for _, want := range []string{"run_id in ('needle')", "== 'experiment-a'", "step >= 100", "step <= 200", "workspace_id == 'workspace-a'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s exact read missing %q:\n%s", name, want, query)
+			}
+		}
+		broad := base
+		broad.ExactRun = false
+		if query, err := build(broad); err != nil || !strings.Contains(query, "ago(7d)") {
+			t.Fatalf("%s non-exact read lost its default lookback (err=%v):\n%s", name, err, query)
+		}
+		for reason, mutate := range map[string]func(*MetricsQueryOptions){
+			"missing run": func(opts *MetricsQueryOptions) { opts.RunIDs = nil },
+			"blank run":   func(opts *MetricsQueryOptions) { opts.RunIDs = []string{""} },
+			"since":       func(opts *MetricsQueryOptions) { opts.Since = "30d" },
+			"absolute":    func(opts *MetricsQueryOptions) { opts.Start, opts.End = start, start.Add(time.Hour) },
+		} {
+			opts := base
+			mutate(&opts)
+			if _, err := build(opts); err == nil {
+				t.Fatalf("%s %s: exact metric read was accepted", name, reason)
+			}
+		}
+	}
+}

@@ -315,23 +315,28 @@ type RunSearchOptions struct {
 	Target            string
 	ExactExperimentID string
 	ExactRunID        string
-	Workspace         string
-	Query             string
-	Project           string
-	RunGroupID        string
-	State             string
-	Lifecycle         string
-	Tags              map[string]string
-	MetricNames       []string
-	MetricFilters     []MetricFilter
-	Since             string
-	Start             time.Time
-	End               time.Time
-	Window            time.Duration
-	Limit             int
-	MinStep           *int64
-	CursorAt          string
-	CursorID          string
+	// ExactRead resolves ExactRunID within the authorized scope without
+	// the source's implicit discovery lookback. It is for detail, metric
+	// catalog, and series reads of an already-selected run; it cannot be
+	// combined with time bounds or cursors.
+	ExactRead     bool
+	Workspace     string
+	Query         string
+	Project       string
+	RunGroupID    string
+	State         string
+	Lifecycle     string
+	Tags          map[string]string
+	MetricNames   []string
+	MetricFilters []MetricFilter
+	Since         string
+	Start         time.Time
+	End           time.Time
+	Window        time.Duration
+	Limit         int
+	MinStep       *int64
+	CursorAt      string
+	CursorID      string
 }
 
 type RunClassification struct {

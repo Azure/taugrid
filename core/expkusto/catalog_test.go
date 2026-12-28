@@ -267,3 +267,54 @@ func assertCatalogProjectColumnEscaped(t *testing.T, query string) {
 		}
 	}
 }
+
+func TestExactRunCatalogReadsOmitOnlyTheImplicitLookback(t *testing.T) {
+	identity := []CatalogRunIdentity{{Project: "project-a", ExperimentID: "experiment-a", RunID: "needle"}}
+	runQuery, err := BuildRunCatalogQuery(CatalogQueryOptions{
+		WorkspaceID: "workspace-a", Projects: []string{"project-a"}, RunIDs: []string{"needle"}, ExactRun: true, Limit: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seriesQuery, err := BuildSeriesCatalogQuery(CatalogQueryOptions{
+		WorkspaceID: "workspace-a", Projects: []string{"project-a"}, RunIDs: []string{"needle"},
+		RunIdentities: identity, ExactRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, query := range map[string]string{"run": runQuery, "series": seriesQuery} {
+		if strings.Contains(query, "ago(") || strings.Contains(query, "latest_activity_at >") ||
+			strings.Contains(query, "todatetime(") && strings.Contains(query, "latest_activity_at >=") {
+			t.Fatalf("%s exact read kept a time predicate:\n%s", name, query)
+		}
+		for _, want := range []string{"workspace_id == 'workspace-a'", "run_id in ('needle')"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s exact read missing %q:\n%s", name, want, query)
+			}
+		}
+	}
+	if !strings.Contains(seriesQuery, "experiment_id == 'experiment-a'") {
+		t.Fatalf("series exact read lost its resolved identity:\n%s", seriesQuery)
+	}
+
+	broad, err := BuildRunCatalogQuery(CatalogQueryOptions{WorkspaceID: "workspace-a", RunIDs: []string{"needle"}})
+	if err != nil || !strings.Contains(broad, "latest_activity_at > ago(7d)") {
+		t.Fatalf("non-exact read lost its default lookback (err=%v):\n%s", err, broad)
+	}
+
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for name, opts := range map[string]CatalogQueryOptions{
+		"missing run": {ExactRun: true},
+		"blank run":   {ExactRun: true, RunIDs: []string{" "}},
+		"since":       {ExactRun: true, RunIDs: []string{"needle"}, Since: "30d"},
+		"absolute":    {ExactRun: true, RunIDs: []string{"needle"}, Start: start, End: start.Add(time.Hour)},
+	} {
+		if _, err := BuildRunCatalogQuery(opts); err == nil {
+			t.Fatalf("%s: exact run catalog query was accepted", name)
+		}
+		if _, err := BuildSeriesCatalogQuery(opts); err == nil {
+			t.Fatalf("%s: exact series catalog query was accepted", name)
+		}
+	}
+}

@@ -38,6 +38,11 @@ type MetricsQueryOptions struct {
 	Limit                       int
 	Raw                         bool
 	IncludeValidationMilestones bool
+	// ExactRun marks a metric read for run IDs the caller already resolved
+	// within its authorized scope. It omits the implicit relative lookback
+	// and therefore requires RunIDs and rejects explicit Since/Start/End
+	// bounds; step filters and point budgets still apply.
+	ExactRun bool
 }
 
 type MetricsQueryResult struct {
@@ -102,8 +107,8 @@ func BuildMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	if opts.Ingestion == "" {
 		opts.Ingestion = "projection"
 	}
-	if opts.Since == "" && opts.Start.IsZero() {
-		opts.Since = "7d"
+	if err := applyMetricsLookback(&opts); err != nil {
+		return "", err
 	}
 	if opts.Ingestion != "projection" && opts.Ingestion != "remote-write" {
 		return "", fmt.Errorf("--ingestion must be projection or remote-write")
@@ -165,8 +170,8 @@ func BuildTypedMetricsQuery(opts MetricsQueryOptions) (string, error) {
 	default:
 		return "", fmt.Errorf("--target-type must be auto, experiment, run_group, or run")
 	}
-	if opts.Since == "" && opts.Start.IsZero() {
-		opts.Since = "7d"
+	if err := applyMetricsLookback(&opts); err != nil {
+		return "", err
 	}
 	if opts.TargetPoints == 0 {
 		opts.TargetPoints = DefaultTargetPoints
@@ -476,6 +481,33 @@ func validateMetricsTimeRange(since string, start, end time.Time) error {
 		return fmt.Errorf("--start and --end must define an increasing range no longer than 30 days")
 	}
 	return nil
+}
+
+// applyMetricsLookback applies the implicit seven-day lookback to unbounded
+// metric reads, except exact-run reads, which must name their runs.
+func applyMetricsLookback(opts *MetricsQueryOptions) error {
+	if opts.ExactRun {
+		if !hasExactRunID(opts.RunIDs) {
+			return fmt.Errorf("exact run reads require run IDs")
+		}
+		if opts.Since != "" || !opts.Start.IsZero() {
+			return fmt.Errorf("exact run reads cannot be combined with --since or --start/--end")
+		}
+		return nil
+	}
+	if opts.Since == "" && opts.Start.IsZero() {
+		opts.Since = "7d"
+	}
+	return nil
+}
+
+func hasExactRunID(runIDs []string) bool {
+	for _, runID := range runIDs {
+		if strings.TrimSpace(runID) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func writeMetricsTimeRange(b *strings.Builder, column, since string, start, end time.Time) {

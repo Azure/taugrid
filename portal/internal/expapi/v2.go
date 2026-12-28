@@ -540,6 +540,7 @@ func (s *Server) handleV2Series(w http.ResponseWriter, r *http.Request, runID st
 		return
 	}
 	opts.RunID = runID
+	opts.Project, opts.ExperimentID, opts.ExactRun = run.Project, run.ExperimentID, true
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
 	series, err := s.buildV2Series(ctx, r, opts)
@@ -573,7 +574,7 @@ func (s *Server) v2ExactRun(r *http.Request, source, workspace, runID string) (s
 	project := strings.TrimSpace(r.URL.Query().Get("project"))
 	target := strings.TrimSpace(r.URL.Query().Get("target"))
 	opts := expstore.RunSearchOptions{
-		Target: target, ExactRunID: runID, Workspace: workspace, Project: project, Limit: 2,
+		Target: target, ExactRunID: runID, ExactRead: true, Workspace: workspace, Project: project, Limit: 2,
 	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
