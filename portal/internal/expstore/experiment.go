@@ -168,6 +168,16 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 	if err != nil {
 		return ExperimentSearchResult{}, err
 	}
+	var incomplete bool
+	if !opts.Start.IsZero() {
+		incomplete, err = s.measurementIndexIncomplete(ctx, opts.Workspace, opts.Project, "")
+		if err != nil {
+			return ExperimentSearchResult{}, fmt.Errorf("check measurement index coverage: %w", err)
+		}
+		if incomplete {
+			metricBackfill.Warnings = append(metricBackfill.Warnings, measurementIndexWarning)
+		}
+	}
 	experiments, err := s.experimentCandidates(ctx, opts)
 	if err != nil {
 		return ExperimentSearchResult{}, err
@@ -193,13 +203,14 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 	warnings := append([]string{}, indexResult.Warnings...)
 	warnings = append(warnings, metricBackfill.Warnings...)
 	return ExperimentSearchResult{
-		SchemaVersion: ExperimentSearchSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		StorePath:     s.Root,
-		Total:         len(summaries),
-		Truncated:     truncated,
-		Experiments:   summaries,
-		Warnings:      warnings,
+		MeasurementIndexIncomplete: incomplete,
+		SchemaVersion:              ExperimentSearchSchemaVersion,
+		GeneratedAt:                time.Now().UTC().Format(time.RFC3339),
+		StorePath:                  s.Root,
+		Total:                      len(summaries),
+		Truncated:                  truncated,
+		Experiments:                summaries,
+		Warnings:                   warnings,
 	}, nil
 }
 
@@ -287,17 +298,15 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 ))`)
 		args = append(args, since, since)
 	} else if !opts.Start.IsZero() {
+		predicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
 		clauses = append(clauses, "("+timeRangePredicate("e.created_at")+" OR "+
 			timeRangePredicate("e.updated_at")+" OR EXISTS ("+
 			"SELECT 1 FROM workspace_run_experiments re JOIN runs r ON r.run_id = re.run_id "+
-			"WHERE re.experiment_id = e.experiment_id AND ("+
-			timeRangePredicate("r.created_at")+" OR "+timeRangePredicate("r.started_at")+" OR "+
-			timeRangePredicate("r.completed_at")+" OR EXISTS ("+
-			"SELECT 1 FROM events ev WHERE ev.run_id = r.run_id AND "+timeRangePredicate("ev.time")+") OR EXISTS ("+
-			"SELECT 1 FROM metric_files mf WHERE mf.run_id = r.run_id AND "+timeRangePredicate("mf.created_at")+"))) )")
-		for range 7 {
-			args = append(args, timeRangeArgs(opts.Start, opts.End)...)
-		}
+			"WHERE re.experiment_id = e.experiment_id AND "+predicate+"))")
+		bounds := timeRangeArgs(opts.Start, opts.End)
+		args = append(args, bounds...)
+		args = append(args, bounds...)
+		args = append(args, rangeArgs...)
 	}
 	where := ""
 	if len(clauses) > 0 {

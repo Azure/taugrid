@@ -207,16 +207,17 @@ type EventRecord struct {
 }
 
 type RecordRunDataOptions struct {
-	Run             RunRecord
-	RunContext      *RunContextRecord
-	Configs         []ConfigRecord
-	Tags            []TagRecord
-	Artifacts       []ArtifactRecord
-	MetricFiles     []MetricFileRecord
-	MetricSummaries []MetricSummaryRecord
-	IdempotencyKey  string
-	Command         string
-	RequestHash     string
+	Run              RunRecord
+	RunContext       *RunContextRecord
+	Configs          []ConfigRecord
+	Tags             []TagRecord
+	Artifacts        []ArtifactRecord
+	MetricFiles      []MetricFileRecord
+	MetricSummaries  []MetricSummaryRecord
+	MetricRowsByFile map[string][]MetricRow `json:"-"`
+	IdempotencyKey   string
+	Command          string
+	RequestHash      string
 }
 
 type RecordRunDataResult struct {
@@ -356,14 +357,15 @@ type RunSearchRun struct {
 }
 
 type RunSearchResult struct {
-	SchemaVersion string         `json:"schema_version"`
-	GeneratedAt   string         `json:"generated_at"`
-	StorePath     string         `json:"store_path"`
-	Target        string         `json:"target,omitempty"`
-	Total         int            `json:"total"`
-	Truncated     bool           `json:"truncated,omitempty"`
-	Runs          []RunSearchRun `json:"runs"`
-	Warnings      []string       `json:"warnings,omitempty"`
+	MeasurementIndexIncomplete bool           `json:"-"`
+	SchemaVersion              string         `json:"schema_version"`
+	GeneratedAt                string         `json:"generated_at"`
+	StorePath                  string         `json:"store_path"`
+	Target                     string         `json:"target,omitempty"`
+	Total                      int            `json:"total"`
+	Truncated                  bool           `json:"truncated,omitempty"`
+	Runs                       []RunSearchRun `json:"runs"`
+	Warnings                   []string       `json:"warnings,omitempty"`
 }
 
 type ExperimentSearchOptions struct {
@@ -395,13 +397,14 @@ type ExperimentSummary struct {
 }
 
 type ExperimentSearchResult struct {
-	SchemaVersion string              `json:"schema_version"`
-	GeneratedAt   string              `json:"generated_at"`
-	StorePath     string              `json:"store_path"`
-	Total         int                 `json:"total"`
-	Truncated     bool                `json:"truncated,omitempty"`
-	Experiments   []ExperimentSummary `json:"experiments"`
-	Warnings      []string            `json:"warnings,omitempty"`
+	MeasurementIndexIncomplete bool                `json:"-"`
+	SchemaVersion              string              `json:"schema_version"`
+	GeneratedAt                string              `json:"generated_at"`
+	StorePath                  string              `json:"store_path"`
+	Total                      int                 `json:"total"`
+	Truncated                  bool                `json:"truncated,omitempty"`
+	Experiments                []ExperimentSummary `json:"experiments"`
+	Warnings                   []string            `json:"warnings,omitempty"`
 }
 
 type QueryResult struct {

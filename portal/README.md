@@ -147,6 +147,14 @@ Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
 of the selected interval, not its age.
 
+Local history uses recorded run activity and indexed measurement wall times, not
+metric import time. For an existing local store, run
+`taugrid-portal experiment index-measurements --store /path/to/store`. Run another
+batch with `--after-file` set to the reported `next_file` until no continuation
+remains. Review any warnings, then retry without `--after-file` to recheck files
+that could not be indexed. Historical searches flag incomplete coverage until
+the local index is ready. The command does not change the original metrics.
+
 The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
 to 30 days or both `start` and `end` aligned to whole UTC hours. It returns
 HTTP 400 for an invalid window instead of substituting the default; values

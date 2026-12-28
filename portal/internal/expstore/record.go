@@ -94,6 +94,25 @@ func (s *Store) recordRunDataLocked(ctx context.Context, opts RecordRunDataOptio
 	if err != nil {
 		return RecordRunDataResult{}, err
 	}
+	for _, file := range createdMetricFiles {
+		if rows, supplied := opts.MetricRowsByFile[file.FileID]; supplied {
+			if int64(len(rows)) != file.RowCount {
+				return RecordRunDataResult{}, fmt.Errorf("measurement index: row count does not match file %q", file.FileID)
+			}
+			if err := indexMetricMeasurements(ctx, tx, file, func(add func(int64) error) error {
+				for _, row := range rows {
+					if row.WallTime != nil {
+						if err := add(*row.WallTime); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				return RecordRunDataResult{}, fmt.Errorf("index measurements for %q: %w", file.FileID, err)
+			}
+		}
+	}
 	metricSummaries := metricSummariesForFiles(opts.MetricSummaries, createdMetricFiles)
 	createdMetricSummaries, err := ensureMetricSummaryRecordsTx(ctx, tx, metricSummaries, createdMetricFiles)
 	if err != nil {

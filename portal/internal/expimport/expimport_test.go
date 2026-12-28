@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,50 @@ import (
 
 	"github.com/Azure/taugrid/portal/internal/expstore"
 )
+
+func TestDelayedJSONLMeasurementsDriveHistoricalMembership(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "initial", Project: "research", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := time.Date(2025, 7, 17, 18, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		id        string
+		timestamp time.Time
+	}{
+		{"match", start.Add(time.Second)},
+		{"gap", start.Add(time.Hour)},
+	} {
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+			RunID: test.id, ExperimentID: test.id, Project: "research", RunGroupID: "batch",
+			CreatedAt: "2025-07-17T15:00:00Z", State: "succeeded",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := filepath.Join(t.TempDir(), "history.jsonl")
+		writeJSONLLines(t, history,
+			fmt.Sprintf(`{"_step":100,"_timestamp":%d,"loss":0.4}`, start.Add(-time.Hour).Unix()),
+			fmt.Sprintf(`{"_step":10,"_timestamp":%d,"loss":0.2}`, test.timestamp.Unix()))
+		_, err = ImportJSONL(ctx, store, JSONLImportOptions{
+			RunID: test.id, ExperimentID: test.id, Project: "research", RunGroupID: "batch", History: []string{history}, SkipArtifacts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := start.Add(2 * time.Second)
+	runs, err := store.SearchRuns(ctx, expstore.RunSearchOptions{Project: "research", Start: start, End: end, Limit: 1})
+	if err != nil || len(runs.Runs) != 1 || runs.Runs[0].RunID != "match" || runs.Truncated {
+		t.Fatalf("historical runs: %+v, %v", runs, err)
+	}
+	experiments, err := store.SearchExperiments(ctx, expstore.ExperimentSearchOptions{Project: "research", Start: start, End: end, Limit: 1})
+	if err != nil || len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "match" || experiments.Truncated {
+		t.Fatalf("historical experiments: %+v, %v", experiments, err)
+	}
+}
 
 func TestImportJSONLWritesResearchMetricHistory(t *testing.T) {
 	ctx := context.Background()

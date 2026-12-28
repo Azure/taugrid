@@ -671,6 +671,47 @@ func TestV2CatalogFunctionsSurfaceFailure(t *testing.T) {
 	}
 }
 
+func TestV2LocalMeasurementCoverageIsPartial(t *testing.T) {
+	ctx := t.Context()
+	root := filepath.Join(t.TempDir(), "local-history")
+	store, _, err := expstore.Init(ctx, root, expstore.InitOptions{Name: "initial", Project: "research", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.RecordRunData(ctx, expstore.RecordRunDataOptions{
+		Run: expstore.RunRecord{
+			RunID: "run-a", ExperimentID: "experiment-a", Project: "research", RunGroupID: "batch",
+			CreatedAt: "2025-07-17T15:00:00Z", State: "succeeded",
+		},
+		MetricFiles: []expstore.MetricFileRecord{{
+			FileID: "needs-index", RunID: "run-a", Format: "parquet", SchemaVersion: expstore.MetricSchemaVersion,
+			Path: "unused.parquet", CreatedAt: "2025-07-17T15:00:00Z", RowCount: 1,
+		}},
+	})
+	closeErr := store.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("prepare old packet: %v, %v", err, closeErr)
+	}
+	server, err := NewServer(Options{Source: "local", StorePath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/api/v2/stellar/experiments/search",
+		"/api/v2/stellar/experiments/experiment-a/runs",
+	} {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?start=2025-07-17T18:00:00Z&end=2025-07-17T19:00:00Z", nil))
+		var envelope struct {
+			Metadata v2Metadata `json:"metadata"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &envelope) != nil ||
+			!envelope.Metadata.Partial || !strings.Contains(rec.Body.String(), "index-measurements") {
+			t.Fatalf("expected incomplete coverage for %s, got %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
 func TestV2DiscoveryRangeLimitReturnsClientError(t *testing.T) {
 	calls := 0
 	server, err := NewServer(Options{

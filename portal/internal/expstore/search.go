@@ -59,12 +59,24 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	if err != nil {
 		return RunSearchResult{}, err
 	}
+	var incomplete bool
+	if !opts.Start.IsZero() {
+		incomplete, err = s.measurementIndexIncomplete(ctx, opts.Workspace, opts.Project, opts.ExactExperimentID)
+		if err != nil {
+			return RunSearchResult{}, fmt.Errorf("check measurement index coverage: %w", err)
+		}
+		if incomplete {
+			backfill.Warnings = append(backfill.Warnings, measurementIndexWarning)
+		}
+	}
 	where, args, err := s.runSearchWhere(ctx, opts)
 	if err != nil {
 		return RunSearchResult{}, err
 	}
 	if opts.Lifecycle != "" {
-		return s.searchRunsByLifecycle(ctx, opts, where, args, backfill)
+		result, err := s.searchRunsByLifecycle(ctx, opts, where, args, backfill)
+		result.MeasurementIndexIncomplete = incomplete
+		return result, err
 	}
 	sqlLimit := opts.Limit + 1
 	runs, err := s.runRecordsWhere(ctx, where, args, sqlLimit)
@@ -86,14 +98,15 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 		total = len(runs)
 	}
 	return RunSearchResult{
-		SchemaVersion: RunSearchSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		StorePath:     s.Root,
-		Target:        strings.TrimSpace(opts.Target),
-		Total:         total,
-		Truncated:     truncated,
-		Runs:          searchRuns,
-		Warnings:      backfill.Warnings,
+		MeasurementIndexIncomplete: incomplete,
+		SchemaVersion:              RunSearchSchemaVersion,
+		GeneratedAt:                time.Now().UTC().Format(time.RFC3339),
+		StorePath:                  s.Root,
+		Target:                     strings.TrimSpace(opts.Target),
+		Total:                      total,
+		Truncated:                  truncated,
+		Runs:                       searchRuns,
+		Warnings:                   backfill.Warnings,
 	}, nil
 }
 
@@ -308,13 +321,9 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		clauses = append(clauses, "r.created_at >= ?")
 		args = append(args, since)
 	} else if !opts.Start.IsZero() {
-		clauses = append(clauses, "("+timeRangePredicate("r.created_at")+" OR "+
-			timeRangePredicate("r.started_at")+" OR "+timeRangePredicate("r.completed_at")+" OR EXISTS ("+
-			"SELECT 1 FROM events e WHERE e.run_id = r.run_id AND "+timeRangePredicate("e.time")+") OR EXISTS ("+
-			"SELECT 1 FROM metric_files mf WHERE mf.run_id = r.run_id AND "+timeRangePredicate("mf.created_at")+"))")
-		for range 5 {
-			args = append(args, timeRangeArgs(opts.Start, opts.End)...)
-		}
+		predicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
+		clauses = append(clauses, predicate)
+		args = append(args, rangeArgs...)
 	}
 	if opts.CursorAt != "" || opts.CursorID != "" {
 		project, runID, err := searchCursorParts(opts.CursorAt, opts.CursorID)

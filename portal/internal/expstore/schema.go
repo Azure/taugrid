@@ -190,6 +190,17 @@ CREATE TABLE IF NOT EXISTS metric_summary_files (
   summarized_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS metric_measurements (
+  run_id TEXT NOT NULL,
+  wall_time_us INTEGER NOT NULL,
+  file_id TEXT NOT NULL,
+  PRIMARY KEY (run_id, wall_time_us, file_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS metric_measurement_files (
+  file_id TEXT PRIMARY KEY
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(run_group_id);
 CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
 CREATE INDEX IF NOT EXISTS idx_experiments_project ON experiments(project);
