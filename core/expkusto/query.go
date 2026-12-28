@@ -260,11 +260,24 @@ func BuildExperimentSearchQuery(opts MetricsQueryOptions) (string, error) {
 	b.WriteString("let top_experiments = deduped\n")
 	b.WriteString("| summarize latest_wall_time=max(wall_time) by project_id, experiment_id, workspace_id\n")
 	fmt.Fprintf(&b, "| top %d by latest_wall_time desc;\n", opts.Limit+1)
-	b.WriteString("deduped\n")
+	if opts.Start.IsZero() {
+		b.WriteString("deduped\n")
+		b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id\n")
+		b.WriteString("| summarize arg_max(wall_time, *) by project_id, experiment_id, run_group_id, run_id, metric_name, workspace_id\n")
+		b.WriteString("| order by wall_time desc, project_id asc, run_group_id asc, run_id asc, metric_name asc\n")
+		writeExperimentSearchProjection(&b, "project_id")
+		return b.String(), nil
+	}
+	b.WriteString("let page = materialize(deduped\n")
 	b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id\n")
-	b.WriteString("| summarize arg_max(wall_time, *) by project_id, experiment_id, run_group_id, run_id, metric_name, workspace_id\n")
-	b.WriteString("| order by wall_time desc, project_id asc, run_group_id asc, run_id asc, metric_name asc\n")
-	writeExperimentSearchProjection(&b, "project_id")
+	b.WriteString("| summarize arg_max(wall_time, *) by project_id, experiment_id, run_group_id, run_id, metric_name, workspace_id);\n")
+	writeRetainedLifecycleEvidence(&b, opts, projects, func(b *strings.Builder) {
+		b.WriteString(DefaultProjectionTable + "\n")
+		b.WriteString("| where run_id in (page_run_ids)\n")
+		b.WriteString("| extend workspace_id=tostring(parse_json(tostring(tags))['tau_workspace'])\n")
+		b.WriteString("| extend experimentIdOf=iff(isempty(column_ifexists('experiment_id', '')), column_ifexists('question_id', ''), column_ifexists('experiment_id', ''))\n")
+		b.WriteString("| project project_id=tostring(['project']), experiment_id=experimentIdOf, run_group_id, run_id, metric_name, step=tolong(step), wall_time=todatetime(wall_time), value=todouble(value), tags, workspace_id\n")
+	})
 	return b.String(), nil
 }
 
@@ -557,10 +570,20 @@ func buildRemoteWriteExperimentSearchQuery(opts MetricsQueryOptions, projects []
 	b.WriteString("let top_experiments = latest_metrics\n")
 	b.WriteString("| summarize latest_wall_time=max(wall_time) by project_id, experiment_id, workspace_id\n")
 	fmt.Fprintf(&b, "| top %d by latest_wall_time desc;\n", opts.Limit+1)
-	b.WriteString("latest_metrics\n")
-	b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id\n")
-	b.WriteString("| order by wall_time desc, project_id asc, run_group_id asc, run_id asc, metric_name asc\n")
-	writeExperimentSearchProjection(&b, "project_id")
+	if opts.Start.IsZero() {
+		b.WriteString("latest_metrics\n")
+		b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id\n")
+		b.WriteString("| order by wall_time desc, project_id asc, run_group_id asc, run_id asc, metric_name asc\n")
+		writeExperimentSearchProjection(&b, "project_id")
+		return b.String()
+	}
+	b.WriteString("let page = materialize(latest_metrics\n")
+	b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id);\n")
+	writeRetainedLifecycleEvidence(&b, opts, projects, func(b *strings.Builder) {
+		b.WriteString(DefaultRemoteWriteTable + "\n")
+		b.WriteString("| where tostring(Labels.run_id) in (page_run_ids)\n")
+		b.WriteString("| project workspace_id=tostring(Labels.workspace_id), experiment_id=coalesce(tostring(Labels.experiment_id), tostring(Labels.question_id), ''), project_id=tostring(Labels['project']), run_group_id=tostring(Labels.run_group_id), run_id=tostring(Labels.run_id), metric_name=tostring(Labels.metric_name), step=tolong(Labels.step), wall_time=Timestamp, value=todouble(Value), tags=tostring(Labels.tags)\n")
+	})
 	return b.String()
 }
 
@@ -667,6 +690,35 @@ func writeMetricsResult(b *strings.Builder, opts MetricsQueryOptions) {
 		b.WriteString("| extend validation_milestone=false\n")
 	}
 	b.WriteString("| extend point_count=source_point_count, min_value=value, max_value=value\n")
+}
+
+// writeRetainedLifecycleEvidence finishes a ranged legacy search. The range
+// selects the page's run identities; retained lifecycle evidence for exactly
+// those identities is then read without the range so a run whose terminal
+// marker or later samples fall after the range keeps its lifecycle. Evidence is
+// bounded to the latest run_status marker and the latest later sample time per
+// identity, flagged with lifecycle_evidence, and returned in the same query so
+// a failure to read it fails the search instead of degrading silently.
+func writeRetainedLifecycleEvidence(b *strings.Builder, opts MetricsQueryOptions, projects []string, source func(*strings.Builder)) {
+	identity := "workspace_id, project_id, experiment_id, run_group_id, run_id"
+	b.WriteString("let page_runs = page | where isnotempty(run_id) | distinct " + identity + ";\n")
+	b.WriteString("let page_run_ids = page_runs | distinct run_id;\n")
+	b.WriteString("let retained = materialize(\n")
+	source(b)
+	writeProjectFilter(b, "project_id", projects)
+	writeMetricScopeFilters(b, opts)
+	b.WriteString("| where isnotnull(wall_time)\n")
+	b.WriteString("| where metric_name == " + kqlString(RunStatusMetricName) + " or (wall_time >= " + kqlDateTime(opts.End) + " and isnotnull(step) and isnotnull(value))\n")
+	b.WriteString("| join kind=leftsemi (page_runs) on " + identity + ");\n")
+	b.WriteString("let retained_status = retained\n")
+	b.WriteString("| where metric_name == " + kqlString(RunStatusMetricName) + "\n")
+	b.WriteString("| summarize arg_max(wall_time, *) by " + identity + ";\n")
+	b.WriteString("let retained_activity = retained\n")
+	b.WriteString("| where metric_name != " + kqlString(RunStatusMetricName) + "\n")
+	b.WriteString("| summarize arg_max(wall_time, metric_name) by " + identity + ";\n")
+	b.WriteString("union (page | extend lifecycle_evidence=false), ((union retained_status, retained_activity) | extend lifecycle_evidence=true)\n")
+	b.WriteString("| order by lifecycle_evidence asc, wall_time desc, project_id asc, run_group_id asc, run_id asc, metric_name asc\n")
+	b.WriteString("| project ['project']=project_id, experiment_id, run_group_id, run_id, metric_name, step, wall_time, value, unit, source, split, metric_file_id, metric_file_path, source_store_id, cluster, tags, workspace_id, lifecycle_evidence\n")
 }
 
 func writeExperimentSearchProjection(b *strings.Builder, projectExpr string) {

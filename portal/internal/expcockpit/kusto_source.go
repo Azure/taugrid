@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,6 +94,10 @@ type KustoMetricRow struct {
 	MetricSeriesCount   int64    `json:"metric_series_count,omitempty"`
 	HasMetrics          bool     `json:"has_metrics,omitempty"`
 	HasLifecycle        bool     `json:"has_lifecycle,omitempty"`
+	// LifecycleEvidence marks a retained lifecycle row returned alongside a
+	// ranged legacy search. It feeds lifecycle classification only and never
+	// contributes membership, metric values, or ordering.
+	LifecycleEvidence bool `json:"lifecycle_evidence,omitempty"`
 }
 
 func (r *KustoMetricRow) UnmarshalJSON(data []byte) error {
@@ -587,6 +592,7 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 		return expstore.ExperimentSearchResult{}, err
 	}
 	rows = filterKustoRowsByProjects(rows, rawProjects)
+	rows, retained := splitKustoLifecycleEvidenceRows(rows)
 	if opts.Since != "" {
 		var sinceWarnings []string
 		rows, sinceWarnings, err = filterKustoRowsSince(rows, opts.Since)
@@ -595,13 +601,16 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 		}
 		warnings = append(warnings, sinceWarnings...)
 	}
+	var evidence kustoLifecycleEvidence
 	if !opts.Start.IsZero() {
+		candidates := rows
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
+		evidence = collectKustoLifecycleEvidence(rows, candidates, retained)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
-	summaries := kustoExperimentSummaries(rows, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
+	summaries := kustoExperimentSummaries(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
 	if opts.Lifecycle != "" {
 		warnings = append(warnings, "source=kusto derives lifecycle from tau/run_status markers plus metric freshness; queued runs without metrics are not visible")
 		summaries = filterKustoExperimentSummariesByLifecycle(summaries, opts.Lifecycle)
@@ -665,6 +674,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		return expstore.RunSearchResult{}, err
 	}
 	rows = filterKustoRowsByProjects(rows, rawProjects)
+	rows, retained := splitKustoLifecycleEvidenceRows(rows)
 	if opts.Since != "" {
 		var sinceWarnings []string
 		rows, sinceWarnings, err = filterKustoRowsSince(rows, opts.Since)
@@ -673,31 +683,35 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		}
 		warnings = append(warnings, sinceWarnings...)
 	}
+	var evidence kustoLifecycleEvidence
 	if !opts.Start.IsZero() {
+		candidates := rows
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
+		evidence = collectKustoLifecycleEvidence(rows, candidates, retained)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
-	runs := kustoRunSearchRuns(rows, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
-	sort.SliceStable(runs, func(i, j int) bool {
+	ranked := kustoRunSearchRuns(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
+	sort.SliceStable(ranked, func(i, j int) bool {
+		left, right := ranked[i], ranked[j]
 		if canonical {
-			left, right := catalogTime(runs[i].CreatedAt), catalogTime(runs[j].CreatedAt)
-			if !left.Equal(right) {
-				return left.After(right)
+			leftAt, rightAt := catalogTime(left.CreatedAt), catalogTime(right.CreatedAt)
+			if !leftAt.Equal(rightAt) {
+				return leftAt.After(rightAt)
 			}
-			if runs[i].Project != runs[j].Project {
-				return runs[i].Project < runs[j].Project
+			if left.Project != right.Project {
+				return left.Project < right.Project
 			}
-		} else {
-			left := firstNonEmptyString(runs[i].CompletedAt, runs[i].StartedAt, runs[i].CreatedAt)
-			right := firstNonEmptyString(runs[j].CompletedAt, runs[j].StartedAt, runs[j].CreatedAt)
-			if left != right {
-				return left > right
-			}
+		} else if left.orderAt != right.orderAt {
+			return left.orderAt > right.orderAt
 		}
-		return runs[i].RunID < runs[j].RunID
+		return left.RunID < right.RunID
 	})
+	runs := make([]expstore.RunSearchRun, 0, len(ranked))
+	for _, run := range ranked {
+		runs = append(runs, run.RunSearchRun)
+	}
 	if canonical {
 		runs = catalogRunsAfterCursor(runs, opts.CursorAt, opts.CursorID)
 	}
@@ -2105,7 +2119,7 @@ func normalizeKustoLifecycle(value string) string {
 	}
 }
 
-func kustoExperimentSummaries(rows []KustoMetricRow, opts expstore.ExperimentSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []expstore.ExperimentSummary {
+func kustoExperimentSummaries(rows []KustoMetricRow, evidence kustoLifecycleEvidence, opts expstore.ExperimentSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []expstore.ExperimentSummary {
 	byExperiment := map[string][]KustoMetricRow{}
 	for _, row := range rows {
 		experimentID := firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID))
@@ -2126,7 +2140,7 @@ func kustoExperimentSummaries(rows []KustoMetricRow, opts expstore.ExperimentSea
 		if !kustoExperimentMatches(experimentRows, opts, sourcePath) {
 			continue
 		}
-		out = append(out, kustoExperimentSummary(firstKustoExperimentID(experimentRows), experimentRows, now, staleAfter))
+		out = append(out, kustoExperimentSummary(firstKustoExperimentID(experimentRows), experimentRows, evidence, now, staleAfter))
 	}
 	return out
 }
@@ -2200,7 +2214,7 @@ func kustoRowMatchesQuery(row KustoMetricRow, query string) bool {
 	return false
 }
 
-func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, now time.Time, staleAfter time.Duration) expstore.ExperimentSummary {
+func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, evidence kustoLifecycleEvidence, now time.Time, staleAfter time.Duration) expstore.ExperimentSummary {
 	runIDs := map[string]bool{}
 	groupIDs := map[string]bool{}
 	metricNames := map[string]bool{}
@@ -2208,7 +2222,7 @@ func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, now time
 	lifecycleCounts := map[string]int{}
 	latest := ""
 	project := ""
-	runViews, _ := kustoRuns(rows, 0, now, staleAfter)
+	runViews := kustoRunViewsWithEvidence(rows, evidence, now, staleAfter)
 	for _, run := range runViews {
 		if run.RunID != "" && !runIDs[run.RunID] {
 			runIDs[run.RunID] = true
@@ -2329,7 +2343,14 @@ func kustoMetricRow(row KustoMetricRow) expstore.MetricRow {
 	return metricRow
 }
 
-func kustoRunSearchRuns(rows []KustoMetricRow, opts expstore.RunSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []expstore.RunSearchRun {
+// kustoRankedRun keeps the ordering key derived from in-range rows so retained
+// lifecycle evidence cannot reorder or repaginate a ranged search.
+type kustoRankedRun struct {
+	expstore.RunSearchRun
+	orderAt string
+}
+
+func kustoRunSearchRuns(rows []KustoMetricRow, evidence kustoLifecycleEvidence, opts expstore.RunSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []kustoRankedRun {
 	byID := map[string][]KustoMetricRow{}
 	for _, row := range rows {
 		if strings.TrimSpace(row.RunID) == "" {
@@ -2344,10 +2365,14 @@ func kustoRunSearchRuns(rows []KustoMetricRow, opts expstore.RunSearchOptions, s
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	out := make([]expstore.RunSearchRun, 0, len(ids))
+	out := make([]kustoRankedRun, 0, len(ids))
 	for _, id := range ids {
 		runRows := byID[id]
 		view := kustoRunView(runRows[0].RunID, runRows, now, staleAfter)
+		orderAt := firstNonEmptyString(view.CompletedAt, view.StartedAt, view.CreatedAt)
+		if lifecycleRows := evidence.rowsFor(runRows); len(lifecycleRows) != len(runRows) {
+			view = kustoRunViewWithLifecycle(runRows[0].RunID, runRows, lifecycleRows, now, staleAfter)
+		}
 		tags := view.Tags
 		summaries := summariesByRun[id]
 		run := expstore.RunRecord{
@@ -2386,7 +2411,7 @@ func kustoRunSearchRuns(rows []KustoMetricRow, opts expstore.RunSearchOptions, s
 		if !kustoRunSearchMatches(item, opts) {
 			continue
 		}
-		out = append(out, item)
+		out = append(out, kustoRankedRun{RunSearchRun: item, orderAt: orderAt})
 	}
 	return out
 }
@@ -2711,6 +2736,127 @@ func filterKustoRowsSince(rows []KustoMetricRow, since string) ([]KustoMetricRow
 	return out, warnings, nil
 }
 
+// kustoLifecycleEvidence holds retained lifecycle evidence for the runs a time
+// range selected, keyed by complete run identity. A ranged search takes
+// membership, metric values, and ordering from in-range rows only, and
+// classifies lifecycle with this evidence so it matches an unbounded read:
+// every run_status marker (latest wins, terminal outranks freshness) plus the
+// time of the latest ordinary sample.
+type kustoLifecycleEvidence map[kustoLifecycleIdentity][]KustoMetricRow
+
+type kustoLifecycleIdentity struct {
+	workspaceID, project, experimentID, runGroupID, runID string
+}
+
+func kustoLifecycleKey(row KustoMetricRow) kustoLifecycleIdentity {
+	return kustoLifecycleIdentity{row.WorkspaceID, row.Project, row.ExperimentID, row.RunGroupID, row.RunID}
+}
+
+func splitKustoLifecycleEvidenceRows(rows []KustoMetricRow) (data, retained []KustoMetricRow) {
+	if !slices.ContainsFunc(rows, func(row KustoMetricRow) bool { return row.LifecycleEvidence }) {
+		return rows, nil
+	}
+	data = make([]KustoMetricRow, 0, len(rows))
+	for _, row := range rows {
+		if row.LifecycleEvidence {
+			retained = append(retained, row)
+		} else {
+			data = append(data, row)
+		}
+	}
+	return data, retained
+}
+
+// collectKustoLifecycleEvidence selects evidence for the identities present in
+// members from candidate rows in one pass, without per-run reads.
+func collectKustoLifecycleEvidence(members []KustoMetricRow, candidates ...[]KustoMetricRow) kustoLifecycleEvidence {
+	selected := map[kustoLifecycleIdentity]bool{}
+	selectedRuns := map[string]bool{}
+	for i := range members {
+		if strings.TrimSpace(members[i].RunID) != "" {
+			selected[kustoLifecycleKey(members[i])] = true
+			selectedRuns[members[i].RunID] = true
+		}
+	}
+	evidence := kustoLifecycleEvidence{}
+	latest := map[kustoLifecycleIdentity]*KustoMetricRow{}
+	for _, rows := range candidates {
+		for i := range rows {
+			row := &rows[i]
+			if !selectedRuns[row.RunID] {
+				continue
+			}
+			key := kustoLifecycleKey(*row)
+			if !selected[key] {
+				continue
+			}
+			if isKustoRunStatusMetric(*row) {
+				evidence[key] = append(evidence[key], *row)
+				continue
+			}
+			if row.MetricName == "" || row.WallTime == "" {
+				continue
+			}
+			if current, ok := latest[key]; !ok || row.WallTime > current.WallTime {
+				latest[key] = row
+			}
+		}
+	}
+	for key, row := range latest {
+		evidence[key] = append(evidence[key], KustoMetricRow{
+			WorkspaceID: row.WorkspaceID, Project: row.Project, ExperimentID: row.ExperimentID,
+			RunGroupID: row.RunGroupID, RunID: row.RunID, MetricName: row.MetricName, WallTime: row.WallTime,
+		})
+	}
+	return evidence
+}
+
+// rowsFor returns rows plus the retained evidence for each identity in rows,
+// for lifecycle classification only.
+func (e kustoLifecycleEvidence) rowsFor(rows []KustoMetricRow) []KustoMetricRow {
+	if len(e) == 0 {
+		return rows
+	}
+	out := rows
+	seen := map[kustoLifecycleIdentity]bool{}
+	for _, row := range rows {
+		key := kustoLifecycleKey(row)
+		if seen[key] || len(e[key]) == 0 {
+			continue
+		}
+		seen[key] = true
+		if len(out) == len(rows) {
+			out = append([]KustoMetricRow(nil), rows...)
+		}
+		out = append(out, e[key]...)
+	}
+	return out
+}
+
+func kustoRunViewsWithEvidence(rows []KustoMetricRow, evidence kustoLifecycleEvidence, now time.Time, staleAfter time.Duration) []RunView {
+	if len(evidence) == 0 {
+		views, _ := kustoRuns(rows, 0, now, staleAfter)
+		return views
+	}
+	byID := map[string][]KustoMetricRow{}
+	ids := []string{}
+	for _, row := range rows {
+		if row.RunID == "" {
+			continue
+		}
+		if _, ok := byID[row.RunID]; !ok {
+			ids = append(ids, row.RunID)
+		}
+		byID[row.RunID] = append(byID[row.RunID], row)
+	}
+	sort.Strings(ids)
+	out := make([]RunView, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, kustoRunViewWithLifecycle(id, byID[id], evidence.rowsFor(byID[id]), now, staleAfter))
+	}
+	return out
+}
+
 func filterKustoRowsTimeRange(rows []KustoMetricRow, start, end time.Time) ([]KustoMetricRow, []string) {
 	out := make([]KustoMetricRow, 0, len(rows))
 	skippedWithoutTime := 0
@@ -2954,6 +3100,13 @@ func kustoRuns(rows []KustoMetricRow, maxRuns int, now time.Time, staleAfter tim
 }
 
 func kustoRunView(runID string, rows []KustoMetricRow, now time.Time, staleAfter time.Duration) RunView {
+	return kustoRunViewWithLifecycle(runID, rows, rows, now, staleAfter)
+}
+
+// kustoRunViewWithLifecycle builds the run view from rows but classifies its
+// lifecycle from lifecycleRows, which may add retained evidence outside the
+// requested range.
+func kustoRunViewWithLifecycle(runID string, rows, lifecycleRows []KustoMetricRow, now time.Time, staleAfter time.Duration) RunView {
 	row := firstKustoDataRow(rows)
 	if row.RunID == "" {
 		row = rows[0]
@@ -2965,7 +3118,7 @@ func kustoRunView(runID string, rows []KustoMetricRow, now time.Time, staleAfter
 		row.Project = firstNonEmptyString(row.Project, candidate.Project)
 		row.RunGroupID = firstNonEmptyString(row.RunGroupID, candidate.RunGroupID)
 	}
-	classification := classifyKustoRun(rows, now, staleAfter)
+	classification := classifyKustoRun(lifecycleRows, now, staleAfter)
 	tags := kustoMergedTags(rows)
 	launch := experiment.ParseLaunch(tags[experiment.LaunchTag])
 	if launch != nil {
