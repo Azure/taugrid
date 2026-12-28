@@ -72,7 +72,7 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 		prepareResubmit: func(attempt int, reason string) error {
 			checkpointDir := opts.checkpointPath
 			if checkpointDir == "" {
-				checkpointDir = storage.DurableFinetuneDir(opts.name)
+				checkpointDir = storage.DurableFinetuneDir(firstNonEmpty(opts.dispatch.checkpointRunDir, opts.name))
 			}
 			retryDispatch := opts.dispatch
 			retryDispatch.env = appendRetryEnv(retryDispatch.env, checkpointDir, attempt, opts.maxRetries, reason)

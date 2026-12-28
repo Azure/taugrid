@@ -158,7 +158,7 @@ func applyWorkspaceDefaultsWithConnection(
 		}
 	}
 	if o.output == "" && w.Spec.Defaults.OutputRoot != "" && runName != "" && workspaceCanSetOutput(o) && workspaceHasDurableOutputMount(o) {
-		o.output = path.Join(w.Spec.Defaults.OutputRoot, runName)
+		o.output = path.Join(w.Spec.Defaults.OutputRoot, firstNonEmpty(o.defaultOutputName, runName))
 	}
 	return o, nil
 }

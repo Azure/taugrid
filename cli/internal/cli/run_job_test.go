@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/jobrender"
 	"github.com/Azure/taugrid/cli/internal/metricsoffload"
+	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
+	"github.com/Azure/taugrid/core/runconfig"
 	"github.com/Azure/taugrid/core/workloadmeta"
 	"gopkg.in/yaml.v3"
 )
@@ -809,6 +812,15 @@ func TestAutoDisableDefaultPrioritiesKeepsExistingClasses(t *testing.T) {
 	}
 }
 
+func buildRunJobOutputAnnotations(name, output, pvcMount string, volumes []jobrender.Volume, mounts []jobrender.VolumeMount) (map[string]string, string, bool, error) {
+	out, err := resolveOutputLocation(name, output, pvcMount, volumes, mounts)
+	if err != nil {
+		return nil, "", false, err
+	}
+	annotations, outputPath, writable := outputAnnotationsFromLocation(out.location)
+	return annotations, outputPath, writable, nil
+}
+
 func TestBuildRunJobOutputAnnotationsAcceptsExplicitMountPath(t *testing.T) {
 	annotations, outputDir, writable, err := buildRunJobOutputAnnotations(
 		"j1",
@@ -840,6 +852,31 @@ func TestBuildRunJobOutputAnnotationsRejectsOutsidePVC(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "not under any mounted PVC path") {
 		t.Fatalf("expected mounted PVC validation error, got %v", err)
+	}
+}
+
+func TestBuildRunJobOutputAnnotationsNestedMountSelection(t *testing.T) {
+	vols := []jobrender.Volume{{Name: "outer", PVC: "outer-pvc"}, {Name: "inner", PVC: "inner-pvc"}}
+	rwMounts := []jobrender.VolumeMount{{Name: "outer", MountPath: "/data"}, {Name: "inner", MountPath: "/data/runs"}}
+	roMounts := []jobrender.VolumeMount{{Name: "outer", MountPath: "/data"}, {Name: "inner", MountPath: "/data/runs", ReadOnly: true}}
+	for _, tc := range []struct {
+		name, runName, output string
+		mounts                []jobrender.VolumeMount
+		wantOut, wantPVC      string
+		wantWritable          bool
+	}{
+		{"explicit nested inner", "j1", "/data/runs/j1", rwMounts, "/data/runs/j1", "inner-pvc", true},
+		{"explicit outer", "j1", "/data/other/j1", rwMounts, "/data/other/j1", "outer-pvc", true},
+		{"default nested rw", "runs", "", rwMounts, "/data/runs", "inner-pvc", true},
+		{"default nested ro", "runs", "", roMounts, "/data/runs", "inner-pvc", false},
+		{"generated nested default", "runs/20261216t080000z-0123456789abcdef01234567", "", rwMounts, "/data/runs/20261216t080000z-0123456789abcdef01234567", "inner-pvc", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ann, outDir, writable, err := buildRunJobOutputAnnotations(tc.runName, tc.output, "", vols, tc.mounts)
+			if err != nil || outDir != tc.wantOut || writable != tc.wantWritable || ann[workloadmeta.AnnotationResultPVC] != tc.wantPVC {
+				t.Fatalf("got (%q, pvc=%q, writable=%v, err=%v), want (%q, %q, %v)", outDir, ann[workloadmeta.AnnotationResultPVC], writable, err, tc.wantOut, tc.wantPVC, tc.wantWritable)
+			}
+		})
 	}
 }
 
@@ -1070,6 +1107,275 @@ runtime:
 	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "runtime.shm_size") {
 		t.Fatalf("expected managed workflow shm_size rejection, got %v", err)
+	}
+}
+
+type renderedRunManifestForTest struct {
+	name          string
+	resultPath    string
+	profilerPath  string
+	checkpointDir string
+	raw           string
+	env           map[string]string
+}
+
+func renderedManifestContainerEnvForTest(t *testing.T, obj map[string]any) map[string]string {
+	t.Helper()
+	spec := obj["spec"].(map[string]any)
+	var podSpec map[string]any
+	if tpl, ok := spec["template"].(map[string]any); ok {
+		podSpec = tpl["spec"].(map[string]any)
+	} else if raySpec, ok := spec["rayClusterSpec"].(map[string]any); ok {
+		podSpec = raySpec["headGroupSpec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	} else {
+		t.Fatalf("unsupported manifest spec for env extraction: %#v", spec)
+	}
+	out := map[string]string{}
+	for _, rawEnv := range podSpec["containers"].([]any)[0].(map[string]any)["env"].([]any) {
+		item := rawEnv.(map[string]any)
+		k, _ := item["name"].(string)
+		v, _ := item["value"].(string)
+		out[k] = v
+	}
+	return out
+}
+
+func renderDryRunManifestForTest(t *testing.T, configPath, outputRoot string) renderedRunManifestForTest {
+	t.Helper()
+	cmd := newConnectedRunConfigTestCommand(t, []string{"run", "--config", configPath, "--dry-run=client"})
+	baseFetcher := fetchRunWorkspace
+	fetchRunWorkspace = func(c *cobra.Command, kubeContext, systemNamespace, name string) (tauworkspace.Workspace, error) {
+		ws, err := baseFetcher(c, kubeContext, systemNamespace, name)
+		if err != nil {
+			return ws, err
+		}
+		ws.Spec.Defaults.OutputRoot = outputRoot
+		return ws, nil
+	}
+	var out, stderr bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&stderr)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("tau run dry-run failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	var obj map[string]any
+	if err := yaml.Unmarshal(out.Bytes(), &obj); err != nil {
+		t.Fatalf("decode rendered manifest: %v\n%s", err, out.String())
+	}
+	meta := obj["metadata"].(map[string]any)
+	anns := meta["annotations"].(map[string]any)
+	str := func(k string) string { v, _ := anns[k].(string); return v }
+	return renderedRunManifestForTest{
+		name:          meta["name"].(string),
+		resultPath:    str(workloadmeta.AnnotationResultPath),
+		profilerPath:  str(workloadmeta.AnnotationProfilerPath),
+		checkpointDir: str(workloadmeta.AnnotationCheckpointDir),
+		raw:           out.String(),
+		env:           renderedManifestContainerEnvForTest(t, obj),
+	}
+}
+
+func testRunConfigYAML(name, engine, storageYAML, extra string) string {
+	compute := "  gpus: 0\n  cpu_request: 100m\n"
+	if engine == "rayjob" {
+		compute = "  workers: 1\n  gpus_per_worker: 0\n"
+	} else if strings.Contains(extra, "profiler:") {
+		compute = "  gpus: 1\n"
+	}
+	return fmt.Sprintf("name: %s\nengine: %s\nentrypoint: train.py\nruntime:\n  image: python:3.12\ncompute:\n%sstorage:\n%s%s", name, engine, compute, storageYAML, extra)
+}
+
+func TestRunGenerateNameExpansionAndCollisionIsolation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "train.py"), []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCfg := func(t *testing.T, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, strings.NewReplacer(" ", "_", "/", "_").Replace(t.Name())+".yaml")
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("expands generateName for job and rayjob while preserving deterministic names", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, cfgName, engine string
+			expanded              bool
+		}{
+			{"job generateName", "puffer5-breakout-", "job", true},
+			{"rayjob generateName", "puffer5-ray-", "rayjob", true},
+			{"job deterministic", "puffer5-breakout", "job", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := writeCfg(t, testRunConfigYAML(tc.cfgName, tc.engine, "  data_pvc: workspace-data\n", ""))
+				a := renderDryRunManifestForTest(t, cfg, "/data/projects/ws/runs")
+				b := renderDryRunManifestForTest(t, cfg, "/data/projects/ws/runs")
+				if !tc.expanded {
+					if a.name != tc.cfgName || b.name != tc.cfgName || a.resultPath != "/data/projects/ws/runs/"+tc.cfgName {
+						t.Fatalf("deterministic = (%q,%q,%q)", a.name, b.name, a.resultPath)
+					}
+					return
+				}
+				nameRe := regexp.MustCompile(`^` + regexp.QuoteMeta(tc.cfgName) + `[0-9a-f]{6}$`)
+				if !nameRe.MatchString(a.name) || !nameRe.MatchString(b.name) || a.name == b.name || a.resultPath == b.resultPath {
+					t.Fatalf("expanded = (%q,%q) vs (%q,%q)", a.name, a.resultPath, b.name, b.resultPath)
+				}
+				for _, r := range []renderedRunManifestForTest{a, b} {
+					if !regexp.MustCompile(`^/data/projects/ws/runs/` + regexp.QuoteMeta(r.name) + `/\d{8}t\d{6}z-[0-9a-f]{24}$`).MatchString(r.resultPath) {
+						t.Fatalf("workspace output %q does not match expected pattern", r.resultPath)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("colliding 6-hex name still gets distinct output, nsys profile, and checkpoint dirs", func(t *testing.T) {
+		prev := expandRunGenerateName
+		expandRunGenerateName = func(prefix string) (string, error) { return prefix + "a1b2c3", nil }
+		t.Cleanup(func() { expandRunGenerateName = prev })
+
+		const nsys = "profiler:\n  mode: nsys\n"
+		const pvc = "  data_pvc: workspace-data\n"
+		for _, tc := range []struct {
+			name, engine, storage, extra, outputRoot, wantPrefix, wantExplicit string
+			checkProfiler, checkCheckpoint                                     bool
+		}{
+			{"job nsys workspace root", "job", pvc, nsys, "/data/projects/ws/runs", "/data/projects/ws/runs/puffer5-breakout-a1b2c3/", "", true, false},
+			{"job nsys default pvc", "job", pvc, nsys, "", "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/", "", true, false},
+			{"job nsys custom mount", "job", "  volumes:\n    - results=pvc:workspace-data\n  mounts:\n    - results:/mnt/out\n", nsys, "", "/mnt/out/puffer5-breakout-a1b2c3/", "", true, false},
+			{"rayjob default pvc", "rayjob", pvc, "", "", "/data/puffer5-breakout-a1b2c3/", "", false, false},
+			{"job explicit output preserved", "job", pvc + "  output: /data/projects/ws/runs/fixed-capture\n", nsys, "/data/projects/ws/runs", "", "/data/projects/ws/runs/fixed-capture", true, false},
+			{"job default output and checkpoint", "job", pvc + "  checkpoint: last.safetensors\n", "", "", "/data/checkpoints/workflows/puffer5-breakout-a1b2c3/", "", false, true},
+			{"job explicit output and checkpoint", "job", pvc + "  output: /data/fixed-output\n  checkpoint: last.safetensors\n", "", "", "", "/data/fixed-output", false, true},
+			{"rayjob with checkpoint", "rayjob", pvc + "  checkpoint: last.safetensors\n", "", "", "/data/puffer5-breakout-a1b2c3/", "", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := writeCfg(t, testRunConfigYAML("puffer5-breakout-", tc.engine, tc.storage, tc.extra))
+				a := renderDryRunManifestForTest(t, cfg, tc.outputRoot)
+				b := renderDryRunManifestForTest(t, cfg, tc.outputRoot)
+				if a.name != "puffer5-breakout-a1b2c3" || b.name != "puffer5-breakout-a1b2c3" {
+					t.Fatalf("names = %q, %q", a.name, b.name)
+				}
+				if tc.wantExplicit != "" {
+					if a.resultPath != tc.wantExplicit || b.resultPath != tc.wantExplicit || (tc.checkProfiler && a.profilerPath != tc.wantExplicit+"/profile") {
+						t.Fatalf("explicit = (%q,%q) profiler=%q", a.resultPath, b.resultPath, a.profilerPath)
+					}
+				} else {
+					if !strings.HasPrefix(a.resultPath, tc.wantPrefix) || !strings.HasPrefix(b.resultPath, tc.wantPrefix) || a.resultPath == b.resultPath ||
+						a.env["TAU_OUTPUT_DIR"] != a.resultPath || b.env["TAU_OUTPUT_DIR"] != b.resultPath {
+						t.Fatalf("resultPaths = (%q,%q) env=(%q,%q)", a.resultPath, b.resultPath, a.env["TAU_OUTPUT_DIR"], b.env["TAU_OUTPUT_DIR"])
+					}
+					if tc.checkProfiler && (a.profilerPath != a.resultPath+"/profile" || b.profilerPath != b.resultPath+"/profile" || a.profilerPath == b.profilerPath ||
+						a.env["TAU_PROFILE_OUT_DIR"] != a.profilerPath || a.env["TAU_PROFILE_OUT"] == b.env["TAU_PROFILE_OUT"]) {
+						t.Fatalf("profiler isolation failed: (%q,%q) vs (%q,%q)", a.profilerPath, a.env["TAU_PROFILE_OUT"], b.profilerPath, b.env["TAU_PROFILE_OUT"])
+					}
+				}
+				if tc.checkCheckpoint {
+					const ckptPrefix = "/data/checkpoints/finetunes/puffer5-breakout-a1b2c3/"
+					if !strings.HasPrefix(a.checkpointDir, ckptPrefix) || !strings.HasPrefix(b.checkpointDir, ckptPrefix) || a.checkpointDir == b.checkpointDir {
+						t.Fatalf("checkpointDirs = %q, %q", a.checkpointDir, b.checkpointDir)
+					}
+					for _, r := range []renderedRunManifestForTest{a, b} {
+						if rel := strings.TrimPrefix(r.checkpointDir, "/data/checkpoints/finetunes/"); !strings.Contains(r.raw, "TAU_ARTIFACT_RUN_DIR='"+rel+"'") {
+							t.Fatalf("render missing TAU_ARTIFACT_RUN_DIR=%q", rel)
+						}
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestRunRetryReusesExpandedNameOutputAndCheckpointDir(t *testing.T) {
+	expanded, err := runconfig.ExpandGenerateName("puffer5-breakout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultOutName, err := runconfig.NewRunOutputDirName(expanded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ckptDir := expanded + "/20261216t080000z-0123456789abcdef01234567"
+	script := filepath.Join(t.TempDir(), "train.py")
+	if err := os.WriteFile(script, []byte("print('ok')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, engine, pvc, profiler, outName, ckpt string
+		vols, mounts                               []string
+		wantOut, wantProfileOut                    string
+	}{
+		{"job data_pvc + nsys", "job", "workspace-data", "nsys", defaultOutName, "", nil, nil, defaultRunOutputPath(defaultOutName), defaultRunOutputPath(defaultOutName) + "/profile/rank-0.nsys-rep"},
+		{"job volumes/mounts + nsys", "job", "", "nsys", defaultOutName, "", []string{"results=pvc:workspace-data"}, []string{"results:/mnt/out"}, "/mnt/out/" + defaultOutName, "/mnt/out/" + defaultOutName + "/profile/rank-0.nsys-rep"},
+		{"rayjob data_pvc", "rayjob", "workspace-data", "", defaultOutName, "", nil, nil, "/data/" + defaultOutName, ""},
+		{"job checkpoint dir", "job", "workspace-data", "", "", ckptDir, nil, nil, "", ""},
+		{"rayjob checkpoint dir", "rayjob", "workspace-data", "", "", ckptDir, nil, nil, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := defaultRunDispatchOptions()
+			o.engine, o.script, o.image, o.dryRun, o.namespace, o.selectedWorkloadProfile = tc.engine, script, "python:3.12", "client", "research", nil
+			o.dataPVC, o.volumeSpecs, o.mountSpecs, o.profiler, o.defaultOutputName = tc.pvc, tc.vols, tc.mounts, tc.profiler, tc.outName
+			if tc.engine == "job" {
+				gpus := 0
+				if tc.profiler != "" {
+					gpus = 1
+				} else {
+					o.cpuRequest = "100m"
+				}
+				o.jobGPUs = &gpus
+			} else {
+				o.workers, o.gpusPerWorker = 1, 0
+			}
+			if tc.ckpt != "" {
+				o.checkpointArtifact, o.checkpointRunDir = "last.safetensors", tc.ckpt
+			}
+			attachAuthoritativeProfileForTest(&o)
+
+			for _, cmd := range []string{"tau run", "tau run (retry 1/2)"} {
+				target, err := resolveRunTarget(o, expanded)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out, stderr bytes.Buffer
+				if o.engine == "job" {
+					err = executeRunJob(t.Context(), &out, &stderr, resolvedJobRequestForTest(target), cmd)
+				} else {
+					err = executeRunRayJob(t.Context(), &out, &stderr, resolvedRayJobRequestForTest(target), cmd)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var obj map[string]any
+				if err := yaml.Unmarshal(out.Bytes(), &obj); err != nil {
+					t.Fatal(err)
+				}
+				meta := obj["metadata"].(map[string]any)
+				anns := meta["annotations"].(map[string]any)
+				if meta["name"] != expanded || (tc.wantOut != "" && anns[workloadmeta.AnnotationResultPath] != tc.wantOut) {
+					t.Fatalf("%s: name=%v result=%v", cmd, meta["name"], anns[workloadmeta.AnnotationResultPath])
+				}
+				if tc.wantProfileOut != "" {
+					env := renderedManifestContainerEnvForTest(t, obj)
+					if env["TAU_OUTPUT_DIR"] != tc.wantOut || env["TAU_PROFILE_OUT"] != tc.wantProfileOut {
+						t.Fatalf("%s: env=(%q,%q)", cmd, env["TAU_OUTPUT_DIR"], env["TAU_PROFILE_OUT"])
+					}
+				}
+				if tc.ckpt != "" && (!strings.Contains(out.String(), "TAU_ARTIFACT_RUN_DIR='"+tc.ckpt+"'") ||
+					!strings.Contains(out.String(), workloadmeta.AnnotationCheckpointDir+": /data/checkpoints/finetunes/"+tc.ckpt)) {
+					t.Fatalf("%s: missing checkpoint run dir %q", cmd, tc.ckpt)
+				}
+			}
+		})
+	}
+}
+
+func TestRunNameCollisionErrorSuggestsTrailingHyphen(t *testing.T) {
+	err := (&runNameCollisionError{Resource: "job", Name: "puffer5-breakout", Namespace: "research"}).Error()
+	if !strings.Contains(err, "end `name:` with `-`") {
+		t.Fatalf("collision error missing generateName hint: %q", err)
 	}
 }
 

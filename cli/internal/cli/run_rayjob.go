@@ -33,6 +33,32 @@ type runRayJobRequest struct {
 	Options resolvedRunRayJobOptions
 }
 
+func validateRunRayJobStorageConfig(o unresolvedRunOptions) error {
+	if o.resultPVC != "" && o.dataPVC != "" && o.resultPVC != o.dataPVC {
+		return fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
+	}
+	if len(o.volumeSpecs) > 0 || len(o.mountSpecs) > 0 {
+		return fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
+	}
+	return nil
+}
+
+func resolveRunRayJobDataPVC(o resolvedRunRayJobOptions) (string, error) {
+	return cleanStorageFlag("storage.data_pvc", firstNonEmpty(o.dataPVC, o.resultPVC))
+}
+
+func resolveRunRayJobOutput(o resolvedRunRayJobOptions, name string) (string, resolvedRunOutput, error) {
+	dataPVC, err := resolveRunRayJobDataPVC(o)
+	if err != nil {
+		return "", resolvedRunOutput{}, err
+	}
+	out, err := resolveOutputLocation(firstNonEmpty(o.defaultOutputName, name), o.output, dataPVC, nil, nil)
+	if err != nil {
+		return "", resolvedRunOutput{}, err
+	}
+	return dataPVC, out, nil
+}
+
 func newRunRayJobRequest(options unresolvedRunOptions, name string) (runRayJobRequest, error) {
 	if name == "" {
 		return runRayJobRequest{}, fmt.Errorf("RayJob runs require NAME")
@@ -40,11 +66,8 @@ func newRunRayJobRequest(options unresolvedRunOptions, name string) (runRayJobRe
 	if options.script == "" {
 		return runRayJobRequest{}, fmt.Errorf("engine=rayjob requires run.entrypoint")
 	}
-	if options.resultPVC != "" && options.dataPVC != "" && options.resultPVC != options.dataPVC {
-		return runRayJobRequest{}, fmt.Errorf("storage.result_pvc cannot differ from storage.data_pvc for RayJob run configs")
-	}
-	if len(options.volumeSpecs) > 0 || len(options.mountSpecs) > 0 {
-		return runRayJobRequest{}, fmt.Errorf("RayJob run configs support storage.data_pvc/output, but not storage.volumes/mounts")
+	if err := validateRunRayJobStorageConfig(options); err != nil {
+		return runRayJobRequest{}, err
 	}
 	if strings.TrimSpace(options.workingDir.jobContainerPath()) != "" {
 		return runRayJobRequest{}, fmt.Errorf("runtime.working_dir requires engine: job")
@@ -79,7 +102,7 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 	if err != nil {
 		return err
 	}
-	dataPVC, err := cleanStorageFlag("storage.data_pvc", firstNonEmpty(o.dataPVC, o.resultPVC))
+	dataPVC, err := resolveRunRayJobDataPVC(o)
 	if err != nil {
 		return err
 	}
@@ -151,10 +174,11 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 	if o.submissionID != "" {
 		annotations[workloadmeta.AnnotationSubmissionID] = o.submissionID
 	}
-	resultAnnotations, outputDir, outputWritable, err := buildPrimaryPVCOutputAnnotations(name, o.output, dataPVC)
+	_, resolvedOutput, err := resolveRunRayJobOutput(o, name)
 	if err != nil {
 		return err
 	}
+	resultAnnotations, outputDir, outputWritable := outputAnnotationsFromLocation(resolvedOutput.location)
 	if o.workspaceResultScope != "" && outputDir != "" {
 		if err := validateRunOutputScope(outputDir, o.workspaceResultScope); err != nil {
 			return fmt.Errorf("storage.output %q is outside TauWorkspace %q result scope %q", outputDir, o.workspace, o.workspaceResultScope)
@@ -230,6 +254,7 @@ func executeRunRayJob(ctx context.Context, stdout, stderr io.Writer, request *ru
 			OutputDir:               outputDir,
 			ArtifactPublish:         artifactPublication,
 			CheckpointArtifact:      o.checkpointArtifact,
+			CheckpointRunDir:        o.checkpointRunDir,
 			HotSize:                 o.hotSize,
 			MetricsOffload:          metricsRuntime,
 			Resources: rayjobrender.Resources{

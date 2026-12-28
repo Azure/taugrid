@@ -5,6 +5,8 @@ package runconfig
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -160,32 +162,68 @@ func ValidateRunName(value, engine string, nodes int) error {
 	if err != nil {
 		return err
 	}
+	candidate := value
+	if IsGenerateName(value) {
+		candidate = value + "000000"
+	}
 	switch normalizedEngine {
 	case "", EngineJob:
 		if nodes > 1 {
-			if problems := validation.IsDNS1123Label(value); len(problems) > 0 {
+			if problems := validation.IsDNS1123Label(candidate); len(problems) > 0 {
 				return fmt.Errorf("run name %q for a multi-node Job must be a valid Kubernetes DNS label: %s", value, strings.Join(problems, "; "))
 			}
-			if len(value) > MaxMultiNodeJobRunNameLength {
+			if len(candidate) > MaxMultiNodeJobRunNameLength {
 				return fmt.Errorf("run name %q is too long for multi-node Job dispatch: the generated headless Service name must fit the 63-character DNS label limit; maximum run name length is %d", value, MaxMultiNodeJobRunNameLength)
 			}
 			return nil
 		}
-		if problems := validation.IsDNS1123Subdomain(value); len(problems) > 0 {
+		if problems := validation.IsDNS1123Subdomain(candidate); len(problems) > 0 {
 			return fmt.Errorf("run name %q for a Job must be a valid Kubernetes DNS subdomain: %s", value, strings.Join(problems, "; "))
 		}
-		if len(value) > MaxJobRunNameLength {
+		if len(candidate) > MaxJobRunNameLength {
 			return fmt.Errorf("run name %q is too long for a Job: maximum length is %d", value, MaxJobRunNameLength)
 		}
 	case EngineRayJob:
-		if problems := validation.IsDNS1123Label(value); len(problems) > 0 {
+		if problems := validation.IsDNS1123Label(candidate); len(problems) > 0 {
 			return fmt.Errorf("run name %q for a RayJob must be a valid Kubernetes DNS label: %s", value, strings.Join(problems, "; "))
 		}
-		if len(value) > MaxRayJobRunNameLength {
+		if len(candidate) > MaxRayJobRunNameLength {
 			return fmt.Errorf("run name %q is too long for a RayJob: KubeRay supports at most %d characters", value, MaxRayJobRunNameLength)
 		}
 	}
 	return nil
+}
+
+var (
+	generateNameRandReader io.Reader        = cryptorand.Reader
+	runOutputNow           func() time.Time = time.Now
+)
+
+func IsGenerateName(name string) bool {
+	return len(name) >= 2 && strings.HasSuffix(name, "-")
+}
+
+func ExpandGenerateName(name string) (string, error) {
+	if !IsGenerateName(name) {
+		return name, nil
+	}
+	var suffix [3]byte
+	if _, err := io.ReadFull(generateNameRandReader, suffix[:]); err != nil {
+		return "", fmt.Errorf("generate run name suffix: %w", err)
+	}
+	return name + hex.EncodeToString(suffix[:]), nil
+}
+
+func NewRunOutputDirName(runName string) (string, error) {
+	runName = strings.TrimSpace(runName)
+	if runName == "" {
+		return "", nil
+	}
+	var nonce [12]byte
+	if _, err := io.ReadFull(generateNameRandReader, nonce[:]); err != nil {
+		return "", fmt.Errorf("generate run output directory suffix: %w", err)
+	}
+	return path.Join(runName, runOutputNow().UTC().Format("20060102t150405z")+"-"+hex.EncodeToString(nonce[:])), nil
 }
 
 const SecurityModeRestricted = "restricted"
