@@ -175,6 +175,7 @@ func resolveRunManagedWorkflowOptions(o unresolvedRunOptions) resolvedRunManaged
 
 type resolvedRunRequest interface {
 	execute(context.Context, io.Writer, io.Writer, string) error
+	runName() string
 	namespace() string
 }
 
@@ -182,6 +183,10 @@ type resolvedRunTarget = resolvedRunRequest
 
 func (r *runJobRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) error {
 	return executeRunJob(ctx, stdout, stderr, r, captureCommand)
+}
+
+func (r *runJobRequest) runName() string {
+	return r.Name
 }
 
 func (r *runJobRequest) namespace() string {
@@ -192,12 +197,20 @@ func (r *runRayJobRequest) execute(ctx context.Context, stdout, stderr io.Writer
 	return executeRunRayJob(ctx, stdout, stderr, r, captureCommand)
 }
 
+func (r *runRayJobRequest) runName() string {
+	return r.Name
+}
+
 func (r *runRayJobRequest) namespace() string {
 	return r.Options.namespace
 }
 
 func (r *runManagedWorkflowRequest) execute(ctx context.Context, stdout, stderr io.Writer, captureCommand string) error {
 	return executeRunManagedWorkflow(ctx, stdout, stderr, r, captureCommand)
+}
+
+func (r *runManagedWorkflowRequest) runName() string {
+	return r.submittedName
 }
 
 func (r *runManagedWorkflowRequest) namespace() string {

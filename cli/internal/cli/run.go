@@ -4,9 +4,11 @@
 package cli
 
 import (
+	"context"
 	cryptorand "crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -16,11 +18,17 @@ import (
 	"github.com/Azure/taugrid/cli/internal/manifest"
 	"github.com/Azure/taugrid/cli/internal/onboarding"
 	"github.com/Azure/taugrid/core/experiment"
+	"github.com/Azure/taugrid/core/kube"
 	"github.com/Azure/taugrid/core/runconfig"
 	runtopology "github.com/Azure/taugrid/core/topology"
 )
 
-var fetchRunWorkspace = fetchWorkspace
+var (
+	fetchRunWorkspace      = fetchWorkspace
+	followSubmittedRunLogs = func(ctx context.Context, out io.Writer, r *kube.Runner, name string, opts runLogsOptions) error {
+		return runLogsCommandWithHooks(ctx, out, r, name, opts, runLogsHooks{})
+	}
+)
 
 func newRunCmd() *cobra.Command {
 	return newRunCmdWithConnectionFactory(defaultRunConnectionEnsurer)
@@ -33,6 +41,7 @@ func newRunCmdWithConnectionFactory(connectionFactory runConnectionEnsurerFactor
 		workspace          string
 		kubeContext        string
 		dryRun             string
+		follow             bool
 		envOverrides       []string
 		keyVault           string
 		kvTenantID         string
@@ -67,6 +76,7 @@ accepted only with --dry-run=client; Tau never falls back to an environment or
 embedded profile catalog.
 See: tau run explain-config`,
 		Example: `  tau run train
+  tau run train -f
   tau run
   tau run mc-rl --config experiments/mc-rl/tau.yaml
   tau run puffer --env PUFFER_ENV=snake --env 'PUFFER_ARGS=--train.learning_rate=0.003'
@@ -79,6 +89,9 @@ See: tau run explain-config`,
 			defer func() {
 				runErr = onboarding.Explain(runErr)
 			}()
+			if follow && strings.TrimSpace(dryRun) != "" {
+				return fmt.Errorf("--follow cannot be used with --dry-run")
+			}
 			if _, err := parseRunEnvOverrides(envOverrides); err != nil {
 				return err
 			}
@@ -147,10 +160,14 @@ See: tau run explain-config`,
 			if cmd.Flags().Changed("dry-run") {
 				targetOptions.dryRun = dryRun
 			}
+			if err := validateRunFollowOptions(follow, targetOptions); err != nil {
+				return err
+			}
 			targetOptions.keyVault = keyVault
 			targetOptions.kvTenantID = kvTenantID
 			targetOptions.kvClientID = kvClientID
 			targetOptions.serviceAccountName = serviceAccountName
+			resolvedSystemNamespace := systemNamespaceFromCommand(cmd)
 			if strings.TrimSpace(targetOptions.workloadProfileSnapshot) != "" {
 				targetOptions, err = resolveSnapshotRunWorkloadProfile(cmd.Context(), targetOptions)
 				if err != nil {
@@ -174,6 +191,7 @@ See: tau run explain-config`,
 				}
 				defer activeWorkspace.Restore()
 				connection := activeWorkspace.Connection
+				resolvedSystemNamespace = systemNamespaceForConnection(cmd, connection)
 				targetOptions.workspace = firstNonEmpty(activeWorkspace.Placement.Workspace, targetOptions.workspace)
 				targetOptions.kubeContext = firstNonEmpty(activeWorkspace.Context, targetOptions.kubeContext)
 				if activeWorkspace.Connected {
@@ -265,6 +283,23 @@ See: tau run explain-config`,
 					dispatch: retryDispatch,
 				})
 			}
+			if follow {
+				runName := firstNonEmpty(target.runName(), name)
+				followContext := firstNonEmpty(targetOptions.kubeContext, defaultKubeContext())
+				return followSubmittedRunLogs(
+					cmd.Context(),
+					cmd.OutOrStdout(),
+					kube.New(followContext),
+					runName,
+					runLogsOptions{
+						Namespace:       target.namespace(),
+						SystemNamespace: resolvedSystemNamespace,
+						Follow:          true,
+						Tail:            -1,
+						ErrOut:          cmd.ErrOrStderr(),
+					},
+				)
+			}
 			return nil
 		},
 	}
@@ -274,6 +309,7 @@ See: tau run explain-config`,
 	cmd.Flags().StringVar(&workspace, "workspace", "", "TauWorkspace name to use for namespace, queue, priority, output, and workload identity defaults")
 	cmd.Flags().StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&dryRun, "dry-run", "", "client|server (default: actually apply)")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "stream logs after submitting the run")
 	cmd.Flags().StringArrayVar(&envOverrides, "env", nil, "override or add a runtime.env KEY=VAL entry (repeatable; CLI wins over config)")
 	cmd.Flags().StringVar(&keyVault, "key-vault", "", "Azure Key Vault name for runtime.env_kv secret references")
 	cmd.Flags().StringVar(&kvTenantID, "tenant-id", "", "Azure AD tenant ID for Key Vault workload identity")
@@ -284,6 +320,19 @@ See: tau run explain-config`,
 
 	cmd.AddCommand(newRunValidateCmd(), newRunSchemaCmd(), newRunExplainConfigCmd(), newRunGetCmd(), newRunListCmd(), newRunStatusCmd(), newRunLogsCmd(), newRunCancelCmd(), newRunResumeCmdWithConnectionFactory(connectionFactory), newRunHistoryCmd())
 	return cmd
+}
+
+func validateRunFollowOptions(follow bool, opts unresolvedRunOptions) error {
+	if !follow {
+		return nil
+	}
+	if strings.TrimSpace(opts.dryRun) != "" {
+		return fmt.Errorf("--follow cannot be used with --dry-run")
+	}
+	if opts.maxRetries > 0 {
+		return fmt.Errorf("--follow cannot be used when resilience.max_retries > 0; retry watching already runs in the foreground (stream logs separately with `tau logs <run-name> -f`)")
+	}
+	return nil
 }
 
 func resolveRunTarget(o unresolvedRunOptions, name string) (resolvedRunTarget, error) {

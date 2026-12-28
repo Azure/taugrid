@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,11 +18,17 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustodata/kql"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 
+	"github.com/Azure/taugrid/cli/internal/metricsoffload"
 	"github.com/Azure/taugrid/cli/internal/raylogoffload"
 	"github.com/Azure/taugrid/core/kube"
 	"github.com/Azure/taugrid/core/kustoquery"
 	"github.com/Azure/taugrid/core/status"
 	"github.com/Azure/taugrid/core/workloadmeta"
+)
+
+const (
+	defaultContainerAnnotation = "kubectl.kubernetes.io/default-container"
+	jobLogPodPollInterval      = 500 * time.Millisecond
 )
 
 type runLogsOptions struct {
@@ -37,6 +44,7 @@ type runLogsOptions struct {
 	KustoCluster    string
 	KustoEndpoint   string
 	KustoDatabase   string
+	ErrOut          io.Writer
 }
 
 type runLogsHooks struct {
@@ -230,7 +238,7 @@ func normalizeRunLogsHooks(r *kube.Runner, opts runLogsOptions, name string, hoo
 			if r == nil {
 				return fmt.Errorf("not a RayJob or jobId not available")
 			}
-			return rayJobFollow(ctx, r, namespace, name, tail, out)
+			return rayJobFollowWithOptions(ctx, r, namespace, name, tail, out, opts.ErrOut, jobLogPodPollInterval)
 		}
 	}
 	if hooks.jobLogs == nil {
@@ -450,46 +458,478 @@ var (
 	errJobLogTargetNotFound = errors.New("batch Job and matching pods were not found")
 )
 
-func localJobLogsFollow(ctx context.Context, r *kube.Runner, namespace, name string, opts runLogsOptions, out io.Writer) error {
-	if err := waitForJobLogPod(ctx, r, namespace, name, 500*time.Millisecond); err != nil {
-		return err
-	}
-	return r.RawStream(ctx, localJobLogArgs(namespace, name, opts), nil, out)
+type jobLogPodList struct {
+	Items []jobLogPod `json:"items"`
 }
 
-func waitForJobLogPod(ctx context.Context, r kubeRawRunner, namespace, name string, interval time.Duration) error {
+type jobLogPod struct {
+	Metadata struct {
+		Name        string            `json:"name"`
+		Annotations map[string]string `json:"annotations"`
+	} `json:"metadata"`
+	Spec struct {
+		InitContainers []jobLogContainerSpec `json:"initContainers"`
+		Containers     []jobLogContainerSpec `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase                 string                  `json:"phase"`
+		Reason                string                  `json:"reason"`
+		Message               string                  `json:"message"`
+		InitContainerStatuses []jobLogContainerStatus `json:"initContainerStatuses"`
+		ContainerStatuses     []jobLogContainerStatus `json:"containerStatuses"`
+	} `json:"status"`
+}
+
+type jobLogContainerSpec struct {
+	Name string `json:"name"`
+}
+
+type jobLogContainerStatus struct {
+	Name  string `json:"name"`
+	State struct {
+		Waiting *struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"waiting"`
+		Running *struct {
+			StartedAt string `json:"startedAt"`
+		} `json:"running"`
+		Terminated *struct {
+			Reason   string `json:"reason"`
+			Message  string `json:"message"`
+			ExitCode int32  `json:"exitCode"`
+		} `json:"terminated"`
+	} `json:"state"`
+	LastState struct {
+		Terminated *struct {
+			Reason   string `json:"reason"`
+			Message  string `json:"message"`
+			ExitCode int32  `json:"exitCode"`
+		} `json:"terminated"`
+	} `json:"lastState"`
+}
+
+type jobLogPodEvaluation struct {
+	resolvedContainer string
+	ready             bool
+	waitingDetail     string
+	terminalErr       error
+}
+
+func localJobLogsFollow(ctx context.Context, r *kube.Runner, namespace, name string, opts runLogsOptions, out io.Writer) error {
+	resolvedContainer, err := waitForJobLogPod(ctx, r, namespace, name, opts, jobLogPodPollInterval)
+	if err != nil {
+		return err
+	}
+	streamOpts := opts
+	if resolvedContainer != "" {
+		streamOpts.Container = resolvedContainer
+	}
+	return r.RawStream(ctx, localJobLogArgs(namespace, name, streamOpts), nil, out)
+}
+
+func waitForJobLogPod(ctx context.Context, r kubeRawRunner, namespace, name string, opts runLogsOptions, interval time.Duration) (string, error) {
+	var lastWaiting string
 	for {
-		found, err := localJobPodsExist(ctx, r, namespace, name)
+		pods, err := listJobLogPods(ctx, r, namespace, name)
 		if err != nil {
-			return err
+			return "", err
 		}
-		if found {
-			return nil
+		if len(pods) > 0 {
+			resolvedContainer, ready, waitingMessage, terminalErr := evaluateJobLogPods(pods, opts)
+			if ready {
+				return resolvedContainer, nil
+			}
+			if terminalErr != nil {
+				return "", terminalErr
+			}
+			emitWaitingStatus(opts.ErrOut, &lastWaiting, waitingMessage)
+		} else {
+			job, err := r.Raw(ctx, []string{
+				"-n", namespace,
+				"get", "job", name,
+				"-o", "name",
+				"--ignore-not-found",
+			}, nil)
+			if err != nil {
+				return "", fmt.Errorf("check batch Job %s/%s before following logs: %w", namespace, name, err)
+			}
+			if strings.TrimSpace(job) == "" {
+				return "", fmt.Errorf("%w: %s/%s", errJobLogTargetNotFound, namespace, name)
+			}
+			emitWaitingStatus(opts.ErrOut, &lastWaiting, fmt.Sprintf("waiting for batch Job %s pod to be created...", name))
 		}
-		job, err := r.Raw(ctx, []string{
-			"-n", namespace,
-			"get", "job", name,
-			"-o", "name",
-			"--ignore-not-found",
-		}, nil)
-		if err != nil {
-			return fmt.Errorf("check batch Job %s/%s before following logs: %w", namespace, name, err)
+		if err := waitLogPollInterval(ctx, interval); err != nil {
+			return "", err
 		}
-		if strings.TrimSpace(job) == "" {
-			return fmt.Errorf("%w: %s/%s", errJobLogTargetNotFound, namespace, name)
+	}
+}
+
+func listJobLogPods(ctx context.Context, r kubeRawRunner, namespace, name string) ([]jobLogPod, error) {
+	raw, err := r.Raw(ctx, []string{
+		"-n", namespace,
+		"get", "pods",
+		"-l", "job-name=" + name,
+		"-o", "json",
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("list batch Job pods for %s/%s: %w", namespace, name, err)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var list jobLogPodList
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		return nil, fmt.Errorf("decode batch Job pods for %s/%s: %w", namespace, name, err)
+	}
+	return list.Items, nil
+}
+
+func evaluateJobLogPods(pods []jobLogPod, opts runLogsOptions) (string, bool, string, error) {
+	var (
+		firstWaitingPod    string
+		firstWaitingDetail string
+		hasWaiting         bool
+		firstTerminal      error
+	)
+	for _, pod := range pods {
+		eval := evaluateJobLogPod(pod, opts)
+		if eval.ready {
+			return eval.resolvedContainer, true, "", nil
 		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+		if eval.terminalErr != nil {
+			if firstTerminal == nil {
+				firstTerminal = eval.terminalErr
+			}
+			continue
+		}
+		if !hasWaiting {
+			hasWaiting = true
+			firstWaitingPod = strings.TrimSpace(pod.Metadata.Name)
+			firstWaitingDetail = eval.waitingDetail
+		}
+	}
+	if hasWaiting {
+		if firstWaitingPod != "" && firstWaitingDetail != "" {
+			return "", false, fmt.Sprintf("waiting for pod %s (%s)...", firstWaitingPod, firstWaitingDetail), nil
+		}
+		if firstWaitingPod != "" {
+			return "", false, fmt.Sprintf("waiting for pod %s...", firstWaitingPod), nil
+		}
+		return "", false, "waiting for pod to start...", nil
+	}
+	return "", false, "", firstTerminal
+}
+
+func evaluateJobLogPod(pod jobLogPod, opts runLogsOptions) jobLogPodEvaluation {
+	if opts.AllContainers {
+		if err := initContainerTerminalError(pod); err != nil {
+			return jobLogPodEvaluation{terminalErr: err}
+		}
+		expected := jobLogPodContainerNames(pod)
+		if len(expected) == 0 {
+			if strings.EqualFold(strings.TrimSpace(pod.Status.Phase), "Failed") {
+				return jobLogPodEvaluation{terminalErr: formatPodFailedBeforeLogsError(pod, "")}
+			}
+			return jobLogPodEvaluation{waitingDetail: podWaitingDetail(pod, nil)}
+		}
+		allReady := true
+		var firstWaiting *jobLogContainerStatus
+		for _, containerName := range expected {
+			cs := findJobLogContainerStatus(pod.Status.ContainerStatuses, containerName)
+			if cs == nil {
+				allReady = false
+				continue
+			}
+			if containerReadyForLogs(*cs, opts.Previous) {
+				continue
+			}
+			if cs.State.Waiting != nil && isTerminalContainerWaitingReason(cs.State.Waiting.Reason) {
+				return jobLogPodEvaluation{
+					terminalErr: formatContainerWaitingError(pod.Metadata.Name, cs.Name, false, cs.State.Waiting.Reason, cs.State.Waiting.Message),
 				}
 			}
-			return ctx.Err()
-		case <-timer.C:
+			allReady = false
+			if firstWaiting == nil {
+				firstWaiting = cs
+			}
 		}
+		if allReady {
+			return jobLogPodEvaluation{ready: true}
+		}
+		if strings.EqualFold(strings.TrimSpace(pod.Status.Phase), "Failed") {
+			return jobLogPodEvaluation{terminalErr: formatPodFailedBeforeLogsError(pod, "")}
+		}
+		return jobLogPodEvaluation{waitingDetail: podWaitingDetail(pod, firstWaiting)}
+	}
+
+	targetName, passFlag, err := resolveJobPodLogContainer(pod, opts)
+	if err != nil {
+		return jobLogPodEvaluation{terminalErr: err}
+	}
+	targetIsInit := targetName != "" && podContainerIsInit(pod, targetName)
+	if !targetIsInit {
+		if err := initContainerTerminalError(pod); err != nil {
+			return jobLogPodEvaluation{terminalErr: err}
+		}
+	}
+
+	var targetStatus *jobLogContainerStatus
+	if targetIsInit {
+		targetStatus = findJobLogContainerStatus(pod.Status.InitContainerStatuses, targetName)
+	} else if targetName != "" {
+		targetStatus = findJobLogContainerStatus(pod.Status.ContainerStatuses, targetName)
+	}
+
+	if targetStatus != nil {
+		if containerReadyForLogs(*targetStatus, opts.Previous) {
+			resolved := ""
+			if passFlag {
+				resolved = targetName
+			}
+			return jobLogPodEvaluation{resolvedContainer: resolved, ready: true}
+		}
+		if targetStatus.State.Waiting != nil && isTerminalContainerWaitingReason(targetStatus.State.Waiting.Reason) {
+			return jobLogPodEvaluation{
+				terminalErr: formatContainerWaitingError(pod.Metadata.Name, targetStatus.Name, targetIsInit, targetStatus.State.Waiting.Reason, targetStatus.State.Waiting.Message),
+			}
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(pod.Status.Phase), "Failed") {
+		return jobLogPodEvaluation{terminalErr: formatPodFailedBeforeLogsError(pod, targetName)}
+	}
+	return jobLogPodEvaluation{waitingDetail: podWaitingDetail(pod, targetStatus)}
+}
+
+func resolveJobPodLogContainer(pod jobLogPod, opts runLogsOptions) (string, bool, error) {
+	if opts.AllContainers {
+		return "", false, nil
+	}
+	if explicit := strings.TrimSpace(opts.Container); explicit != "" {
+		if len(pod.Spec.Containers) > 0 || len(pod.Spec.InitContainers) > 0 {
+			if !podHasNamedContainer(pod, explicit) {
+				return "", false, fmt.Errorf("container %q not found in pod %s", explicit, pod.Metadata.Name)
+			}
+		}
+		return explicit, true, nil
+	}
+	names := jobLogPodContainerNames(pod)
+	if len(names) == 0 {
+		return "", false, nil
+	}
+	if len(names) == 1 {
+		return names[0], false, nil
+	}
+	if annotated := strings.TrimSpace(pod.Metadata.Annotations[defaultContainerAnnotation]); annotated != "" && slices.Contains(names, annotated) {
+		return annotated, true, nil
+	}
+	for _, name := range names {
+		if !isJobLogSidecarContainer(name) {
+			return name, true, nil
+		}
+	}
+	return names[0], true, nil
+}
+
+func jobLogPodContainerNames(pod jobLogPod) []string {
+	if len(pod.Spec.Containers) > 0 {
+		names := make([]string, 0, len(pod.Spec.Containers))
+		for _, c := range pod.Spec.Containers {
+			if name := strings.TrimSpace(c.Name); name != "" {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			return names
+		}
+	}
+	names := make([]string, 0, len(pod.Status.ContainerStatuses))
+	for _, cs := range pod.Status.ContainerStatuses {
+		if name := strings.TrimSpace(cs.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func podHasNamedContainer(pod jobLogPod, name string) bool {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == name {
+			return true
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name == name {
+			return true
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name {
+			return true
+		}
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func podContainerIsInit(pod jobLogPod, name string) bool {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == name {
+			return false
+		}
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name {
+			return false
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name == name {
+			return true
+		}
+	}
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if cs.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isJobLogSidecarContainer(name string) bool {
+	switch strings.TrimSpace(name) {
+	case metricsoffload.SidecarContainerName, raylogoffload.SidecarContainerName:
+		return true
+	default:
+		return false
+	}
+}
+
+func findJobLogContainerStatus(statuses []jobLogContainerStatus, name string) *jobLogContainerStatus {
+	for i := range statuses {
+		if statuses[i].Name == name {
+			return &statuses[i]
+		}
+	}
+	return nil
+}
+
+func containerReadyForLogs(cs jobLogContainerStatus, previous bool) bool {
+	if previous && cs.LastState.Terminated != nil {
+		return true
+	}
+	return cs.State.Running != nil || cs.State.Terminated != nil
+}
+
+func isTerminalContainerWaitingReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "InvalidImageName", "CreateContainerConfigError", "CreateContainerError", "ErrImageNeverPull":
+		return true
+	default:
+		return false
+	}
+}
+
+func initContainerTerminalError(pod jobLogPod) error {
+	podFailed := strings.EqualFold(strings.TrimSpace(pod.Status.Phase), "Failed")
+	for _, ic := range pod.Status.InitContainerStatuses {
+		if ic.State.Waiting != nil && isTerminalContainerWaitingReason(ic.State.Waiting.Reason) {
+			return formatContainerWaitingError(pod.Metadata.Name, ic.Name, true, ic.State.Waiting.Reason, ic.State.Waiting.Message)
+		}
+		if podFailed && ic.State.Terminated != nil && ic.State.Terminated.ExitCode != 0 {
+			reason := strings.TrimSpace(ic.State.Terminated.Reason)
+			message := strings.TrimSpace(ic.State.Terminated.Message)
+			switch {
+			case reason != "" && message != "":
+				return fmt.Errorf("pod %s init container %s exited with code %d (%s): %s", pod.Metadata.Name, ic.Name, ic.State.Terminated.ExitCode, reason, message)
+			case reason != "":
+				return fmt.Errorf("pod %s init container %s exited with code %d (%s)", pod.Metadata.Name, ic.Name, ic.State.Terminated.ExitCode, reason)
+			case message != "":
+				return fmt.Errorf("pod %s init container %s exited with code %d: %s", pod.Metadata.Name, ic.Name, ic.State.Terminated.ExitCode, message)
+			default:
+				return fmt.Errorf("pod %s init container %s exited with code %d", pod.Metadata.Name, ic.Name, ic.State.Terminated.ExitCode)
+			}
+		}
+	}
+	return nil
+}
+
+func formatContainerWaitingError(podName, containerName string, initContainer bool, reason, message string) error {
+	kind := "container"
+	if initContainer {
+		kind = "init container"
+	}
+	reason = strings.TrimSpace(reason)
+	message = strings.TrimSpace(message)
+	if message != "" {
+		return fmt.Errorf("pod %s %s %s failed to start (%s): %s", podName, kind, containerName, reason, message)
+	}
+	return fmt.Errorf("pod %s %s %s failed to start (%s)", podName, kind, containerName, reason)
+}
+
+func formatPodFailedBeforeLogsError(pod jobLogPod, targetName string) error {
+	reason := strings.TrimSpace(pod.Status.Reason)
+	message := strings.TrimSpace(pod.Status.Message)
+	target := "containers"
+	if strings.TrimSpace(targetName) != "" {
+		target = "container " + targetName
+	}
+	switch {
+	case reason != "" && message != "":
+		return fmt.Errorf("pod %s failed before %s started (%s): %s", pod.Metadata.Name, target, reason, message)
+	case reason != "":
+		return fmt.Errorf("pod %s failed before %s started (%s)", pod.Metadata.Name, target, reason)
+	case message != "":
+		return fmt.Errorf("pod %s failed before %s started: %s", pod.Metadata.Name, target, message)
+	default:
+		return fmt.Errorf("pod %s failed before %s started", pod.Metadata.Name, target)
+	}
+}
+
+func podWaitingDetail(pod jobLogPod, targetStatus *jobLogContainerStatus) string {
+	for _, ic := range pod.Status.InitContainerStatuses {
+		if ic.State.Running != nil {
+			return fmt.Sprintf("init container %s running", ic.Name)
+		}
+		if ic.State.Waiting != nil && strings.TrimSpace(ic.State.Waiting.Reason) != "" {
+			return fmt.Sprintf("init container %s: %s", ic.Name, strings.TrimSpace(ic.State.Waiting.Reason))
+		}
+	}
+	if targetStatus != nil && targetStatus.State.Waiting != nil && strings.TrimSpace(targetStatus.State.Waiting.Reason) != "" {
+		return fmt.Sprintf("%s: %s", targetStatus.Name, strings.TrimSpace(targetStatus.State.Waiting.Reason))
+	}
+	if phase := strings.TrimSpace(pod.Status.Phase); phase != "" {
+		return phase
+	}
+	return "Pending"
+}
+
+func emitWaitingStatus(errOut io.Writer, last *string, message string) {
+	if errOut == nil || strings.TrimSpace(message) == "" || message == *last {
+		return
+	}
+	*last = message
+	fmt.Fprintln(errOut, message)
+}
+
+func waitLogPollInterval(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
+	select {
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

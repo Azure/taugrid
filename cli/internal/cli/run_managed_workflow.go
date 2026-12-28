@@ -29,7 +29,8 @@ import (
 )
 
 type runManagedWorkflowRequest struct {
-	Options resolvedRunManagedWorkflowOptions
+	submittedName string
+	Options       resolvedRunManagedWorkflowOptions
 }
 
 func managedWorkflowGPUDemand(m *manifest.Manifest, workloadKind string) int {
@@ -172,6 +173,7 @@ func executeRunManagedWorkflow(ctx context.Context, stdout, stderr io.Writer, re
 	if err != nil {
 		return fmt.Errorf("manifest %s: %w", manifestPath, err)
 	}
+	request.submittedName = m.ResourceName()
 	dataPVC, err := cleanStorageFlag("storage.data_pvc", o.dataPVC)
 	if err != nil {
 		return err
