@@ -136,6 +136,18 @@ export function historyRangeURL(path: string, range: URLSearchParams, { resetCur
   return pathname + (query ? `?${query}` : '') + (hash ? `#${hash}` : '');
 }
 
+// useIncomingHistoryRange returns a link builder that carries only the range
+// already present on the current URL. Detail routes use it so navigation keeps
+// the list context without synthesizing a default range or reusing a stale
+// list cursor; it is never applied to detail or log API requests.
+export function useIncomingHistoryRange() {
+  const { search } = useLocation();
+  const current = new URLSearchParams(search);
+  if (!rangeKeys.some(name => current.has(name))) return (path: string) => path;
+  const range = withRangeParams(new URLSearchParams(), current);
+  return (path: string) => historyRangeURL(path, range);
+}
+
 export function useHistoryRange(defaultWindow: string) {
   const location = useLocation();
   const navigate = useNavigate();

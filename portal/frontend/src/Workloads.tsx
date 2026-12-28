@@ -5,7 +5,7 @@ import { Navigate, useLocation, useParams } from 'react-router-dom';
 import { useBoard } from './data';
 import { BoardResult, Empty, KV, Note, PageTitle, ScopedLink, Subtabs, Table, TrackingLink, text } from './components';
 import { WorkspaceGPUWorkloads } from './GPUVisibility';
-import { HistoryRangeControl, historyRangeURL, useHistoryRange } from './HistoryRangeControl';
+import { HistoryRangeControl, historyRangeURL, useHistoryRange, useIncomingHistoryRange } from './HistoryRangeControl';
 import type { JobDetail, Ray, RayHistory, Run, Runs, SourceDiagnostic, WorkloadLogSnapshot } from './types';
 
 const kubeHint = ' — start the portal with Kubernetes access (in-cluster ServiceAccount or --kubeconfig).';
@@ -81,17 +81,18 @@ export function RunsBoard() {
 export function JobDetailBoard() {
   const { resourceUID = '' } = useParams();
   const workloadPath = '/portal/workloads/' + encodeURIComponent(resourceUID);
+  const withHistory = useIncomingHistoryRange();
   const query = useBoard<JobDetail>('/api/portal/workloads/' + encodeURIComponent(resourceUID), !!resourceUID, retainJobSections);
   const partial = Object.values(query.data?.diagnostics || {}).some(diagnostic => diagnostic.state === 'unavailable');
   const requested = new URLSearchParams(useLocation().search).get('view') || '';
   const active = ['overview', 'pods', 'events', 'logs', 'results'].includes(requested) ? requested : 'overview';
-  return <><div className="page-head"><div><PageTitle title={query.data?.name || 'Workload'}>namespace: {query.data?.namespace || '—'}</PageTitle></div><ScopedLink to="/portal/runs" className="back">← Back to Jobs</ScopedLink></div>
+  return <><div className="page-head"><div><PageTitle title={query.data?.name || 'Workload'}>namespace: {query.data?.namespace || '—'}</PageTitle></div><ScopedLink to={withHistory('/portal/runs')} className="back">← Back to Jobs</ScopedLink></div>
     {!resourceUID ? <Empty warn>Invalid workload path: expected /portal/workloads/&lt;resource-uid&gt;.</Empty> : <BoardResult query={query} label="Workload detail" partial={partial} hint=" — the workload may have been garbage-collected, or the portal lacks Kubernetes access.">{snap => <>
       <div className="detail-meta"><Status value={snap.kind} tone="kind"/><Status value={snap.status}/>
         {snap.objectState === 'deleted' && <Status value="Object deleted" tone="fail"/>}
         {snap.resourceRelease && <span className={'badge' + (snap.resourceRelease.computeState === 'reusable' ? '' : ' warn')} title={snap.resourceRelease.message}>quota {snap.resourceRelease.quotaState || 'unknown'} · compute {snap.resourceRelease.computeState || 'unknown'}</span>}
         {snap.object?.age && <span>age {snap.object.age}</span>}{snap.runId && <span className="muted">run-id {snap.runId}</span>}
-        {snap.links?.stellarPath && <ScopedLink className="btn-primary" to={snap.links.stellarPath}>Open in Experiments</ScopedLink>}
+        {snap.links?.stellarPath && <ScopedLink className="btn-primary" to={withHistory(snap.links.stellarPath)}>Open in Experiments</ScopedLink>}
         {snap.links?.rayDashboardPath && (snap.links.rayDashboardReachable ? <ScopedLink to={snap.links.rayDashboardPath} external className="back">Ray dashboard ↗</ScopedLink> : <span className="back disabled-link" title="Ray dashboard not reachable: the cluster head pod is not Ready">Ray dashboard ↗</span>)}
       </div>
       <div className="detail-meta" aria-label="Workload lifecycle">
@@ -108,7 +109,7 @@ export function JobDetailBoard() {
       {active === 'overview' && <JobOverview snap={snap}/>}
       {active === 'pods' && <SourceResult diagnostic={snap.diagnostics?.pods} label="Pods">{!snap.pods?.length ? <Empty>No pods found for this run — it may not be scheduled yet, or the objects were garbage-collected.</Empty>
         : <Table headers={['Name', 'Phase', 'Node', 'Containers', '#Restarts']} rows={snap.pods.map(p => [text(p.name), <Status value={p.phase}/>, p.nodePath ? <ScopedLink to={p.nodePath}>{text(p.node)}</ScopedLink> : text(p.node),
-          p.containers?.map(c => <span key={c.name}><ScopedLink to={`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}`}>{c.name}</ScopedLink> <Status value={c.state}/>{' '}</span>) || '—', p.restarts ?? 0])}/>}</SourceResult>}
+          p.containers?.map(c => <span key={c.name}><ScopedLink to={withHistory(`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}`)}>{c.name}</ScopedLink> <Status value={c.state}/>{' '}</span>) || '—', p.restarts ?? 0])}/>}</SourceResult>}
       {active === 'events' && <SourceResult diagnostic={snap.diagnostics?.events} label="Events">{!snap.events?.length ? <Empty>No recent events for this run.</Empty>
         : <Table headers={['Type', 'Reason', 'Message', '#Count', 'Last']} rows={snap.events.map(e => [<Status value={e.type} tone={e.type === 'Warning' ? 'fail' : 'done'}/>, text(e.reason), text(e.message), e.count ?? 0, text(e.last)])}/>}</SourceResult>}
       {active === 'logs' && <WorkloadLogs snap={snap}/>}
@@ -122,6 +123,7 @@ export function JobDetailBoard() {
 function WorkloadLogs({ snap }: { snap: JobDetail }) {
   const params = new URLSearchParams(useLocation().search);
   const workloadPath = '/portal/workloads/' + encodeURIComponent(snap.resourceUid || '');
+  const withHistory = useIncomingHistoryRange();
   const pod = params.get('pod') || '';
   const container = params.get('container') || '';
   const previous = params.get('previous') === 'true';
@@ -133,12 +135,12 @@ function WorkloadLogs({ snap }: { snap: JobDetail }) {
   if (snap.objectState === 'deleted') return <Empty>Logs are not retained after the Kubernetes workload and pods are deleted.</Empty>;
   if (!pod || !container) return <><Note>Choose a workload-owned container. Logs are fetched on demand as bounded snapshots and are not streamed or stored by the Portal.</Note>
     {!snap.pods?.length ? <Empty>No live pods are available.</Empty> : <Table headers={['Pod', 'Container', 'State', 'Snapshots']} rows={snap.pods.flatMap(p => (p.containers || []).map(c => [
-      p.name, c.name, <Status value={c.state}/>, <><ScopedLink to={`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}`}>current</ScopedLink>
-        {c.previousAvailable && <> · <ScopedLink to={`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}&previous=true`}>previous</ScopedLink></>}</>,
+      p.name, c.name, <Status value={c.state}/>, <><ScopedLink to={withHistory(`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}`)}>current</ScopedLink>
+        {c.previousAvailable && <> · <ScopedLink to={withHistory(`${workloadPath}?view=logs&pod=${encodeURIComponent(p.name)}&container=${encodeURIComponent(c.name)}&previous=true`)}>previous</ScopedLink></>}</>,
     ]))}/>}</>;
   if (!selected) return <Empty warn>The selected pod or container no longer belongs to this workload.</Empty>;
   return <><div className="detail-meta"><strong>{pod}</strong><Status value={container} tone="kind"/><Status value={previous ? 'previous' : 'current'}/>
-    <ScopedLink to={`${workloadPath}?view=logs`} className="back">Choose another container</ScopedLink></div>
+    <ScopedLink to={withHistory(`${workloadPath}?view=logs`)} className="back">Choose another container</ScopedLink></div>
     <BoardResult query={query} label="Container logs">{log => <><Note>{log.tailLines} line tail · {log.limitBytes} byte limit
       {log.truncated ? ' · truncated' : ''}{log.redactionApplied ? ' · sensitive-looking values redacted' : ''}</Note>
       <pre className="log-snapshot">{log.content || 'No log output was returned.'}</pre></>}</BoardResult></>;

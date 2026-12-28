@@ -97,6 +97,64 @@ function renderRayHistory(initialEntry: string) {
   return requests;
 }
 
+function renderJobsJourney(initialEntry: string) {
+  const requests: string[] = [];
+  const payload = detail({
+    pods: [{
+      name: 'head', phase: 'Running', node: 'gpu-a', restarts: 1,
+      containers: [
+        { name: 'ray-head', ready: true, restarts: 1, state: 'running', previousAvailable: true },
+        { name: 'sidecar', ready: true, restarts: 0, state: 'running' },
+      ],
+    }],
+  });
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    const body = url.includes('/logs?')
+      ? { pod: 'head', container: 'ray-head', previous: false, content: 'training', tailLines: 200, limitBytes: 262144 }
+      : url.startsWith('/api/portal/workloads/')
+        ? payload
+        : url.startsWith('/api/portal/runs')
+          ? { total: 1, historyState: 'available', runs: [{
+            name: 'finished-job', namespace: 'team-a', kind: 'RayJob', status: 'Succeeded', age: '1h',
+            resourceUid: 'uid-1', runId: 'run-1', experimentPath: '/stellar?target=run-1', experimentTracking: 'available',
+          }] }
+          : {
+            summary: { workloads: 0, pods: 0, readyPods: 0, pendingPods: 0, boundPods: 0,
+              requestedFullGpus: 0, pendingFullGpus: 0, boundFullGpus: 0, countUnknownPods: 0 },
+            workloads: [], sources: [], partial: false, truncated: false,
+          };
+    return Promise.resolve(new Response(JSON.stringify(body), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }));
+  }));
+  const client = createPortalQueryClient();
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
+    <WorkspaceProvider scope={scope} managed><LocationProbe/><Routes>
+      <Route path="/portal/runs" element={<RunsBoard/>}/>
+      <Route path="/portal/workloads/:resourceUID" element={<JobDetailBoard/>}/>
+      <Route path="/portal/experiments" element={<p>Stellar page</p>}/>
+    </Routes></WorkspaceProvider>
+  </MemoryRouter></QueryClientProvider>);
+  return requests;
+}
+
+function currentURL() {
+  return new URL(screen.getByTestId('location').textContent || '', 'https://portal.example');
+}
+
+function linkURL(name: string) {
+  return new URL(screen.getByRole('link', { name }).getAttribute('href') || '', 'https://portal.example');
+}
+
+function expectRange(url: URL, range: Record<string, string>) {
+  for (const key of ['window', 'start', 'end', 'since']) {
+    expect(url.searchParams.get(key), key).toBe(range[key] ?? null);
+  }
+  expect(url.searchParams.get('cursor')).toBeNull();
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -138,6 +196,82 @@ describe('Workload detail lifecycle', () => {
       expect(screen.getByTestId('location').textContent).not.toContain('cursor=');
       expect(screen.getByRole('link', { name: 'open ↗' }).getAttribute('href')).toContain(`start=${start}`);
       expect(screen.getByRole('link', { name: 'open ↗' }).getAttribute('href')).toContain(`end=${end}`);
+    });
+
+    it('carries a custom range from Jobs through workload detail, logs, return, and Stellar', async () => {
+      const start = '2026-09-16T10:00:00.000Z';
+      const end = '2026-09-16T11:00:00.000Z';
+      const range = { start, end };
+      const requests = renderJobsJourney(`/portal/runs?workspace=flex&start=${start}&end=${end}&cursor=stale`);
+      const user = userEvent.setup();
+
+      await user.click(await screen.findByRole('link', { name: 'finished-job' }));
+      await screen.findByRole('link', { name: 'Open in Experiments' });
+      expect(currentURL().pathname).toBe('/portal/workloads/uid-1');
+      expectRange(currentURL(), range);
+      expectRange(linkURL('← Back to Jobs'), range);
+      expectRange(linkURL('Open in Experiments'), range);
+      expect(linkURL('Open in Experiments').searchParams.get('target')).toBe('run-1');
+
+      await user.click(screen.getByRole('tab', { name: 'Pods' }));
+      await user.click(await screen.findByRole('link', { name: 'ray-head' }));
+      expect(currentURL().searchParams.get('container')).toBe('ray-head');
+      expectRange(currentURL(), range);
+      await screen.findByText('training');
+
+      await user.click(screen.getByRole('link', { name: 'Choose another container' }));
+      expect(currentURL().searchParams.get('pod')).toBeNull();
+      expectRange(currentURL(), range);
+      for (const link of [...screen.getAllByRole('link', { name: 'current' }), ...screen.getAllByRole('link', { name: 'previous' })]) {
+        expectRange(new URL(link.getAttribute('href') || '', 'https://portal.example'), range);
+      }
+      expect(screen.getAllByRole('link', { name: 'current' })).toHaveLength(2);
+      await user.click(screen.getAllByRole('link', { name: 'current' })[1]);
+      expect(currentURL().searchParams.get('container')).toBe('sidecar');
+      expectRange(currentURL(), range);
+
+      const exactReads = requests.filter(url => url.startsWith('/api/portal/workloads/'));
+      expect(exactReads.length).toBeGreaterThan(0);
+      for (const url of exactReads) {
+        const parsed = new URL(url, 'https://portal.example');
+        for (const key of ['window', 'start', 'end', 'since', 'cursor']) expect(parsed.searchParams.has(key), url).toBe(false);
+      }
+
+      const listReadsBeforeReturn = requests.filter(url => url.startsWith('/api/portal/runs')).length;
+      await user.click(screen.getByRole('link', { name: '← Back to Jobs' }));
+      expect(currentURL().pathname).toBe('/portal/runs');
+      expectRange(currentURL(), range);
+      await waitFor(() => expect(requests.filter(url => url.startsWith('/api/portal/runs')).length)
+        .toBeGreaterThanOrEqual(listReadsBeforeReturn));
+      const listRead = new URL(requests.filter(url => url.startsWith('/api/portal/runs')).at(-1)!, 'https://portal.example');
+      expect(listRead.searchParams.get('start')).toBe(start);
+      expect(listRead.searchParams.get('end')).toBe(end);
+      expect(listRead.searchParams.has('cursor')).toBe(false);
+
+      await user.click(await screen.findByRole('link', { name: 'finished-job' }));
+      await user.click(await screen.findByRole('link', { name: 'Open in Experiments' }));
+      expect(await screen.findByText('Stellar page')).toBeVisible();
+      expect(currentURL().pathname).toBe('/portal/experiments');
+      expectRange(currentURL(), range);
+    });
+
+    it('carries a relative preset from Jobs into workload detail links', async () => {
+      renderJobsJourney('/portal/runs?workspace=flex&window=1h');
+      await userEvent.click(await screen.findByRole('link', { name: 'finished-job' }));
+      await screen.findByRole('link', { name: 'Open in Experiments' });
+      for (const url of [currentURL(), linkURL('← Back to Jobs'), linkURL('Open in Experiments')]) {
+        expectRange(url, { window: '1h' });
+      }
+    });
+
+    it('does not synthesize a range for workload detail entered without one', async () => {
+      const requests = renderJobsJourney('/portal/workloads/uid-1?workspace=flex&view=pods');
+      await screen.findByRole('link', { name: 'ray-head' });
+      for (const url of [currentURL(), linkURL('← Back to Jobs'), linkURL('Open in Experiments'), linkURL('ray-head')]) {
+        expectRange(url, {});
+      }
+      expect(linkURL('← Back to Jobs').pathname).toBe('/portal/runs');
+      expect(requests.every(url => !/[?&](window|start|end|since)=/.test(url))).toBe(true);
     });
 
     it('filters the durable Ray timeline and preserves its range on the back link', async () => {
