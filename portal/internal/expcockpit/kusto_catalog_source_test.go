@@ -891,9 +891,7 @@ func TestKustoExactReadsRejectRangesCursorsAndMissingIdentity(t *testing.T) {
 		}
 	}
 	for name, opts := range map[string]SeriesOptions{
-		"missing project":    {ExactRun: true, RunID: "needle", ExperimentID: "experiment-a"},
-		"missing experiment": {ExactRun: true, RunID: "needle", Project: "project-a"},
-		"missing run":        {ExactRun: true, Project: "project-a", ExperimentID: "experiment-a"},
+		"missing run": {ExactRun: true, Project: "project-a", ExperimentID: "experiment-a"},
 	} {
 		opts.Workspace, opts.Target, opts.Metric = "workspace-a", "experiment-a", "loss"
 		if _, err := source.BuildTypedSeries(context.Background(), opts); !errors.Is(err, expstore.ErrInvalidArgument) {
@@ -902,5 +900,41 @@ func TestKustoExactReadsRejectRangesCursorsAndMissingIdentity(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Fatalf("invalid exact reads reached the transport %d times", calls)
+	}
+}
+
+func TestKustoExactSeriesReadsLegacyRunReportedUnderItsGroup(t *testing.T) {
+	var query string
+	source := KustoSource{
+		WorkspaceID: "workspace-a", AllowedProjects: []string{"project-a"},
+		NativeQuery: func(_ context.Context, generated string) (string, error) {
+			query = generated
+			return `[
+				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"","run_group_id":"group-g","run_id":"needle","metric_name":"loss","step":1,"wall_time":"2024-03-01T10:00:00Z","value":0.5},
+				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-x","run_group_id":"group-g","run_id":"needle","metric_name":"loss","step":2,"wall_time":"2024-03-01T10:01:00Z","value":9}
+			]`, nil
+		},
+	}
+	detail, err := source.BuildTypedSeries(context.Background(), SeriesOptions{
+		Workspace: "workspace-a", Project: "project-a", ExperimentID: "group-g", Target: "group-g",
+		RunID: "needle", Metric: "loss", MaxPoints: 100, ExactRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(query, "ago(") || !strings.Contains(query, "run_id in ('needle')") {
+		t.Fatalf("legacy exact read query:\n%s", query)
+	}
+	points := 0
+	for _, series := range detail.Chart.Series {
+		for _, point := range series.Values {
+			points++
+			if point.Value != 0.5 {
+				t.Fatalf("exact read included another experiment's point: %+v", point)
+			}
+		}
+	}
+	if points != 1 {
+		t.Fatalf("exact legacy series points = %d, want 1: %+v", points, detail.Chart.Series)
 	}
 }

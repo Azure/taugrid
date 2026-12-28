@@ -273,6 +273,7 @@ func BuildExperimentSearchQuery(opts MetricsQueryOptions) (string, error) {
 	b.WriteString("| summarize arg_max(wall_time, *) by project_id, experiment_id, run_group_id, run_id, metric_name, workspace_id);\n")
 	writeRetainedLifecycleEvidence(&b, opts, projects, func(b *strings.Builder) {
 		b.WriteString(DefaultProjectionTable + "\n")
+		b.WriteString("| where exported_at >= " + kqlDateTime(opts.Start) + "\n")
 		b.WriteString("| where run_id in (page_run_ids)\n")
 		b.WriteString("| extend workspace_id=tostring(parse_json(tostring(tags))['tau_workspace'])\n")
 		b.WriteString("| extend experimentIdOf=iff(isempty(column_ifexists('experiment_id', '')), column_ifexists('question_id', ''), column_ifexists('experiment_id', ''))\n")
@@ -581,6 +582,7 @@ func buildRemoteWriteExperimentSearchQuery(opts MetricsQueryOptions, projects []
 	b.WriteString("| join kind=inner (top_experiments) on project_id, experiment_id, workspace_id);\n")
 	writeRetainedLifecycleEvidence(&b, opts, projects, func(b *strings.Builder) {
 		b.WriteString(DefaultRemoteWriteTable + "\n")
+		b.WriteString("| where Timestamp >= " + kqlDateTime(opts.Start) + "\n")
 		b.WriteString("| where tostring(Labels.run_id) in (page_run_ids)\n")
 		b.WriteString("| project workspace_id=tostring(Labels.workspace_id), experiment_id=coalesce(tostring(Labels.experiment_id), tostring(Labels.question_id), ''), project_id=tostring(Labels['project']), run_group_id=tostring(Labels.run_group_id), run_id=tostring(Labels.run_id), metric_name=tostring(Labels.metric_name), step=tolong(Labels.step), wall_time=Timestamp, value=todouble(Value), tags=tostring(Labels.tags)\n")
 	})
@@ -698,7 +700,9 @@ func writeMetricsResult(b *strings.Builder, opts MetricsQueryOptions) {
 // marker or later samples fall after the range keeps its lifecycle. Evidence is
 // bounded to the latest run_status marker and the latest later sample time per
 // identity, flagged with lifecycle_evidence, and returned in the same query so
-// a failure to read it fails the search instead of degrading silently.
+// a failure to read it fails the search instead of degrading silently. The
+// read is bounded below by the range start, which ADX can prune on: evidence
+// recorded before the range cannot postdate any in-range activity.
 func writeRetainedLifecycleEvidence(b *strings.Builder, opts MetricsQueryOptions, projects []string, source func(*strings.Builder)) {
 	identity := "workspace_id, project_id, experiment_id, run_group_id, run_id"
 	b.WriteString("let page_runs = page | where isnotempty(run_id) | distinct " + identity + ";\n")
@@ -707,8 +711,12 @@ func writeRetainedLifecycleEvidence(b *strings.Builder, opts MetricsQueryOptions
 	source(b)
 	writeProjectFilter(b, "project_id", projects)
 	writeMetricScopeFilters(b, opts)
-	b.WriteString("| where isnotnull(wall_time)\n")
-	b.WriteString("| where metric_name == " + kqlString(RunStatusMetricName) + " or (wall_time >= " + kqlDateTime(opts.End) + " and isnotnull(step) and isnotnull(value))\n")
+	b.WriteString("| where isnotnull(wall_time) and wall_time >= " + kqlDateTime(opts.Start) + "\n")
+	activity := "wall_time >= " + kqlDateTime(opts.End) + " and isnotnull(step) and isnotnull(value)"
+	if len(opts.MetricNames) > 0 {
+		activity += " and metric_name in (" + kqlStringList(opts.MetricNames) + ")"
+	}
+	b.WriteString("| where metric_name == " + kqlString(RunStatusMetricName) + " or (" + activity + ")\n")
 	b.WriteString("| join kind=leftsemi (page_runs) on " + identity + ");\n")
 	b.WriteString("let retained_status = retained\n")
 	b.WriteString("| where metric_name == " + kqlString(RunStatusMetricName) + "\n")

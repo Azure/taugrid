@@ -282,3 +282,48 @@ func TestKustoLegacyUnrangedSearchQueryIsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestKustoRangedSearchEvidenceWindowAndResultURI(t *testing.T) {
+	ctx := context.Background()
+	marker := evidenceMarker("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T11:05:00Z", "succeeded")
+	marker.Tags = `{"tau.status.state":"succeeded","tau.status.artifact_uri":"az://results/finished"}`
+	source := evidenceFileSource(t, []KustoMetricRow{
+		evidenceSample("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T10:30:00Z", 0.5),
+		marker,
+		// Evidence before the range start is outside the window both paths read;
+		// the later retained marker decides the outcome and supplies the URI.
+		evidenceMarker("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T09:00:00Z", "failed"),
+	})
+	runs, err := source.SearchRuns(ctx, expstore.RunSearchOptions{Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, Limit: 10})
+	if err != nil || len(runs.Runs) != 1 {
+		t.Fatalf("runs = %+v, %v", runs.Runs, err)
+	}
+	if run := runs.Runs[0]; run.LifecycleState != "succeeded" || run.ResultURI != "az://results/finished" {
+		t.Fatalf("ranged run lost retained outcome or result URI: %+v", run.RunRecord)
+	}
+}
+
+func TestKustoLegacyRangedEvidenceIsBoundedAndHonorsMetricNames(t *testing.T) {
+	for _, ingestion := range []string{"projection", "remote-write"} {
+		query, err := expkusto.BuildExperimentSearchQuery(expkusto.MetricsQueryOptions{
+			WorkspaceID: "workspace-a", Projects: []string{"project-a"}, Ingestion: ingestion,
+			Start: evidenceStart, End: evidenceEnd, MetricNames: []string{"loss", expkusto.RunStatusMetricName},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pruned := "| where exported_at >= todatetime('2026-09-16T10:00:00Z')\n| where run_id in (page_run_ids)"
+		if ingestion == "remote-write" {
+			pruned = "| where Timestamp >= todatetime('2026-09-16T10:00:00Z')\n| where tostring(Labels.run_id) in (page_run_ids)"
+		}
+		for _, want := range []string{
+			pruned,
+			"| where isnotnull(wall_time) and wall_time >= todatetime('2026-09-16T10:00:00Z')",
+			"metric_name in ('loss', 'tau/run_status'))",
+		} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s retained evidence missing %q:\n%s", ingestion, want, query)
+			}
+		}
+	}
+}

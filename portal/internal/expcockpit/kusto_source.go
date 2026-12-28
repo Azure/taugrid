@@ -156,8 +156,8 @@ func (s KustoSource) buildSeries(ctx context.Context, opts SeriesOptions, typed 
 	opts.RunID = strings.TrimSpace(opts.RunID)
 	opts.Project = strings.TrimSpace(opts.Project)
 	opts.ExperimentID = strings.TrimSpace(opts.ExperimentID)
-	if opts.ExactRun && (opts.RunID == "" || opts.Project == "" || opts.ExperimentID == "") {
-		return SeriesDetail{}, fmt.Errorf("%w: exact series reads require a resolved project, experiment, and run", expstore.ErrInvalidArgument)
+	if opts.ExactRun && opts.RunID == "" {
+		return SeriesDetail{}, fmt.Errorf("%w: exact series reads require a resolved run", expstore.ErrInvalidArgument)
 	}
 	if opts.Target == "" {
 		return SeriesDetail{}, fmt.Errorf("dashboard target is required")
@@ -276,12 +276,20 @@ func filterKustoSeriesRows(rows []KustoMetricRow, opts SeriesOptions) []KustoMet
 	return out
 }
 
+// filterKustoRowsByIdentity keeps rows of one resolved run. Search reports a
+// legacy run without an experiment ID under its run group, so the experiment
+// is matched the same way; an empty resolved project or experiment adds no
+// constraint beyond the existing scope.
 func filterKustoRowsByIdentity(rows []KustoMetricRow, project, experimentID, runID string) []KustoMetricRow {
 	out := make([]KustoMetricRow, 0, len(rows))
 	for _, row := range rows {
-		if row.Project == project && row.ExperimentID == experimentID && row.RunID == runID {
-			out = append(out, row)
+		if row.RunID != runID || (project != "" && row.Project != project) {
+			continue
 		}
+		if experimentID != "" && firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID)) != experimentID {
+			continue
+		}
+		out = append(out, row)
 	}
 	return out
 }
@@ -607,7 +615,7 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
-		evidence = collectKustoLifecycleEvidence(rows, candidates, retained)
+		evidence = collectKustoLifecycleEvidence(opts.Start, rows, candidates, retained)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	summaries := kustoExperimentSummaries(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
@@ -689,7 +697,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
-		evidence = collectKustoLifecycleEvidence(rows, candidates, retained)
+		evidence = collectKustoLifecycleEvidence(opts.Start, rows, candidates, retained)
 	}
 	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	ranked := kustoRunSearchRuns(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
@@ -1761,7 +1769,11 @@ func (s KustoSource) buildKustoSeriesQueryForSource(ctx context.Context, opts Se
 		// without the relative discovery lookback.
 		queryOptions.Since = ""
 		queryOptions.ExactRun = true
-		queryOptions.Target, queryOptions.TargetType = opts.ExperimentID, "experiment"
+		if opts.ExperimentID != "" {
+			// Auto matches a legacy run reported under its run group; rows are
+			// then narrowed to the exact identity in Go.
+			queryOptions.Target, queryOptions.TargetType = opts.ExperimentID, "auto"
+		}
 	}
 	var query string
 	if typed {
@@ -2741,7 +2753,8 @@ func filterKustoRowsSince(rows []KustoMetricRow, since string) ([]KustoMetricRow
 // membership, metric values, and ordering from in-range rows only, and
 // classifies lifecycle with this evidence so it matches an unbounded read:
 // every run_status marker (latest wins, terminal outranks freshness) plus the
-// time of the latest ordinary sample.
+// time of the latest ordinary sample, recorded at or after the range start
+// (the same window the legacy remote query reads).
 type kustoLifecycleEvidence map[kustoLifecycleIdentity][]KustoMetricRow
 
 type kustoLifecycleIdentity struct {
@@ -2769,7 +2782,7 @@ func splitKustoLifecycleEvidenceRows(rows []KustoMetricRow) (data, retained []Ku
 
 // collectKustoLifecycleEvidence selects evidence for the identities present in
 // members from candidate rows in one pass, without per-run reads.
-func collectKustoLifecycleEvidence(members []KustoMetricRow, candidates ...[]KustoMetricRow) kustoLifecycleEvidence {
+func collectKustoLifecycleEvidence(start time.Time, members []KustoMetricRow, candidates ...[]KustoMetricRow) kustoLifecycleEvidence {
 	selected := map[kustoLifecycleIdentity]bool{}
 	selectedRuns := map[string]bool{}
 	for i := range members {
@@ -2788,6 +2801,9 @@ func collectKustoLifecycleEvidence(members []KustoMetricRow, candidates ...[]Kus
 			}
 			key := kustoLifecycleKey(*row)
 			if !selected[key] {
+				continue
+			}
+			if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.WallTime)); err != nil || at.Before(start) {
 				continue
 			}
 			if isKustoRunStatusMetric(*row) {
@@ -3120,6 +3136,11 @@ func kustoRunViewWithLifecycle(runID string, rows, lifecycleRows []KustoMetricRo
 	}
 	classification := classifyKustoRun(lifecycleRows, now, staleAfter)
 	tags := kustoMergedTags(rows)
+	resultURI := firstNonEmptyString(tags[expkusto.RunStatusArtifactURITag], tags[expkusto.RunStatusCheckpointURITag])
+	if statusRow, ok := latestKustoStatusRow(lifecycleRows); ok && resultURI == "" {
+		statusTags := kustoRowTags(statusRow)
+		resultURI = firstNonEmptyString(statusTags[expkusto.RunStatusArtifactURITag], statusTags[expkusto.RunStatusCheckpointURITag])
+	}
 	launch := experiment.ParseLaunch(tags[experiment.LaunchTag])
 	if launch != nil {
 		tags[experiment.LaunchTag] = launch.Tag()
@@ -3141,7 +3162,7 @@ func kustoRunViewWithLifecycle(runID string, rows, lifecycleRows []KustoMetricRo
 		UpdatedAt:      firstNonEmptyString(lastKustoMetricTime(rows), classification.CompletedAt, lastKustoTime(rows)),
 		StartedAt:      classification.StartedAt,
 		CompletedAt:    classification.CompletedAt,
-		ResultURI:      firstNonEmptyString(tags[expkusto.RunStatusArtifactURITag], tags[expkusto.RunStatusCheckpointURITag]),
+		ResultURI:      resultURI,
 		Tags:           tags,
 		Launch:         launch,
 		MetricNames:    kustoMetricNames(rows),
