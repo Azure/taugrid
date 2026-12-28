@@ -30,12 +30,13 @@ type Runner interface {
 }
 
 type Options struct {
-	Release            string
-	SystemNamespace    string
-	Timeout            time.Duration
-	PollInterval       time.Duration
-	QueryTimeout       time.Duration
-	DisabledComponents []Component
+	Release                   string
+	SystemNamespace           string
+	Timeout                   time.Duration
+	PollInterval              time.Duration
+	QueryTimeout              time.Duration
+	DisabledComponents        []Component
+	ResolveDisabledComponents func(context.Context) ([]Component, error)
 }
 
 type Component string
@@ -173,20 +174,70 @@ func Wait(ctx context.Context, runner Runner, opts Options) (Report, error) {
 	ticker := time.NewTicker(opts.PollInterval)
 	defer ticker.Stop()
 
+	queryTimeout := readinessQueryTimeout(opts)
+	disabledResolved := opts.ResolveDisabledComponents == nil
+	var (
+		report         Report
+		lastResolveErr error
+	)
+
 	for {
-		report := Check(waitCtx, runner, opts)
-		if report.Ready() {
-			return report, nil
+		if !disabledResolved {
+			disabled, err := resolveDisabledComponents(waitCtx, queryTimeout, opts.ResolveDisabledComponents)
+			if err == nil {
+				opts.DisabledComponents = disabled
+				disabledResolved = true
+				lastResolveErr = nil
+			} else {
+				lastResolveErr = err
+			}
 		}
+
+		if waitCtx.Err() == nil {
+			report = Check(waitCtx, runner, opts)
+			if report.Ready() {
+				return report, nil
+			}
+		}
+
+		if waitCtx.Err() != nil {
+			return report, waitTimeoutError(ctx, opts.Timeout, report, lastResolveErr)
+		}
+
 		select {
 		case <-waitCtx.Done():
-			if err := ctx.Err(); err != nil {
-				return report, fmt.Errorf("wait for TauGrid readiness: %w", err)
-			}
-			return report, fmt.Errorf("TauGrid did not become ready within %s: %w", opts.Timeout, report.Err())
+			return report, waitTimeoutError(ctx, opts.Timeout, report, lastResolveErr)
 		case <-ticker.C:
 		}
 	}
+}
+
+func resolveDisabledComponents(
+	ctx context.Context,
+	timeout time.Duration,
+	resolve func(context.Context) ([]Component, error),
+) ([]Component, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	disabled, err := resolve(queryCtx)
+	if err == nil || ctx.Err() != nil || queryCtx.Err() == nil {
+		return disabled, err
+	}
+	return nil, fmt.Errorf("read Helm release values timed out after %s: %w", timeout, queryCtx.Err())
+}
+
+func waitTimeoutError(ctx context.Context, timeout time.Duration, report Report, resolveErr error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("wait for TauGrid readiness: %w", err)
+	}
+	if resolveErr != nil {
+		if len(report.Results) == 0 {
+			return fmt.Errorf("TauGrid did not become ready within %s: read Helm release values: %w", timeout, resolveErr)
+		}
+		return fmt.Errorf("TauGrid did not become ready within %s (last Helm release values read failed: %v): %w", timeout, resolveErr, report.Err())
+	}
+	return fmt.Errorf("TauGrid did not become ready within %s: %w", timeout, report.Err())
 }
 
 func validateOptions(opts Options) error {

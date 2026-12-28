@@ -140,13 +140,13 @@ func appendKubeContext(args []string, kubeContext string) []string {
 	return append(args, "--kube-context", kubeContext)
 }
 
-func tauGridReleaseValues(cmd *cobra.Command, kubeContext, release, namespace string) ([]byte, error) {
+func tauGridReleaseValues(ctx context.Context, in io.Reader, kubeContext, release, namespace string) ([]byte, error) {
 	args := appendKubeContext(
 		[]string{"get", "values", release, "--namespace", namespace, "--all", "--output", "json"},
 		kubeContext,
 	)
 	var values bytes.Buffer
-	if err := runHelmCommand(cmd.Context(), cmd.InOrStdin(), &values, io.Discard, args); err != nil {
+	if err := runHelmCommand(ctx, in, &values, io.Discard, args); err != nil {
 		return nil, err
 	}
 	return values.Bytes(), nil

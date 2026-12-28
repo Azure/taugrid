@@ -144,7 +144,7 @@ func tauGridBaselineQueue(cmd *cobra.Command, spec clusterUninstallSpec) baselin
 		Flavor:       "taugrid-default-cpu",
 		Topology:     "taugrid-gpu-topology",
 	}
-	raw, err := tauGridReleaseValues(cmd, spec.KubeContext, spec.Release, spec.Namespace)
+	raw, err := tauGridReleaseValues(cmd.Context(), cmd.InOrStdin(), spec.KubeContext, spec.Release, spec.Namespace)
 	if err != nil {
 		return defaults
 	}
