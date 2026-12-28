@@ -125,23 +125,58 @@ func WrapShellScript(command string) string {
 %s
 set -m
 tau_driver_child=""
+tau_driver_child_ready=0
+tau_driver_parent_pid="$BASHPID"
 tau_driver_signal_status=""
+tau_driver_pending_signal=""
 tau_driver_forward_signal() {
-  if [ -n "${tau_driver_child:-}" ]; then
-    kill -TERM "$tau_driver_child" 2>/dev/null || true
-    kill -TERM -- "-$tau_driver_child" 2>/dev/null || true
-    wait "$tau_driver_child"
-    tau_driver_signal_status="$?"
+  if [ -z "${tau_driver_child:-}" ] || [ "$tau_driver_child_ready" -ne 1 ]; then
+    tau_driver_pending_signal=1
+    return 0
   fi
+  kill -TERM -- "-$tau_driver_child" 2>/dev/null || true
+  kill -TERM "$tau_driver_child" 2>/dev/null || true
+  wait "$tau_driver_child"
+  tau_driver_signal_status="$?"
 }
 trap tau_complete_driver_logs EXIT
 trap tau_driver_forward_signal TERM INT
+trap 'tau_driver_child_ready=1' USR1
 (
-trap 'exit 143' TERM
-trap 'exit 130' INT
+tau_driver_child_forward_signal() {
+  tau_driver_child_status="$1"
+  trap '' TERM INT
+  kill -TERM -- "-$BASHPID" 2>/dev/null || true
+  exit "$tau_driver_child_status"
+}
+tau_driver_child_released=0
+trap 'tau_driver_child_forward_signal 143' TERM
+trap 'tau_driver_child_forward_signal 130' INT
+trap 'tau_driver_child_released=1' USR2
+kill -USR1 "$tau_driver_parent_pid"
+while [ "$tau_driver_child_released" -ne 1 ]; do
+  sleep 0.01
+done
+trap - USR2
 %s
 ) &
 tau_driver_child="$!"
+while [ "$tau_driver_child_ready" -ne 1 ] && kill -0 "$tau_driver_child" 2>/dev/null; do
+  sleep 0.01
+done
+while [ "$tau_driver_child_ready" -eq 1 ] &&
+  ! kill -0 -- "-$tau_driver_child" 2>/dev/null &&
+  kill -0 "$tau_driver_child" 2>/dev/null; do
+  sleep 0.01
+done
+tau_driver_child_ready=1
+trap - USR1
+if [ -n "${tau_driver_pending_signal:-}" ]; then
+  tau_driver_pending_signal=""
+  tau_driver_forward_signal
+else
+  kill -USR2 "$tau_driver_child" 2>/dev/null || true
+fi
 wait "$tau_driver_child"
 tau_driver_status="$?"
 if [ -n "${tau_driver_signal_status:-}" ]; then

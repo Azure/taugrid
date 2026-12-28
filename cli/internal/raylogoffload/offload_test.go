@@ -480,9 +480,10 @@ func TestWrapShellScriptForwardsTermToWorkload(t *testing.T) {
 	root := t.TempDir()
 	completionPath := filepath.Join(root, "tau-driver-complete")
 	readyPath := filepath.Join(root, "workload-ready")
+	readyTempPath := readyPath + ".tmp"
 	command := fmt.Sprintf(
-		"trap 'exit 42' TERM INT\nprintf 'ready\\n' > %s\nwhile true; do sleep 1; done",
-		shellTestQuote(readyPath),
+		"trap 'exit 42' TERM INT\nprintf 'ready\\n' > %s\nmv %s %s\nwhile true; do sleep 1; done",
+		shellTestQuote(readyTempPath), shellTestQuote(readyTempPath), shellTestQuote(readyPath),
 	)
 	cmd := exec.Command("bash", "-c", WrapShellScript(command))
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -536,6 +537,53 @@ func TestWrapShellScriptForwardsTermToWorkload(t *testing.T) {
 	}
 	if string(marker) != `{"exit_code":42}`+"\n" {
 		t.Fatalf("completion marker = %q, want forwarded exit code 42", marker)
+	}
+}
+
+func TestWrapShellScriptReplaysTermBeforeChildPIDCapture(t *testing.T) {
+	t.Parallel()
+	completionPath := filepath.Join(t.TempDir(), "tau-driver-complete")
+	command := "sleep 30"
+	debugTrap := `capture_count=0
+test_capture_signal() {
+  if [[ "$BASH_COMMAND" == tau_driver_child=* ]]; then
+    capture_count=$((capture_count + 1))
+    if ((capture_count == 2)); then
+      trap - DEBUG
+      kill -TERM "$$"
+    fi
+  fi
+}
+trap test_capture_signal DEBUG`
+	script := debugTrap + "\n" + WrapShellScript(command)
+	cmd := exec.Command("bash", "-c", script)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Env = append(os.Environ(), "TAU_RAY_LOG_COMPLETION_FILE="+completionPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start wrapped command: %v", err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok || exitErr.ExitCode() != 143 {
+			t.Fatalf("wrapped exit = %v, want replayed TERM status 143", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TERM received before child PID capture was not replayed")
+	}
+	marker, err := os.ReadFile(completionPath)
+	if err != nil {
+		t.Fatalf("read completion marker: %v", err)
+	}
+	if string(marker) != `{"exit_code":143}`+"\n" {
+		t.Fatalf("completion marker = %q, want replayed TERM exit code 143", marker)
 	}
 }
 
