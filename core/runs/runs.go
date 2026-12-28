@@ -41,6 +41,7 @@ type Reader interface {
 type Options struct {
 	Namespace         string
 	Queue             string
+	Statuses          []string
 	IncludeExternal   bool
 	ExperimentSurface ExperimentSurfaceState
 	History           HistoryReader
@@ -74,6 +75,10 @@ type Snapshot struct {
 }
 
 func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
+	statusFilter, err := parseStatusFilters(opts.Statuses)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	jobsJSON, jobsErr := r.ListJobs(ctx, opts.Namespace)
 	if jobsErr != nil {
 		jobsJSON = nil
@@ -102,6 +107,7 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 		if liveUnavailable {
 			return snap, fmt.Errorf("list runs: jobs: %v; rayjobs: %v", jobsErr, rayErr)
 		}
+		snap.Runs = filterStatuses(snap.Runs, statusFilter)
 		snap.HistoryState = historyStateLiveOnly
 		snap.Total = len(snap.Runs)
 		return snap, nil
@@ -115,6 +121,7 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 	}
 	history, err := opts.History.ListHistory(ctx, historyScope)
 	if err != nil {
+		snap.Runs = filterStatuses(snap.Runs, statusFilter)
 		snap.HistoryState = historyStateUnavailable
 		snap.HistoryDiagnostic = "durable run history query failed"
 		snap.Total = len(snap.Runs)
@@ -130,6 +137,7 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 		}
 	}
 	snap.Runs = mergeHistory(snap.Runs, filterQueue(history, opts.Queue))
+	snap.Runs = filterStatuses(snap.Runs, statusFilter)
 	snap.HistoryState = historyStateAvailable
 	snap.Total = len(snap.Runs)
 	return snap, nil

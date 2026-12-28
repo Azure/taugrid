@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -39,6 +40,7 @@ func newRunListCmd() *cobra.Command {
 		namespace         string
 		kubeContext       string
 		queue             string
+		status            string
 		output            string
 		kustoEndpoint     string
 		kustoDatabase     string
@@ -61,9 +63,15 @@ KubeRay-internal Jobs (owned by a RayJob) are excluded to avoid duplicates.
 Results are sorted by creation time, newest first.`,
 		Example: `  tau run list -n ray
   tau run list --context research-admin -n ray
+  tau run list -n ray --status active
+  tau run list -n ray --status pending,running
   tau run list -n ray --output json`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			statuses, err := runs.ParseStatusFilter(status)
+			if err != nil {
+				return fmt.Errorf("--status: %w", err)
+			}
 			resolvedContext, ns, restore, err := resolveRunLifecycleConnection(
 				cmd,
 				kubeContext,
@@ -86,9 +94,10 @@ Results are sorted by creation time, newest first.`,
 					Endpoint: kustoEndpoint, Database: kustoDatabase,
 				})
 			}
-			snap, err := runs.Board(cmd.Context(), runListReader{raw: r}, runs.Options{
+			return executeRunList(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), runListReader{raw: r}, runs.Options{
 				Namespace:       ns,
 				Queue:           queue,
+				Statuses:        statuses,
 				IncludeExternal: includeExternal,
 				History:         history,
 				HistoryScope: runs.HistoryScope{
@@ -99,16 +108,13 @@ Results are sorted by creation time, newest first.`,
 					WorkspaceID: kustoWorkspaceID,
 					Limit:       historyLimit,
 				},
-			})
-			if err != nil {
-				return err
-			}
-			return writeRunList(cmd.OutOrStdout(), cmd.ErrOrStderr(), ns, output, snap)
+			}, output)
 		},
 	}
 	cmd.Flags().StringVarP(&namespace, "namespace", "n", "", workloadNamespaceHelp)
 	cmd.Flags().StringVar(&kubeContext, "context", defaultKubeContext(), kubeContextHelp())
 	cmd.Flags().StringVar(&queue, "queue", "", "optional Kueue LocalQueue filter")
+	cmd.Flags().StringVar(&status, "status", "", "optional status filter (comma-separated, case-insensitive, e.g. active, running, pending, complete, failed)")
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table (human-readable) or json (machine-readable)")
 	cmd.Flags().StringVar(&kustoEndpoint, "kusto-endpoint", "", "Kusto endpoint metadata passed to --kusto-query-command placeholders")
 	cmd.Flags().StringVar(&kustoDatabase, "kusto-database", "", "Kusto database metadata passed to --kusto-query-command placeholders")
@@ -122,7 +128,15 @@ Results are sorted by creation time, newest first.`,
 	return cmd
 }
 
-func writeRunList(out, errOut io.Writer, namespace, output string, snap runs.Snapshot) error {
+func executeRunList(ctx context.Context, out, errOut io.Writer, reader runs.Reader, opts runs.Options, output string) error {
+	snap, err := runs.Board(ctx, reader, opts)
+	if err != nil {
+		return err
+	}
+	return writeRunList(out, errOut, opts.Namespace, output, strings.Join(opts.Statuses, ","), snap)
+}
+
+func writeRunList(out, errOut io.Writer, namespace, output, statusFilter string, snap runs.Snapshot) error {
 	switch output {
 	case "json":
 		return json.NewEncoder(out).Encode(snap)
@@ -135,6 +149,10 @@ func writeRunList(out, errOut io.Writer, namespace, output string, snap runs.Sna
 		fmt.Fprintf(errOut, "warning: %s; showing live Kubernetes rows only\n", snap.HistoryDiagnostic)
 	}
 	if snap.Total == 0 {
+		if statusFilter != "" {
+			fmt.Fprintf(out, "No jobs found in namespace %q matching status %q\n", namespace, statusFilter)
+			return nil
+		}
 		fmt.Fprintf(out, "No jobs found in namespace %q\n", namespace)
 		return nil
 	}
