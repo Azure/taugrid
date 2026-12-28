@@ -68,6 +68,24 @@ func TestDelayedJSONLMeasurementsDriveHistoricalMembership(t *testing.T) {
 	if err != nil || len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "match" || experiments.Truncated {
 		t.Fatalf("historical experiments: %+v, %v", experiments, err)
 	}
+
+	// The import itself is a write, not observed activity: a range around the
+	// import time must not include the imported experiments or their runs.
+	importStart := time.Now().UTC().Add(-time.Hour)
+	importEnd := importStart.Add(2 * time.Hour)
+	runs, err = store.SearchRuns(ctx, expstore.RunSearchOptions{Project: "research", Start: importStart, End: importEnd})
+	if err != nil || len(runs.Runs) != 0 {
+		t.Fatalf("import-time runs: %+v, %v", runs, err)
+	}
+	experiments, err = store.SearchExperiments(ctx, expstore.ExperimentSearchOptions{Project: "research", Start: importStart, End: importEnd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Init creates an empty "initial" experiment now, which legitimately
+	// matches by creation time; only the populated imports must stay out.
+	if len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "initial" {
+		t.Fatalf("import-time experiments: %+v", experiments.Experiments)
+	}
 }
 
 func TestImportJSONLWritesResearchMetricHistory(t *testing.T) {

@@ -272,3 +272,95 @@ func TestHistoricalSearchIncludesRunsWithInRangeLifecycleEvidence(t *testing.T) 
 		t.Fatalf("range experiment results = %+v, want experiment with in-range lifecycle evidence", experimentResult.Experiments)
 	}
 }
+
+func TestHistoricalExperimentMembershipUsesChildActivityNotExperimentWrites(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "writes"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const before, inside, after = "2026-09-10T15:00:00Z", "2026-09-10T18:30:00Z", "2026-09-10T21:00:00Z"
+	experiments := []struct{ id, created, updated string }{
+		{"empty-created-in", inside, inside},
+		{"empty-on-start", "2026-09-10T18:00:00Z", "2026-09-10T18:00:00Z"},
+		{"empty-on-end", "2026-09-10T19:00:00Z", "2026-09-10T19:00:00Z"},
+		{"empty-updated-in", before, inside},
+		{"populated-created-in", inside, inside},
+		{"populated-updated-in", before, inside},
+		{"child-in", before, before},
+		{"foreign-only", inside, inside},
+		{"mixed", before, before},
+	}
+	for _, experiment := range experiments {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO experiments
+			(experiment_id,project,name,source,created_at,updated_at)
+			VALUES (?,'writes',?,'explicit',?,?)`, experiment.id, experiment.id, experiment.created, experiment.updated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs := []struct{ id, experiment, workspace, started string }{
+		{"old-created", "populated-created-in", "", before},
+		{"old-updated", "populated-updated-in", "", before},
+		{"active", "child-in", "", inside},
+		{"foreign-old", "foreign-only", "workspace-b", before},
+		{"mixed-home-old", "mixed", "workspace-a", before},
+		{"mixed-foreign-in", "mixed", "workspace-b", inside},
+	}
+	for _, run := range runs {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO runs
+			(run_id,project,experiment_id,run_group_id,state,created_at,started_at,completed_at,index_version)
+			VALUES (?,'writes',?,'group','succeeded',?,?,?,?)`, run.id, run.experiment, run.started, run.started, run.started, SchemaVersion); err != nil {
+			t.Fatal(err)
+		}
+		if run.workspace != "" {
+			if _, err := store.db.ExecContext(ctx, `INSERT INTO tags(scope_type,scope_id,key,value) VALUES ('run',?,?,?)`,
+				run.id, exptelemetry.TauWorkspaceTag, run.workspace); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	search := func(workspace string, limit int) ExperimentSearchResult {
+		t.Helper()
+		result, err := store.SearchExperiments(ctx, ExperimentSearchOptions{
+			Project: "writes", Workspace: workspace, Start: start, End: end, Limit: limit,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	ids := func(result ExperimentSearchResult) []string {
+		out := []string{}
+		for _, experiment := range result.Experiments {
+			out = append(out, experiment.ExperimentID)
+		}
+		slices.Sort(out)
+		return out
+	}
+	for _, test := range []struct {
+		workspace string
+		want      []string
+	}{
+		{"", []string{"child-in", "empty-created-in", "empty-on-start", "mixed"}},
+		{"workspace-a", []string{"child-in"}},
+		{"workspace-b", []string{"child-in", "mixed"}},
+	} {
+		if got := ids(search(test.workspace, 0)); !slices.Equal(got, test.want) {
+			t.Fatalf("workspace %q experiments = %v, want %v", test.workspace, got, test.want)
+		}
+	}
+	first := search("", 1)
+	if len(first.Experiments) != 1 || !first.Truncated {
+		t.Fatalf("limit=1 page = %+v, want one experiment and truncation", first)
+	}
+	unbounded, err := store.SearchExperiments(ctx, ExperimentSearchOptions{Project: "writes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(unbounded.Experiments); got != len(experiments) {
+		t.Fatalf("unranged search returned %d experiments, want all %d", got, len(experiments))
+	}
+}

@@ -298,14 +298,17 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 ))`)
 		args = append(args, since, since)
 	} else if !opts.Start.IsZero() {
+		// Experiment writes such as a delayed import refresh updated_at without
+		// observing new activity, so ranged membership comes from the scoped
+		// child-run predicate. Creation time only qualifies an experiment that
+		// has no runs in any workspace; a run in another workspace neither
+		// matches here nor makes the experiment look empty.
 		predicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
-		clauses = append(clauses, "("+timeRangePredicate("e.created_at")+" OR "+
-			timeRangePredicate("e.updated_at")+" OR EXISTS ("+
+		clauses = append(clauses, "((NOT EXISTS (SELECT 1 FROM runs any_run WHERE any_run.experiment_id = e.experiment_id) AND "+
+			timeRangePredicate("e.created_at")+") OR EXISTS ("+
 			"SELECT 1 FROM workspace_run_experiments re JOIN runs r ON r.run_id = re.run_id "+
 			"WHERE re.experiment_id = e.experiment_id AND "+predicate+"))")
-		bounds := timeRangeArgs(opts.Start, opts.End)
-		args = append(args, bounds...)
-		args = append(args, bounds...)
+		args = append(args, timeRangeArgs(opts.Start, opts.End)...)
 		args = append(args, rangeArgs...)
 	}
 	where := ""
