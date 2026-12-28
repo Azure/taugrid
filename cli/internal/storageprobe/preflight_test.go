@@ -168,6 +168,9 @@ func TestScriptFreeSpaceCheck(t *testing.T) {
 	if !strings.Contains(out, "status=durable-fallback") || !strings.Contains(out, "reason=insufficient free space") {
 		t.Fatalf("expected free-space fallback:\n%s", out)
 	}
+	if !strings.Contains(out, ".tau-hot-fallback/") {
+		t.Fatalf("expected per-pod hot fallback directory:\n%s", out)
+	}
 	if strings.Contains(out, "avail_kib=unknown") {
 		t.Fatalf("df free space was not parsed:\n%s", out)
 	}
@@ -205,5 +208,238 @@ func TestScriptRequireLocalFailsWhenHotDirNotWritable(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(out, "is not writable; TAU_HOT_REQUIRE_LOCAL=1 forbids falling back") {
 		t.Fatalf("require-local should fail on a read-only hot dir: err=%v\n%s", err, out)
+	}
+}
+
+func runPreflightStrict(t *testing.T, env []string) (map[string]string, string, error) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("test depends on POSIX shell semantics")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	trailer := "\nprintf 'OUT:%s=%s\\n' " +
+		"TAU_STORAGE_HOT_STATUS \"$TAU_STORAGE_HOT_STATUS\" " +
+		"TAU_HOT_DIR \"$TAU_HOT_DIR\" " +
+		"TAU_DATASETS_DIR \"$TAU_DATASETS_DIR\" " +
+		"TAU_CHECKPOINTS_DIR \"$TAU_CHECKPOINTS_DIR\" " +
+		"TAU_STORAGE_HOT_REASON \"$TAU_STORAGE_HOT_REASON\" " +
+		"TAU_STORAGE_HOT_WRITE_MBPS \"$TAU_STORAGE_HOT_WRITE_MBPS\"\n"
+	cmd := exec.Command(bashPath, "-c", "set -euo pipefail\n"+Script()+trailer)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "TAU_HOT_PROBE_MIB=1", "TAU_HOT_MIN_WRITE_MBPS=0", "TAU_HOT_REQUIRED_KIB=0"}, env...)
+	outBytes, err := cmd.CombinedOutput()
+	out := string(outBytes)
+	got := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "OUT:") {
+			continue
+		}
+		kv := strings.TrimPrefix(line, "OUT:")
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			got[k] = v
+		}
+	}
+	return got, out, err
+}
+
+func writeFakeProbeTiming(t *testing.T) string {
+	t.Helper()
+	pyDir := t.TempDir()
+	code := "import os, time\n" +
+		"_deltas = [float(x) for x in os.environ['TEST_PROBE_DELTAS'].split(',') if x]\n" +
+		"_now = 100.0\n" +
+		"_calls = 0\n" +
+		"def _monotonic():\n" +
+		"    global _now, _calls\n" +
+		"    _calls += 1\n" +
+		"    if _calls % 2 == 0:\n" +
+		"        idx = (_calls // 2) - 1\n" +
+		"        _now += _deltas[idx] if idx < len(_deltas) else _deltas[-1]\n" +
+		"    return _now\n" +
+		"def _sleep(sec):\n" +
+		"    log = os.environ.get('TEST_SLEEP_LOG')\n" +
+		"    if log:\n" +
+		"        with open(log, 'a') as f:\n" +
+		"            f.write('%.6f\\n' % sec)\n" +
+		"time.monotonic = _monotonic\n" +
+		"time.sleep = _sleep\n"
+	if err := os.WriteFile(filepath.Join(pyDir, "sitecustomize.py"), []byte(code), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return pyDir
+}
+
+func TestScriptWriteProbeRetriesTransientSlowness(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	hot := t.TempDir()
+	data := filepath.Join(t.TempDir(), "data")
+	sleepLog := filepath.Join(t.TempDir(), "sleeps.txt")
+	pyDir := writeFakeProbeTiming(t)
+	got, out, err := runPreflightStrict(t, []string{
+		"TAU_HOT_DIR=" + hot,
+		"TAU_DATA_DIR=" + data,
+		"TAU_HOT_PROBE_MIB=1",
+		"TAU_HOT_MIN_WRITE_MBPS=50",
+		"TAU_HOT_PROBE_ATTEMPTS=3",
+		"TAU_HOT_PROBE_RETRY_MAX_SECONDS=0.01",
+		"PYTHONPATH=" + pyDir,
+		"TEST_PROBE_DELTAS=0.05,0.005",
+		"TEST_SLEEP_LOG=" + sleepLog,
+	})
+	if err != nil {
+		t.Fatalf("transient slow probe should succeed on retry: %v\n%s", err, out)
+	}
+	if got["TAU_STORAGE_HOT_STATUS"] != "hot" {
+		t.Fatalf("status = %q, want hot\n%s", got["TAU_STORAGE_HOT_STATUS"], out)
+	}
+	if got["TAU_HOT_DIR"] != hot {
+		t.Fatalf("hot_dir = %q, want %q\n%s", got["TAU_HOT_DIR"], hot, out)
+	}
+	if got["TAU_DATASETS_DIR"] != filepath.Join(hot, "datasets") {
+		t.Fatalf("datasets_dir = %q, want %q\n%s", got["TAU_DATASETS_DIR"], filepath.Join(hot, "datasets"), out)
+	}
+	if got["TAU_CHECKPOINTS_DIR"] != filepath.Join(hot, "checkpoints") {
+		t.Fatalf("checkpoints_dir = %q, want %q\n%s", got["TAU_CHECKPOINTS_DIR"], filepath.Join(hot, "checkpoints"), out)
+	}
+	if got["TAU_STORAGE_HOT_WRITE_MBPS"] != "200.000" {
+		t.Fatalf("write_mbps = %q, want 200.000\n%s", got["TAU_STORAGE_HOT_WRITE_MBPS"], out)
+	}
+	rawSleeps, err := os.ReadFile(sleepLog)
+	if err != nil {
+		t.Fatalf("expected retry sleep log: %v\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawSleeps)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("retry sleep count = %d, want 1 (%q)", len(lines), string(rawSleeps))
+	}
+}
+
+func TestScriptSlowWriteProbeKeepsPodLocalHotDir(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	hot := t.TempDir()
+	data := filepath.Join(t.TempDir(), "data")
+	pyDir := writeFakeProbeTiming(t)
+	got, out, err := runPreflightStrict(t, []string{
+		"TAU_HOT_DIR=" + hot,
+		"TAU_DATA_DIR=" + data,
+		"TAU_HOT_PROBE_MIB=1",
+		"TAU_HOT_MIN_WRITE_MBPS=50",
+		"TAU_HOT_PROBE_ATTEMPTS=3",
+		"TAU_HOT_PROBE_RETRY_MAX_SECONDS=0",
+		"PYTHONPATH=" + pyDir,
+		"TEST_PROBE_DELTAS=0.1,0.025,0.05",
+	})
+	if err != nil {
+		t.Fatalf("slow probe fallback should not fail: %v\n%s", err, out)
+	}
+	if got["TAU_STORAGE_HOT_STATUS"] != "durable-fallback" {
+		t.Fatalf("status = %q, want durable-fallback\n%s", got["TAU_STORAGE_HOT_STATUS"], out)
+	}
+	if got["TAU_STORAGE_HOT_WRITE_MBPS"] != "40.000" {
+		t.Fatalf("write_mbps = %q, want best attempt 40.000\n%s", got["TAU_STORAGE_HOT_WRITE_MBPS"], out)
+	}
+	if got["TAU_STORAGE_HOT_REASON"] != "write probe slow (40.000 MB/s < 50 MB/s)" {
+		t.Fatalf("reason = %q\n%s", got["TAU_STORAGE_HOT_REASON"], out)
+	}
+	if got["TAU_HOT_DIR"] != hot {
+		t.Fatalf("hot_dir = %q, want pod-local %q\n%s", got["TAU_HOT_DIR"], hot, out)
+	}
+	if got["TAU_DATASETS_DIR"] != filepath.Join(data, "datasets") {
+		t.Fatalf("datasets_dir = %q, want %q\n%s", got["TAU_DATASETS_DIR"], filepath.Join(data, "datasets"), out)
+	}
+	if got["TAU_CHECKPOINTS_DIR"] != filepath.Join(data, "checkpoints") {
+		t.Fatalf("checkpoints_dir = %q, want %q\n%s", got["TAU_CHECKPOINTS_DIR"], filepath.Join(data, "checkpoints"), out)
+	}
+
+	dedicated := func(h string) string {
+		return "31 25 253:3 / " + h + " rw,relatime - xfs /dev/topolvm/vol-1 rw\n"
+	}
+	reqEnv := append(hotFixture(t, dedicated),
+		"TAU_HOT_PROBE_MIB=1",
+		"TAU_HOT_MIN_WRITE_MBPS=50",
+		"TAU_HOT_PROBE_ATTEMPTS=2",
+		"TAU_HOT_PROBE_RETRY_MAX_SECONDS=0",
+		"TAU_HOT_REQUIRE_LOCAL=1",
+		"PYTHONPATH="+pyDir,
+		"TEST_PROBE_DELTAS=0.1,0.025",
+	)
+	_, reqOut, reqErr := runPreflightStrict(t, reqEnv)
+	if reqErr == nil || !strings.Contains(reqOut, "write probe slow (40.000 MB/s < 50 MB/s); TAU_HOT_REQUIRE_LOCAL=1 forbids falling back") {
+		t.Fatalf("require-local should fail on sustained slow write probe: err=%v\n%s", reqErr, reqOut)
+	}
+}
+
+func TestScriptUnusableHotDirUsesPerPodFallbackDir(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	missing := filepath.Join(t.TempDir(), "absent")
+
+	gotA, outA, errA := runPreflightStrict(t, []string{
+		"TAU_HOT_DIR=" + missing,
+		"TAU_DATA_DIR=" + data,
+		"HOSTNAME=nethack-pod-a",
+	})
+	if errA != nil {
+		t.Fatalf("pod-a fallback failed: %v\n%s", errA, outA)
+	}
+	gotB, outB, errB := runPreflightStrict(t, []string{
+		"TAU_HOT_DIR=" + missing,
+		"TAU_DATA_DIR=" + data,
+		"HOSTNAME=nethack-pod-b",
+	})
+	if errB != nil {
+		t.Fatalf("pod-b fallback failed: %v\n%s", errB, outB)
+	}
+	gotBad, outBad, errBad := runPreflightStrict(t, []string{
+		"TAU_HOT_DIR=" + missing,
+		"TAU_DATA_DIR=" + data,
+		"HOSTNAME=../escape",
+	})
+	if errBad != nil {
+		t.Fatalf("sanitized host fallback failed: %v\n%s", errBad, outBad)
+	}
+
+	wantPrefixA := filepath.Join(data, ".tau-hot-fallback", "nethack-pod-a-")
+	wantPrefixB := filepath.Join(data, ".tau-hot-fallback", "nethack-pod-b-")
+	wantPrefixBad := filepath.Join(data, ".tau-hot-fallback", "pod-")
+
+	for _, tc := range []struct {
+		name   string
+		got    map[string]string
+		out    string
+		prefix string
+	}{
+		{"pod-a", gotA, outA, wantPrefixA},
+		{"pod-b", gotB, outB, wantPrefixB},
+		{"unsafe-host", gotBad, outBad, wantPrefixBad},
+	} {
+		if tc.got["TAU_STORAGE_HOT_STATUS"] != "durable-fallback" {
+			t.Fatalf("%s status = %q, want durable-fallback\n%s", tc.name, tc.got["TAU_STORAGE_HOT_STATUS"], tc.out)
+		}
+		if tc.got["TAU_HOT_DIR"] == data {
+			t.Fatalf("%s hot_dir collided with shared TAU_DATA_DIR %q\n%s", tc.name, data, tc.out)
+		}
+		if !strings.HasPrefix(tc.got["TAU_HOT_DIR"], tc.prefix) {
+			t.Fatalf("%s hot_dir = %q, want prefix %q\n%s", tc.name, tc.got["TAU_HOT_DIR"], tc.prefix, tc.out)
+		}
+		info, err := os.Stat(tc.got["TAU_HOT_DIR"])
+		if err != nil || !info.IsDir() {
+			t.Fatalf("%s fallback dir %q not created: err=%v", tc.name, tc.got["TAU_HOT_DIR"], err)
+		}
+		if tc.got["TAU_DATASETS_DIR"] != filepath.Join(data, "datasets") {
+			t.Fatalf("%s datasets_dir = %q, want %q", tc.name, tc.got["TAU_DATASETS_DIR"], filepath.Join(data, "datasets"))
+		}
+		if tc.got["TAU_CHECKPOINTS_DIR"] != filepath.Join(data, "checkpoints") {
+			t.Fatalf("%s checkpoints_dir = %q, want %q", tc.name, tc.got["TAU_CHECKPOINTS_DIR"], filepath.Join(data, "checkpoints"))
+		}
+	}
+	if gotA["TAU_HOT_DIR"] == gotB["TAU_HOT_DIR"] {
+		t.Fatalf("concurrent pods got identical hot_dir %q", gotA["TAU_HOT_DIR"])
 	}
 }

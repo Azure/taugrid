@@ -30,6 +30,7 @@ tau_mountinfo="${TAU_HOT_MOUNTINFO:-/proc/self/mountinfo}"
 : "${TAU_DURABLE_DATASETS_DIR:=$TAU_DATA_DIR/datasets}"
 : "${TAU_DURABLE_CHECKPOINTS_DIR:=$TAU_DATA_DIR/checkpoints}"
 hot_ok=1
+hot_local_usable=0
 hot_reason=""
 hot_probe_mbps=""
 hot_required_kib="${TAU_HOT_REQUIRED_KIB:-1048576}"
@@ -84,46 +85,56 @@ else
 fi
 if [ "$hot_ok" = "1" ]; then
   if command -v python3 >/dev/null 2>&1; then
-    hot_probe_result="$(python3 - <<'PY'
+    hot_probe_result="$(TAU_HOT_DIR="$TAU_HOT_DIR" python3 - <<'PY'
 import os
+import random
 import sys
 import time
 
 root = os.environ["TAU_HOT_DIR"]
 mib = int(os.environ.get("TAU_HOT_PROBE_MIB", "64"))
 minimum = float(os.environ.get("TAU_HOT_MIN_WRITE_MBPS", "50"))
+attempts = max(1, int(os.environ.get("TAU_HOT_PROBE_ATTEMPTS", "3")))
+max_wait = max(0.0, float(os.environ.get("TAU_HOT_PROBE_RETRY_MAX_SECONDS", "1.5")))
 path = os.path.join(root, ".tau-write-probe.%d" % os.getpid())
 buf = b"\0" * (1024 * 1024)
-start = time.monotonic()
-try:
-    with open(path, "wb", buffering=0) as f:
-        for _ in range(mib):
-            f.write(buf)
-        os.fsync(f.fileno())
-    dir_fd = os.open(root, os.O_RDONLY)
+best_mbps = 0.0
+for attempt in range(attempts):
+    start = time.monotonic()
     try:
-        os.fsync(dir_fd)
+        with open(path, "wb", buffering=0) as f:
+            for _ in range(mib):
+                f.write(buf)
+            os.fsync(f.fileno())
+        dir_fd = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception as exc:
+        print("failed:%s" % exc)
+        sys.exit(2)
     finally:
-        os.close(dir_fd)
-except Exception as exc:
-    print("failed:%s" % exc)
-    sys.exit(2)
-finally:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
-elapsed = max(time.monotonic() - start, 0.001)
-mbps = mib / elapsed
-if mbps < minimum:
-    print("slow:%.3f" % mbps)
-    sys.exit(3)
-print("ok:%.3f" % mbps)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    elapsed = max(time.monotonic() - start, 0.001)
+    mbps = mib / elapsed
+    if mbps > best_mbps:
+        best_mbps = mbps
+    if mbps >= minimum:
+        print("ok:%.3f" % mbps)
+        sys.exit(0)
+    if attempt + 1 < attempts and max_wait > 0:
+        time.sleep(random.uniform(max_wait * 0.25, max_wait))
+print("slow:%.3f" % best_mbps)
+sys.exit(3)
 PY
 )" || hot_probe_result="${hot_probe_result:-failed}"
     case "$hot_probe_result" in
       ok:*) hot_probe_mbps="${hot_probe_result#ok:}" ;;
-      slow:*) hot_probe_mbps="${hot_probe_result#slow:}"; hot_ok=0; hot_reason="write probe slow (${hot_probe_mbps} MB/s < ${hot_min_write_mbps} MB/s)" ;;
+      slow:*) hot_probe_mbps="${hot_probe_result#slow:}"; hot_ok=0; hot_local_usable=1; hot_reason="write probe slow (${hot_probe_mbps} MB/s < ${hot_min_write_mbps} MB/s)" ;;
       failed:*) hot_ok=0; hot_reason="write probe ${hot_probe_result#failed:}" ;;
       *) hot_ok=0; hot_reason="write probe failed" ;;
     esac
@@ -146,16 +157,26 @@ if [ "$hot_ok" = "1" ]; then
   export TAU_STORAGE_HOT_STATUS="hot"
   export TAU_STORAGE_HOT_REASON=""
 else
-  tau_warn "$TAU_HOT_DIR is $hot_reason; falling back to durable $TAU_DATA_DIR for hot datasets/checkpoints"
   mkdir -p "$TAU_DURABLE_DATASETS_DIR" "$TAU_DURABLE_CHECKPOINTS_DIR"
-  export TAU_HOT_DIR="$TAU_DATA_DIR"
+  if [ "$hot_local_usable" = "1" ]; then
+    tau_warn "$TAU_HOT_DIR is $hot_reason; falling back to durable $TAU_DATA_DIR for hot datasets/checkpoints; keeping pod-local $TAU_HOT_DIR"
+  else
+    hot_pod_id="${TAU_POD_NAME:-${HOSTNAME:-pod}}"
+    case "$hot_pod_id" in
+      ""|.|..|-*|*[!A-Za-z0-9._-]*) hot_pod_id="pod" ;;
+    esac
+    hot_fallback_dir="$TAU_DATA_DIR/.tau-hot-fallback/${hot_pod_id}-$$"
+    tau_warn "$TAU_HOT_DIR is $hot_reason; falling back to durable $TAU_DATA_DIR for hot datasets/checkpoints and $hot_fallback_dir for TAU_HOT_DIR"
+    mkdir -p "$hot_fallback_dir"
+    export TAU_HOT_DIR="$hot_fallback_dir"
+  fi
   export TAU_DATASETS_DIR="$TAU_DURABLE_DATASETS_DIR"
   export TAU_CHECKPOINTS_DIR="$TAU_DURABLE_CHECKPOINTS_DIR"
   export TAU_STORAGE_HOT_STATUS="durable-fallback"
   export TAU_STORAGE_HOT_REASON="$hot_reason"
 fi
 export TAU_STORAGE_HOT_WRITE_MBPS="$hot_probe_mbps"
-export TAU_DATA_DIR TAU_DURABLE_DATASETS_DIR TAU_DURABLE_CHECKPOINTS_DIR
+export TAU_DATA_DIR TAU_HOT_DIR TAU_DURABLE_DATASETS_DIR TAU_DURABLE_CHECKPOINTS_DIR
 `
 
 func Script() string {
