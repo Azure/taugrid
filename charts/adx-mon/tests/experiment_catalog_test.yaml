@@ -58,7 +58,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.body
-          pattern: "latest_rank = strcat\\([\\s\\S]*format_datetime\\(wall_time, 'yyyy-MM-ddTHH:mm:ss\\.fffffff'\\),[\\s\\S]*format_datetime\\(exported_at, 'yyyy-MM-ddTHH:mm:ss\\.fffffff'\\)\\)"
+          pattern: "latest_rank = strcat\\([\\s\\S]*format_datetime\\(wall_time, 'yyyy-MM-dd HH:mm:ss\\.fffffff'\\),[\\s\\S]*format_datetime\\(exported_at, 'yyyy-MM-dd HH:mm:ss\\.fffffff'\\)\\)"
       - matchRegex:
           path: spec.body
           pattern: 'arg_max\(latest_rank, wall_time, exported_at, step, value, metric_file_id, metric_file_path, unit, source, split\)'
