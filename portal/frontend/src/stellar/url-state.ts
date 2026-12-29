@@ -10,6 +10,7 @@ export interface ExperimentURLState {
   project: string;
   experiment: string;
   run: string;
+  runGroup?: string;
   metric: string;
   filter: string;
   cursor: string;
@@ -39,6 +40,7 @@ export function useExperimentURLState() {
     project: params.get('project') || '',
     experiment: params.get('experiment') || '',
     run: params.get('run') || '',
+    runGroup: params.get('group') ?? undefined,
     metric: params.get('metric') || '',
     filter: params.get('filter') || '',
     cursor: params.get('cursor') || '',
@@ -54,7 +56,7 @@ export function useExperimentURLState() {
   ) {
     const next = new URLSearchParams(location.search);
     const names: Record<keyof ExperimentURLState, string> = {
-      target: 'target', q: 'q', project: 'project', experiment: 'experiment', run: 'run', metric: 'metric',
+      target: 'target', q: 'q', project: 'project', experiment: 'experiment', run: 'run', runGroup: 'group', metric: 'metric',
       filter: 'filter', cursor: 'cursor', startStep: 'start_step', endStep: 'end_step',
       stepInterval: 'step_interval', maxPoints: 'max_points',
     };
@@ -62,14 +64,16 @@ export function useExperimentURLState() {
     const nextExperiment = values.experiment === undefined ? state.experiment : String(values.experiment);
     if (!preserveDependents && (values.project !== undefined || values.experiment !== undefined) &&
       (nextProject !== state.project || nextExperiment !== state.experiment)) {
-      for (const name of ['run', 'metric', 'filter', 'cursor', 'start_step', 'end_step', 'step_interval', 'max_points']) next.delete(name);
-    } else if (!preserveDependents && values.run !== undefined && String(values.run) !== state.run) {
+      for (const name of ['run', 'group', 'metric', 'filter', 'cursor', 'start_step', 'end_step', 'step_interval', 'max_points']) next.delete(name);
+    } else if (!preserveDependents && ((values.run !== undefined && String(values.run) !== state.run)
+      || (Object.hasOwn(values, 'runGroup') && values.runGroup !== state.runGroup))) {
       for (const name of ['metric', 'start_step', 'end_step', 'step_interval', 'max_points']) next.delete(name);
+      if (!Object.hasOwn(values, 'runGroup')) next.delete('group');
     }
     if (values.q !== undefined || values.project !== undefined || values.filter !== undefined) next.delete('cursor');
     for (const [key, value] of Object.entries(values) as [keyof ExperimentURLState, string | number | undefined][]) {
       const name = names[key];
-      if (value === undefined || value === '') next.delete(name);
+      if (value === undefined || (value === '' && key !== 'runGroup')) next.delete(name);
       else next.set(name, String(value));
     }
     navigate(scoped('/portal/experiments' + (next.size ? `?${next}` : '') + location.hash), { replace });

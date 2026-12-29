@@ -562,7 +562,10 @@ cleanup() {
     hb_pid=""
   fi
   if [ -n "$lock_file" ]; then
-    rm -f "$lock_file" "${lock_file}.${main_pid}" "${lock_file}.hb.${main_pid}"
+    # An already-started heartbeat mv may outlive its shell. Invalidate its
+    # source before removing the lock so it cannot republish after cleanup.
+    rm -f "${lock_file}.hb.${main_pid}" "${lock_file}.${main_pid}"
+    rm -f "$lock_file"
   fi
 ` + cleanupExtra + `  return "$status"
 }

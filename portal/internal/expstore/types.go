@@ -315,6 +315,8 @@ type RunSearchOptions struct {
 	Target            string
 	ExactExperimentID string
 	ExactRunID        string
+	// ExactRunGroupID distinguishes an omitted group from the empty legacy group.
+	ExactRunGroupID *string
 	// ExactRead resolves ExactRunID within the authorized scope without
 	// the source's implicit discovery lookback. It is for detail, metric
 	// catalog, and series reads of an already-selected run; it cannot be
@@ -337,6 +339,9 @@ type RunSearchOptions struct {
 	MinStep       *int64
 	CursorAt      string
 	CursorID      string
+
+	// Nil keeps the legacy cursor boundary; a pointer to "" selects the empty group.
+	CursorRunGroupID *string
 }
 
 type RunClassification struct {

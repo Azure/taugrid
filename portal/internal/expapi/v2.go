@@ -145,12 +145,13 @@ type v2SeriesResponse struct {
 }
 
 type v2CursorPayload struct {
-	Version    int    `json:"v"`
-	FilterHash string `json:"f"`
-	SortAt     string `json:"t"`
-	Project    string `json:"p"`
-	ItemID     string `json:"i"`
-	WindowEnd  string `json:"e,omitempty"`
+	Version    int     `json:"v"`
+	FilterHash string  `json:"f"`
+	SortAt     string  `json:"t"`
+	Project    string  `json:"p"`
+	ItemID     string  `json:"i"`
+	WindowEnd  string  `json:"e,omitempty"`
+	RunGroupID *string `json:"g,omitempty"`
 }
 
 type v2ErrorEnvelope struct {
@@ -405,9 +406,15 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
+	groupCursor := source == "kusto"
 	if cursor != nil {
 		opts.CursorAt = cursor.SortAt
 		opts.CursorID = cursor.Project + "\x00" + cursor.ItemID
+		if groupCursor {
+			opts.CursorRunGroupID = cursor.RunGroupID
+		} else {
+			cursor.RunGroupID = nil
+		}
 	}
 	result, err := s.v2CatalogSource().searchRuns(ctx, source, opts)
 	if err != nil {
@@ -422,6 +429,9 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		}
 		if runs[i].Project != runs[j].Project {
 			return runs[i].Project < runs[j].Project
+		}
+		if groupCursor && runs[i].RunID == runs[j].RunID {
+			return strings.TrimSpace(runs[i].RunGroupID) < strings.TrimSpace(runs[j].RunGroupID)
 		}
 		return runs[i].RunID < runs[j].RunID
 	})
@@ -445,10 +455,15 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 	nextCursor := ""
 	if hasMore && len(filtered) > 0 {
 		last := filtered[len(filtered)-1]
+		var runGroupID *string
+		if groupCursor {
+			group := strings.TrimSpace(last.RunGroupID)
+			runGroupID = &group
+		}
 		nextCursor, err = s.encodeV2Cursor(v2CursorPayload{
 			Version: 2, FilterHash: filterHash, SortAt: v2RunSortAt(last),
 			Project: strings.TrimSpace(last.Project), ItemID: strings.TrimSpace(last.RunID),
-			WindowEnd: v2WindowEnd(opts.Window, opts.End),
+			WindowEnd: v2WindowEnd(opts.Window, opts.End), RunGroupID: runGroupID,
 		})
 		if err != nil {
 			s.writeV2ClassifiedError(w, err)
@@ -541,6 +556,8 @@ func (s *Server) handleV2Series(w http.ResponseWriter, r *http.Request, runID st
 	}
 	opts.RunID = runID
 	opts.Project, opts.ExperimentID, opts.ExactRun = run.Project, run.ExperimentID, true
+	group := strings.TrimSpace(run.RunGroupID)
+	opts.ExactRunGroupID = &group
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
 	series, err := s.buildV2Series(ctx, r, opts)
@@ -571,10 +588,21 @@ func (s *Server) handleV2Series(w http.ResponseWriter, r *http.Request, runID st
 }
 
 func (s *Server) v2ExactRun(r *http.Request, source, workspace, runID string) (sourcedRun, []string, error) {
-	project := strings.TrimSpace(r.URL.Query().Get("project"))
-	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	query := r.URL.Query()
+	project := strings.TrimSpace(query.Get("project"))
+	target := strings.TrimSpace(query.Get("target"))
+	var group *string
+	if groups, present := query["group"]; present {
+		if len(groups) != 1 || (groups[0] != "" && !validV2CursorComponent(groups[0])) {
+			return sourcedRun{}, nil, fmt.Errorf("%w: group must be specified once as a valid run group ID", expstore.ErrInvalidArgument)
+		}
+		group = &groups[0]
+	}
 	opts := expstore.RunSearchOptions{
-		Target: target, ExactRunID: runID, ExactRead: true, Workspace: workspace, Project: project, Limit: 2,
+		Target: target, ExactRunID: runID, ExactRunGroupID: group, ExactRead: true, Workspace: workspace, Project: project, Limit: 2,
+	}
+	if group != nil {
+		opts.ExactExperimentID = target
 	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
@@ -587,13 +615,19 @@ func (s *Server) v2ExactRun(r *http.Request, source, workspace, runID string) (s
 		if run.RunID != runID || (project != "" && run.Project != project) {
 			continue
 		}
+		if group != nil && strings.TrimSpace(run.RunGroupID) != *group {
+			continue
+		}
+		if opts.ExactExperimentID != "" && run.ExperimentID != opts.ExactExperimentID {
+			continue
+		}
 		if target != "" && target != run.RunID && target != run.ExperimentID && target != run.RunGroupID {
 			continue
 		}
 		matches = append(matches, run)
 	}
 	if len(matches) > 1 {
-		return sourcedRun{}, result.Warnings, fmt.Errorf("%w: run ID %q matches multiple runs; specify the project and experiment ID (target)", expstore.ErrConflict, runID)
+		return sourcedRun{}, result.Warnings, fmt.Errorf("%w: run ID %q matches multiple runs; specify the project, experiment (target), and run group as needed", expstore.ErrConflict, runID)
 	}
 	if len(matches) == 1 {
 		return matches[0], result.Warnings, nil
@@ -808,6 +842,9 @@ func validateV2CursorPayload(payload *v2CursorPayload, filterHash string) error 
 	if !validV2CursorProject(payload.Project) || !validV2CursorComponent(payload.ItemID) {
 		return fmt.Errorf("cursor identity is invalid")
 	}
+	if payload.RunGroupID != nil && *payload.RunGroupID != "" && !validV2CursorComponent(*payload.RunGroupID) {
+		return fmt.Errorf("cursor run group is invalid")
+	}
 	return nil
 }
 
@@ -834,9 +871,10 @@ func v2RunAfterCursor(run sourcedRun, cursor v2CursorPayload) bool {
 	cursorAt, _ := time.Parse(time.RFC3339Nano, cursor.SortAt)
 	project := strings.TrimSpace(run.Project)
 	runID := strings.TrimSpace(run.RunID)
+	groupAfter := cursor.RunGroupID != nil && strings.TrimSpace(run.RunGroupID) > *cursor.RunGroupID
 	return sortAt.Before(cursorAt) ||
 		(sortAt.Equal(cursorAt) && (project > cursor.Project ||
-			(project == cursor.Project && runID > cursor.ItemID)))
+			(project == cursor.Project && (runID > cursor.ItemID || (runID == cursor.ItemID && groupAfter)))))
 }
 
 func v2ExperimentAfterCursor(experiment expstore.ExperimentSummary, cursor v2CursorPayload) bool {

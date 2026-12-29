@@ -935,6 +935,111 @@ func TestV2RunListPaginatesWithValidatedOpaqueCursor(t *testing.T) {
 	}
 }
 
+func TestV2RangedFileRunPaginationDistinguishesGroups(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "metrics.jsonl")
+	if err := os.WriteFile(file, []byte(
+		`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-b","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":2}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_group_id":"experiment-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":9}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-c","run_id":"older","metric_name":"loss","step":1,"wall_time":"2026-09-18T11:00:00Z","value":3}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a", KustoMetricsFile: file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/v2/stellar/experiments/experiment-a/runs?project=project-a&start=2026-09-18T00:00:00Z&end=2026-09-19T00:00:00Z&limit=1"
+	get := func(cursor string) v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(cursor), nil))
+		var page v2RunListResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil || len(page.Runs) != 1 {
+			t.Fatalf("unexpected page: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	cursor := ""
+	for i, group := range []string{"", "group-b", "group-c"} {
+		page := get(cursor)
+		if page.Runs[0].RunGroupID != group || (page.NextCursor == "") != (i == 2) {
+			t.Fatalf("page %d: want group %q, got %+v", i+1, group, page)
+		}
+		cursor = page.NextCursor
+	}
+	opts, err := runSearchOptionsFromRequest(httptest.NewRequest(http.MethodGet, path, nil), "workspace-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Target, opts.ExactExperimentID = "experiment-a", "experiment-a"
+	legacy, err := server.encodeV2Cursor(v2CursorPayload{
+		Version: 2, Project: "project-a", ItemID: "shared", SortAt: "2026-09-18T12:00:00Z",
+		FilterHash: v2RunFilterHash("kusto", "workspace-a", opts),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page := get(legacy); page.Runs[0].RunID != "older" || page.NextCursor != "" {
+		t.Fatalf("legacy cursor did not resume at its original boundary: %+v", page)
+	}
+
+	getRun := func(suffix string, groups ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		query := url.Values{"project": {"project-a"}, "target": {"experiment-a"}, "metric": {"loss"}}
+		for _, group := range groups {
+			query.Add("group", group)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/v2/stellar/runs/shared"+suffix+"?"+query.Encode(), nil))
+		return rec
+	}
+	for _, read := range []struct {
+		suffix string
+		check  func(*testing.T, []byte, string, float64)
+	}{
+		{"", func(t *testing.T, data []byte, group string, _ float64) {
+			var body v2RunDetailResponse
+			if err := json.Unmarshal(data, &body); err != nil || body.Run.RunGroupID != group {
+				t.Fatalf("detail group %q: %s (%v)", group, data, err)
+			}
+		}},
+		{"/metrics", func(t *testing.T, data []byte, _ string, value float64) {
+			var body v2MetricCatalogResponse
+			if err := json.Unmarshal(data, &body); err != nil || len(body.Metrics) != 1 ||
+				body.Metrics[0].LatestValue == nil || *body.Metrics[0].LatestValue != value {
+				t.Fatalf("catalog value %g: %s (%v)", value, data, err)
+			}
+		}},
+		{"/series", func(t *testing.T, data []byte, _ string, value float64) {
+			var body v2SeriesResponse
+			if err := json.Unmarshal(data, &body); err != nil || len(body.Points) != 1 || body.Points[0].Value != value {
+				t.Fatalf("series value %g: %s (%v)", value, data, err)
+			}
+		}},
+	} {
+		name := strings.TrimPrefix(read.suffix, "/")
+		if name == "" {
+			name = "detail"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				groups []string
+				status int
+				value  float64
+			}{{nil, 409, 0}, {[]string{"missing"}, 404, 0}, {[]string{"experiment-a"}, 404, 0},
+				{[]string{"group-b", ""}, 400, 0}, {[]string{""}, 200, 1}, {[]string{"group-b"}, 200, 2}} {
+				rec := getRun(read.suffix, tc.groups...)
+				if rec.Code != tc.status {
+					t.Errorf("groups %q: status=%d want %d: %s", tc.groups, rec.Code, tc.status, rec.Body.String())
+				} else if rec.Code == http.StatusOK {
+					read.check(t, rec.Body.Bytes(), tc.groups[0], tc.value)
+				}
+			}
+		})
+	}
+}
+
 func TestV2LocalRunPaginationPreservesNanosecondOrdering(t *testing.T) {
 	ctx := context.Background()
 	root := filepath.Join(t.TempDir(), "nanosecond-pagination-store")

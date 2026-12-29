@@ -144,18 +144,33 @@ half-open RFC3339 interval, up to 30 days. Keep the same range when following
 `next_cursor`; relative windows are anchored to the first page until a new
 search starts. Exact run and metric reads are independent of the list range
 and of the Kusto discovery lookback: they resolve one run within the
-authorized workspace and project, and return 409 when a run ID is ambiguous.
+authorized workspace and project. A `group` query parameter selects one exact
+run group in the detail, metric catalog, and series routes; `group=` explicitly
+selects the ungrouped run. With `group`, a supplied `target` must be the
+experiment ID. Without `group`, a unique legacy link still works and an
+ambiguous run returns HTTP 409. A group that does not match returns HTTP 404.
 A range decides which runs and experiments appear and which metric values they
-show. Lifecycle is the run's latest retained state, so a run that finished
-after the range end still matches `lifecycle=succeeded`.
+show. Lifecycle uses retained evidence for the selected run in its own group.
+Raw Kusto rows may identify their workspace with the legacy `tau_workspace`
+tag when `workspace_id` is blank. The same workspace in either format is
+treated as one identity; an explicit workspace takes precedence over the tag.
+A run with eligible in-range activity can match `lifecycle=succeeded` even
+when its latest status marker is before the start or at or after the end.
+In Stellar, retained series can also satisfy a configured success requirement
+such as `tau.success.min_step`. These series do not affect displayed metrics
+or satisfy explicit metric filters outside the list range.
+An out-of-range marker does not by itself add a run to the results.
+For raw Kusto runs, the chosen terminal marker supplies its result link; if
+it has no artifact or checkpoint URI, an older marker's link is not reused.
 Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
 of the selected interval, not its age.
 
 Local history uses recorded run activity and indexed measurement wall times, not
 metric import time. An experiment matches through its runs; its creation time
-counts only when it has no runs. For an existing local store, run
-`taugrid-portal experiment index-measurements --store /path/to/store`. Run another
+counts only when it has no runs. Experiment child filters, counts and pagination
+use only workspace-visible runs eligible for the selected range. For an existing
+local store, run `taugrid-portal experiment index-measurements --store /path/to/store`. Run another
 batch with `--after-file` set to the reported `next_file` until no continuation
 remains. Review any warnings, then retry without `--after-file` to recheck files
 that could not be indexed. Historical searches flag incomplete coverage until

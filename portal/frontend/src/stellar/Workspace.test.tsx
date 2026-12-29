@@ -3,7 +3,7 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPortalQueryClient, WorkspaceProvider } from '../data';
 import type { WorkspaceScope } from '../types';
@@ -49,15 +49,17 @@ function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function LocationView() {
+function LocationView({historyControl = false}: {historyControl?: boolean}) {
   const location = useLocation();
-  return <output aria-label="location">{location.pathname + location.search}</output>;
+  const navigate = useNavigate();
+  return <><output aria-label="location">{location.pathname + location.search}</output>
+    {historyControl && <button type="button" onClick={() => navigate(-1)}>Browser back</button>}</>;
 }
 
-function renderWorkspace(initialEntry = '/portal/experiments', scope = baseScope) {
+function renderWorkspace(initialEntry = '/portal/experiments', scope = baseScope, historyControl = false) {
   const client = createPortalQueryClient();
   return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
-    <WorkspaceProvider scope={scope} managed={scope.managed}><StellarWorkspace/><LocationView/></WorkspaceProvider>
+    <WorkspaceProvider scope={scope} managed={scope.managed}><StellarWorkspace/><LocationView historyControl={historyControl}/></WorkspaceProvider>
   </MemoryRouter></QueryClientProvider>);
 }
 
@@ -193,6 +195,54 @@ describe('typed experiment dashboard', () => {
     expect(screen.getByLabelText('location')).toHaveTextContent('experiment=exp-one');
     expect(screen.getByLabelText('location')).toHaveTextContent('run=run-1');
     expect(screen.getByLabelText('location')).toHaveTextContent('metric=train%2Floss');
+  });
+
+  it('opens the two groups of a same-ID run after paging without sharing chart data', async () => {
+    const requests: URL[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      requests.push(url);
+      const path = url.pathname;
+      const group = url.searchParams.get('group');
+      const value = group === 'group-b' ? 2 : 1;
+      if (path.endsWith('/experiments/search')) return Promise.resolve(json({metadata: metadata(), experiments: []}));
+      if (path.endsWith('/exp-one/runs')) {
+        const second = url.searchParams.has('cursor');
+        return Promise.resolve(json({metadata: metadata(), target: 'exp-one',
+          runs: [{...run('shared', 'vision'), run_group_id: second ? 'group-b' : ''}],
+          next_cursor: second ? undefined : 'second-page',
+        }));
+      }
+      if (path.endsWith('/metrics')) return Promise.resolve(json({
+        metadata: metadata(), run_id: 'shared', metrics: [{name: 'train/loss', latest_value: value}],
+      }));
+      if (path.endsWith('/series')) return Promise.resolve(json({
+        metadata: metadata(), target: 'exp-one', run_id: 'shared', metric: 'train/loss',
+        max_points: 500, source_points: 1, returned_points: 1, points: [{step: value, value}],
+      }));
+      return Promise.resolve(json({metadata: metadata(), run: {...run('shared', 'vision'), run_group_id: group ?? ''}}));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?experiment=exp-one&project=vision&window=168h', baseScope, true);
+    await user.click(await screen.findByRole('button', {name: 'shared'}));
+    await user.selectOptions(await screen.findByLabelText('Metric'), 'train/loss');
+    expect(await screen.findByText('value 1.000–1.000')).toBeVisible();
+    await user.click(screen.getByRole('button', {name: 'Next runs'}));
+    await screen.findByText('group-b', {selector: 'small'});
+    await user.click(screen.getByRole('button', {name: 'shared'}));
+    expect((await screen.findByLabelText<HTMLSelectElement>('Metric')).value).toBe('');
+    await user.selectOptions(screen.getByLabelText('Metric'), 'train/loss');
+    expect(await screen.findByText('value 2.000–2.000')).toBeVisible();
+    for (const route of ['/shared', '/shared/metrics', '/shared/series']) {
+      const matches = requests.filter(url => url.pathname.endsWith(route));
+      expect(matches.map(url => url.searchParams.get('group'))).toEqual(['', 'group-b']);
+      expect(matches.every(url => !url.searchParams.has('window'))).toBe(true);
+    }
+    expect(screen.getByLabelText('location')).toHaveTextContent('group=group-b');
+    expect(screen.getByLabelText('location')).toHaveTextContent('window=168h');
+    await user.click(screen.getByRole('button', {name: 'Browser back'}));
+    expect(await screen.findByText('value 1.000–1.000')).toBeVisible();
+    expect(screen.getByLabelText('location')).not.toHaveTextContent('group=group-b');
   });
 
   it('honors deep-linked filters and bounded series controls', async () => {

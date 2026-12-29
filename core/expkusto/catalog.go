@@ -25,6 +25,7 @@ type CatalogQueryOptions struct {
 	Target            string
 	TargetType        string
 	RunGroupID        string
+	ExactRunGroupID   *string
 	RunIDs            []string
 	RunIdentities     []CatalogRunIdentity
 	MetricNames       []string
@@ -35,6 +36,7 @@ type CatalogQueryOptions struct {
 	AfterAt           string
 	AfterProject      string
 	AfterRunID        string
+	AfterRunGroupID   *string
 	AfterExperimentID string
 	// ExactRun marks a read of run identities the caller already resolved
 	// within its authorized scope. It omits the implicit relative lookback
@@ -44,9 +46,11 @@ type CatalogQueryOptions struct {
 }
 
 type CatalogRunIdentity struct {
+	WorkspaceID  *string // Non-nil scopes this identity to one workspace, including the empty legacy scope.
 	Project      string
 	ExperimentID string
 	RunID        string
+	RunGroupID   *string
 }
 
 func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
@@ -73,16 +77,18 @@ func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 func writeCatalogRunIdentityFilter(b *strings.Builder, identities []CatalogRunIdentity) {
 	predicates := make([]string, 0, len(identities))
 	for _, identity := range identities {
-		project := strings.TrimSpace(identity.Project)
-		experimentID := strings.TrimSpace(identity.ExperimentID)
-		runID := strings.TrimSpace(identity.RunID)
-		if project == "" || experimentID == "" || runID == "" {
-			continue
+		identityPredicate := fmt.Sprintf(
+			"(%s == %s and experiment_id == %s and run_id == %s",
+			kqlProjectColumn, kqlIdentity(strings.TrimSpace(identity.Project)),
+			kqlIdentity(strings.TrimSpace(identity.ExperimentID)), kqlIdentity(strings.TrimSpace(identity.RunID)),
+		)
+		if identity.WorkspaceID != nil {
+			identityPredicate += " and workspace_id == " + kqlIdentity(*identity.WorkspaceID)
 		}
-		predicates = append(predicates, fmt.Sprintf(
-			"(%s == %s and experiment_id == %s and run_id == %s)",
-			kqlProjectColumn, kqlString(project), kqlString(experimentID), kqlString(runID),
-		))
+		if identity.RunGroupID != nil {
+			identityPredicate += " and run_group_id == " + kqlIdentity(*identity.RunGroupID)
+		}
+		predicates = append(predicates, identityPredicate+")")
 	}
 	if len(predicates) > 0 {
 		fmt.Fprintf(b, "| where %s\n", strings.Join(predicates, " or "))
@@ -109,17 +115,22 @@ func BuildRunCatalogQuery(opts CatalogQueryOptions) (string, error) {
 		b.WriteString("| join kind=inner matching_catalog_runs on workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id\n")
 	}
 	writeCatalogFilters(&b, opts, projects, false)
+	writeCatalogRunIdentityFilter(&b, opts.RunIdentities)
 	b.WriteString("| extend cursor_sort_at=coalesce(created_time, submit_time, first_activity_at, latest_activity_at)\n")
 	if opts.AfterAt != "" {
 		afterAt := "todatetime(" + kqlString(opts.AfterAt) + ")"
-		fmt.Fprintf(&b, "| where cursor_sort_at < %s or (cursor_sort_at == %s and (%s > %s or (%s == %s and run_id > %s)))\n",
+		afterRun := catalogStringAfter("run_id", opts.AfterRunID)
+		if opts.AfterRunGroupID != nil {
+			afterRun += fmt.Sprintf(" or (run_id == %s and %s)", kqlIdentity(opts.AfterRunID), catalogStringAfter("run_group_id", *opts.AfterRunGroupID))
+			afterRun = "(" + afterRun + ")"
+		}
+		fmt.Fprintf(&b, "| where cursor_sort_at < %s or (cursor_sort_at == %s and (%s or (%s == %s and %s)))\n",
 			afterAt, afterAt,
-			kqlProjectColumn, kqlString(opts.AfterProject),
-			kqlProjectColumn, kqlString(opts.AfterProject),
-			kqlString(opts.AfterRunID))
+			catalogStringAfter(kqlProjectColumn, opts.AfterProject),
+			kqlProjectColumn, kqlIdentity(opts.AfterProject), afterRun)
 	}
 	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), cursor_sort_at\n")
-	b.WriteString("| order by cursor_sort_at desc, " + kqlProjectColumn + " asc, run_id asc\n")
+	b.WriteString("| order by cursor_sort_at desc, " + kqlProjectColumn + " asc, run_id asc, run_group_id asc\n")
 	fmt.Fprintf(&b, "| take %d\n", opts.Limit)
 	return b.String(), nil
 }
@@ -144,16 +155,17 @@ func BuildExperimentCatalogQuery(opts CatalogQueryOptions) (string, error) {
 		b.WriteString("| join kind=inner matching_catalog_runs on workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id\n")
 	}
 	writeCatalogFilters(&b, opts, projects, false)
+	writeCatalogRunIdentityFilter(&b, opts.RunIdentities)
 	b.WriteString(");\n")
 	b.WriteString("let page_experiments = scoped_runs\n")
 	b.WriteString("| summarize experiment_cursor_at=max(latest_activity_at) by workspace_id, " + kqlProjectColumn + ", experiment_id\n")
 	if opts.AfterAt != "" {
 		afterAt := "todatetime(" + kqlString(opts.AfterAt) + ")"
-		fmt.Fprintf(&b, "| where experiment_cursor_at < %s or (experiment_cursor_at == %s and (%s > %s or (%s == %s and experiment_id > %s)))\n",
+		fmt.Fprintf(&b, "| where experiment_cursor_at < %s or (experiment_cursor_at == %s and (%s or (%s == %s and %s)))\n",
 			afterAt, afterAt,
-			kqlProjectColumn, kqlString(opts.AfterProject),
-			kqlProjectColumn, kqlString(opts.AfterProject),
-			kqlString(opts.AfterExperimentID))
+			catalogStringAfter(kqlProjectColumn, opts.AfterProject),
+			kqlProjectColumn, kqlIdentity(opts.AfterProject),
+			catalogStringAfter("experiment_id", opts.AfterExperimentID))
 	}
 	b.WriteString("| order by experiment_cursor_at desc, " + kqlProjectColumn + " asc, experiment_id asc\n")
 	fmt.Fprintf(&b, "| take %d;\n", opts.Limit)
@@ -162,6 +174,10 @@ func BuildExperimentCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), experiment_cursor_at\n")
 	b.WriteString("| order by experiment_cursor_at desc, " + kqlProjectColumn + " asc, experiment_id asc, run_id asc\n")
 	return b.String(), nil
+}
+
+func catalogStringAfter(column, value string) string {
+	return fmt.Sprintf("strcmp(%s, %s) > 0", column, kqlIdentity(value))
 }
 
 func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions, []string, error) {
@@ -193,6 +209,11 @@ func normalizeCatalogQueryOptions(opts CatalogQueryOptions) (CatalogQueryOptions
 	case "auto", "experiment", "run_group", "run":
 	default:
 		return CatalogQueryOptions{}, nil, fmt.Errorf("--target-type must be auto, experiment, run_group, or run")
+	}
+	for _, identity := range opts.RunIdentities {
+		if strings.TrimSpace(identity.Project) == "" || strings.TrimSpace(identity.ExperimentID) == "" || strings.TrimSpace(identity.RunID) == "" {
+			return CatalogQueryOptions{}, nil, fmt.Errorf("catalog run identity requires a project, experiment ID, and run ID")
+		}
 	}
 	if opts.ExactRun {
 		if !hasExactRunID(opts.RunIDs) && len(opts.RunIdentities) == 0 {
@@ -239,11 +260,11 @@ func writeCatalogFilters(b *strings.Builder, opts CatalogQueryOptions, projects 
 		fmt.Fprintf(b, "| where latest_activity_at > %s\n", since)
 	}
 	if opts.WorkspaceID != "" {
-		fmt.Fprintf(b, "| where workspace_id == %s\n", kqlString(opts.WorkspaceID))
+		fmt.Fprintf(b, "| where workspace_id == %s\n", kqlIdentity(opts.WorkspaceID))
 	}
 	writeProjectFilter(b, kqlProjectColumn, projects)
 	if opts.Target != "" {
-		target := kqlString(opts.Target)
+		target := kqlIdentity(opts.Target)
 		switch opts.TargetType {
 		case "experiment":
 			fmt.Fprintf(b, "| where experiment_id == %s\n", target)
@@ -256,11 +277,9 @@ func writeCatalogFilters(b *strings.Builder, opts CatalogQueryOptions, projects 
 		}
 	}
 
-	if opts.RunGroupID != "" {
-		fmt.Fprintf(b, "| where run_group_id == %s\n", kqlString(opts.RunGroupID))
-	}
+	writeRunGroupFilter(b, opts.RunGroupID, opts.ExactRunGroupID)
 	if len(opts.RunIDs) > 0 {
-		fmt.Fprintf(b, "| where run_id in (%s)\n", kqlStringList(opts.RunIDs))
+		fmt.Fprintf(b, "| where run_id in (%s)\n", kqlList(opts.RunIDs, kqlIdentity))
 	}
 	if includeMetrics && len(opts.MetricNames) > 0 {
 		fmt.Fprintf(b, "| where metric_name in (%s)\n", kqlStringList(opts.MetricNames))

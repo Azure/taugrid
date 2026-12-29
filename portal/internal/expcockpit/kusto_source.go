@@ -6,6 +6,7 @@ package expcockpit
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -184,7 +185,7 @@ func (s KustoSource) buildSeries(ctx context.Context, opts SeriesOptions, typed 
 	}
 	rows = filterKustoRowsByProjects(rows, projects)
 	if opts.ExactRun {
-		rows = filterKustoRowsByIdentity(rows, opts.Project, opts.ExperimentID, opts.RunID)
+		rows = filterKustoRowsByIdentity(rows, opts)
 	} else {
 		rows, _ = filterKustoRows(rows, opts.Target)
 	}
@@ -280,13 +281,16 @@ func filterKustoSeriesRows(rows []KustoMetricRow, opts SeriesOptions) []KustoMet
 // legacy run without an experiment ID under its run group, so the experiment
 // is matched the same way; an empty resolved project or experiment adds no
 // constraint beyond the existing scope.
-func filterKustoRowsByIdentity(rows []KustoMetricRow, project, experimentID, runID string) []KustoMetricRow {
+func filterKustoRowsByIdentity(rows []KustoMetricRow, opts SeriesOptions) []KustoMetricRow {
 	out := make([]KustoMetricRow, 0, len(rows))
 	for _, row := range rows {
-		if row.RunID != runID || (project != "" && row.Project != project) {
+		if row.RunID != opts.RunID || (opts.Project != "" && row.Project != opts.Project) {
 			continue
 		}
-		if experimentID != "" && firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID)) != experimentID {
+		if opts.ExactRunGroupID != nil && strings.TrimSpace(row.RunGroupID) != *opts.ExactRunGroupID {
+			continue
+		}
+		if opts.ExperimentID != "" && firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID)) != opts.ExperimentID {
 			continue
 		}
 		out = append(out, row)
@@ -534,7 +538,7 @@ func validateKustoExactRead(opts expstore.RunSearchOptions) error {
 		return fmt.Errorf("%w: exact run reads require a run ID", expstore.ErrInvalidArgument)
 	}
 	if strings.TrimSpace(opts.Since) != "" || !opts.Start.IsZero() || !opts.End.IsZero() || opts.Window != 0 ||
-		opts.CursorAt != "" || opts.CursorID != "" {
+		opts.CursorAt != "" || opts.CursorID != "" || opts.CursorRunGroupID != nil {
 		return fmt.Errorf("%w: exact run reads cannot be combined with time ranges or cursors", expstore.ErrInvalidArgument)
 	}
 	return nil
@@ -600,6 +604,7 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 		return expstore.ExperimentSearchResult{}, err
 	}
 	rows = filterKustoRowsByProjects(rows, rawProjects)
+	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	rows, retained := splitKustoLifecycleEvidenceRows(rows)
 	if opts.Since != "" {
 		var sinceWarnings []string
@@ -610,15 +615,18 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 		warnings = append(warnings, sinceWarnings...)
 	}
 	var evidence kustoLifecycleEvidence
+	var successRows map[kustoSearchRunIdentity][]KustoMetricRow
 	if !opts.Start.IsZero() {
 		candidates := rows
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
-		evidence = collectKustoLifecycleEvidence(opts.Start, rows, candidates, retained)
+		evidence = collectKustoLifecycleEvidence(opts.End, opts.MetricNames, rows, candidates, retained)
+		if canonical {
+			successRows = fileCatalogSuccessRows(rows, candidates)
+		}
 	}
-	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
-	summaries := kustoExperimentSummaries(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
+	summaries := kustoExperimentSummaries(rows, evidence, successRows, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
 	if opts.Lifecycle != "" {
 		warnings = append(warnings, "source=kusto derives lifecycle from tau/run_status markers plus metric freshness; queued runs without metrics are not visible")
 		summaries = filterKustoExperimentSummariesByLifecycle(summaries, opts.Lifecycle)
@@ -682,6 +690,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		return expstore.RunSearchResult{}, err
 	}
 	rows = filterKustoRowsByProjects(rows, rawProjects)
+	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
 	rows, retained := splitKustoLifecycleEvidenceRows(rows)
 	if opts.Since != "" {
 		var sinceWarnings []string
@@ -692,15 +701,18 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		warnings = append(warnings, sinceWarnings...)
 	}
 	var evidence kustoLifecycleEvidence
+	var successRows map[kustoSearchRunIdentity][]KustoMetricRow
 	if !opts.Start.IsZero() {
 		candidates := rows
 		var rangeWarnings []string
 		rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 		warnings = append(warnings, rangeWarnings...)
-		evidence = collectKustoLifecycleEvidence(opts.Start, rows, candidates, retained)
+		evidence = collectKustoLifecycleEvidence(opts.End, opts.MetricNames, rows, candidates, retained)
+		if canonical {
+			successRows = fileCatalogSuccessRows(rows, candidates)
+		}
 	}
-	rows = filterKustoRowsByProjects(rows, s.effectiveProjectScope(opts.Project))
-	ranked := kustoRunSearchRuns(rows, evidence, opts, s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
+	ranked := kustoRunSearchRuns(rows, evidence, successRows, opts, canonical || !opts.Start.IsZero(), s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
 	sort.SliceStable(ranked, func(i, j int) bool {
 		left, right := ranked[i], ranked[j]
 		if canonical {
@@ -710,6 +722,9 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 			}
 			if left.Project != right.Project {
 				return left.Project < right.Project
+			}
+			if left.RunID == right.RunID {
+				return strings.TrimSpace(left.RunGroupID) < strings.TrimSpace(right.RunGroupID)
 			}
 		} else if left.orderAt != right.orderAt {
 			return left.orderAt > right.orderAt
@@ -721,7 +736,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 		runs = append(runs, run.RunSearchRun)
 	}
 	if canonical {
-		runs = catalogRunsAfterCursor(runs, opts.CursorAt, opts.CursorID)
+		runs = catalogRunsAfterCursor(runs, opts.CursorAt, opts.CursorID, opts.CursorRunGroupID)
 	}
 	truncated := len(runs) > opts.Limit
 	total := len(runs)
@@ -931,6 +946,11 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	if err := validateKustoCatalogMetricFilters(opts.MetricFilters); err != nil {
 		return expstore.RunSearchResult{}, err
 	}
+	if opts.ExactRead {
+		if err := validateKustoExactRead(opts); err != nil {
+			return expstore.RunSearchResult{}, err
+		}
+	}
 	if !s.hasRemoteQuery() {
 		if strings.TrimSpace(s.MetricsFile) != "" {
 			return s.searchRuns(ctx, opts, true)
@@ -946,11 +966,7 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	if err != nil {
 		return expstore.RunSearchResult{}, err
 	}
-	if opts.ExactRead {
-		if err := validateKustoExactRead(opts); err != nil {
-			return expstore.RunSearchResult{}, err
-		}
-	} else if strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
+	if !opts.ExactRead && strings.TrimSpace(opts.Since) == "" && opts.Start.IsZero() {
 		opts.Since = s.effectiveTargetSince()
 	}
 	if opts.Since != "" {
@@ -965,16 +981,17 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	const sourceBatchSize = 1000
 	afterAt := opts.CursorAt
 	afterProject, afterRun := catalogCursorParts(opts.CursorID)
-	runsByKey := map[string]expstore.RunSearchRun{}
+	afterGroup := opts.CursorRunGroupID
+	runsByKey := map[kustoSearchRunIdentity]expstore.RunSearchRun{}
 	warnings := []string{}
 	sourceExhausted := false
 	for len(runsByKey) <= opts.Limit && !sourceExhausted {
 		query, err := expkusto.BuildRunCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: firstNonEmptyString(opts.ExactExperimentID, opts.Target),
 			TargetType: catalogTargetType(opts), RunIDs: compactExactRunID(opts.ExactRunID),
-			RunGroupID: opts.RunGroupID, MetricNames: opts.MetricNames, Since: opts.Since,
+			RunGroupID: opts.RunGroupID, ExactRunGroupID: opts.ExactRunGroupID, MetricNames: opts.MetricNames, Since: opts.Since,
 			Start: opts.Start, End: opts.End, ExactRun: opts.ExactRead,
-			Limit: sourceBatchSize, AfterAt: afterAt, AfterProject: afterProject, AfterRunID: afterRun,
+			Limit: sourceBatchSize, AfterAt: afterAt, AfterProject: afterProject, AfterRunID: afterRun, AfterRunGroupID: afterGroup,
 		})
 		if err != nil {
 			return expstore.RunSearchResult{}, err
@@ -985,6 +1002,15 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 		}
 		if err := validateKustoCatalogRowsScope(rows, s.WorkspaceID, projects); err != nil {
 			return expstore.RunSearchResult{}, err
+		}
+		if opts.ExactRead {
+			matches := rows[:0]
+			for _, row := range rows {
+				if row.RunID == opts.ExactRunID && (opts.ExactRunGroupID == nil || strings.TrimSpace(row.RunGroupID) == *opts.ExactRunGroupID) {
+					matches = append(matches, row)
+				}
+			}
+			rows = matches
 		}
 		if !opts.Start.IsZero() {
 			var rangeWarnings []string
@@ -1000,15 +1026,19 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 			return expstore.RunSearchResult{}, err
 		}
 		for _, run := range catalogRunSearchRuns(rows, metricRows, opts) {
-			runsByKey[catalogRunKey(run.Project, run.ExperimentID, run.RunID)] = run
+			key := kustoSearchRunKey(KustoMetricRow{Project: run.Project, ExperimentID: run.ExperimentID,
+				RunGroupID: run.RunGroupID, RunID: run.RunID}, true)
+			runsByKey[key] = run
 		}
 		pageCursor := catalogRunPageCursor(rows)
 		if len(rows) < sourceBatchSize {
 			sourceExhausted = true
-		} else if pageCursor.At == afterAt && pageCursor.Project == afterProject && pageCursor.ID == afterRun {
+		} else if pageCursor.At == afterAt && pageCursor.Project == afterProject && pageCursor.ID == afterRun &&
+			(afterGroup == nil || pageCursor.Group == *afterGroup) {
 			return expstore.RunSearchResult{}, fmt.Errorf("typed run catalog pagination did not advance")
 		} else {
 			afterAt, afterProject, afterRun = pageCursor.At, pageCursor.Project, pageCursor.ID
+			afterGroup = &pageCursor.Group
 		}
 	}
 	runs := make([]expstore.RunSearchRun, 0, len(runsByKey))
@@ -1022,6 +1052,9 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 		}
 		if runs[i].Project != runs[j].Project {
 			return runs[i].Project < runs[j].Project
+		}
+		if runs[i].RunID == runs[j].RunID {
+			return strings.TrimSpace(runs[i].RunGroupID) < strings.TrimSpace(runs[j].RunGroupID)
 		}
 		return runs[i].RunID < runs[j].RunID
 	})
@@ -1042,46 +1075,97 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	}, nil
 }
 
-func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow) ([]KustoMetricRow, error) {
-	runIDs := make([]string, 0, len(runs))
-	runIdentities := make([]expkusto.CatalogRunIdentity, 0, len(runs))
-	for _, row := range runs {
-		if strings.TrimSpace(row.RunID) != "" {
-			runIDs = append(runIDs, row.RunID)
-			runIdentities = append(runIdentities, expkusto.CatalogRunIdentity{
-				Project: row.Project, ExperimentID: row.ExperimentID, RunID: row.RunID,
-			})
-		}
-	}
-	runIDs = catalogUniqueSortedStrings(runIDs)
-	if len(runIDs) == 0 {
-		return nil, nil
-	}
-	query, err := expkusto.BuildSeriesCatalogQuery(expkusto.CatalogQueryOptions{
-		WorkspaceID:   s.WorkspaceID,
-		Projects:      projects,
-		RunIDs:        runIDs,
-		RunIdentities: runIdentities,
-		Since:         opts.Since,
-		Start:         opts.Start,
-		End:           opts.End,
-		ExactRun:      opts.ExactRead,
-		Limit:         1000,
-	})
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.executeKustoQueryCommand(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateKustoCatalogRowsScope(rows, s.WorkspaceID, projects); err != nil {
-		return nil, err
-	}
-	return rows, nil
+type catalogMetricRows struct {
+	listed   []KustoMetricRow
+	retained map[kustoSearchRunIdentity][]expstore.MetricSummaryRecord
 }
 
-func catalogRunsAfterCursor(runs []expstore.RunSearchRun, cursorAt, cursorID string) []expstore.RunSearchRun {
+func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow) (catalogMetricRows, error) {
+	listed, err := s.readCatalogSeries(ctx, projects, opts, runs)
+	if err != nil {
+		return catalogMetricRows{}, err
+	}
+	metrics := catalogMetricRows{listed: listed}
+	if opts.ExactRead {
+		return metrics, nil
+	}
+	var completed []KustoMetricRow
+	for _, row := range runs {
+		if normalizeKustoLifecycle(row.State) == "succeeded" {
+			completed = append(completed, row)
+		}
+	}
+	if len(completed) == 0 {
+		return metrics, nil
+	}
+	// The range controls membership, display, and explicit filters, not the
+	// retained success gates of a run that already belongs to this page.
+	retained, err := s.readCatalogSeries(ctx, projects, expstore.RunSearchOptions{ExactRead: true}, completed)
+	if err != nil {
+		return catalogMetricRows{}, fmt.Errorf("read retained Kusto success evidence: %w", err)
+	}
+	metrics.retained = catalogMetricSummariesByRun(retained)
+	for _, row := range completed {
+		key := kustoSearchRunKey(row, true)
+		if _, ok := metrics.retained[key]; !ok {
+			metrics.retained[key] = nil
+		}
+	}
+	return metrics, nil
+}
+
+func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow) ([]KustoMetricRow, error) {
+	const batchSize = 1000
+	keys := make([]kustoSearchRunIdentity, 0, len(runs))
+	seen := make(map[kustoSearchRunIdentity]bool, len(runs))
+	for _, row := range runs {
+		key := kustoSearchRunKey(row, true)
+		if strings.TrimSpace(row.ExperimentID) == "" || key.project == "" || key.runID == "" {
+			return nil, fmt.Errorf("Kusto catalog series requires a complete project, experiment, and run identity")
+		}
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	var out []KustoMetricRow
+	for batch := range slices.Chunk(keys, batchSize) {
+		runIDs := make([]string, 0, len(batch))
+		identities := make([]expkusto.CatalogRunIdentity, 0, len(batch))
+		selected := make(map[kustoSearchRunIdentity]bool, len(batch))
+		for _, key := range batch {
+			identity := expkusto.CatalogRunIdentity{Project: key.project, ExperimentID: key.experimentID, RunID: key.runID, RunGroupID: &key.runGroupID}
+			if s.WorkspaceID == "" {
+				identity.WorkspaceID = &key.workspaceID
+			}
+			identities = append(identities, identity)
+			runIDs = append(runIDs, key.runID)
+			selected[key] = true
+		}
+		query, err := expkusto.BuildSeriesCatalogQuery(expkusto.CatalogQueryOptions{
+			WorkspaceID: s.WorkspaceID, Projects: projects, RunIDs: catalogUniqueSortedStrings(runIDs), RunIdentities: identities,
+			Since: opts.Since, Start: opts.Start, End: opts.End, ExactRun: opts.ExactRead, Limit: batchSize,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rows, err := s.executeKustoQueryCommand(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateKustoCatalogRowsScope(rows, s.WorkspaceID, projects); err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if strings.TrimSpace(row.ExperimentID) != "" && selected[kustoSearchRunKey(row, true)] {
+				out = append(out, row)
+			}
+		}
+	}
+	return out, nil
+}
+
+func catalogRunsAfterCursor(runs []expstore.RunSearchRun, cursorAt, cursorID string, cursorGroup *string) []expstore.RunSearchRun {
 	cursorTime := catalogTime(cursorAt)
 	if cursorTime.IsZero() {
 		return runs
@@ -1090,9 +1174,10 @@ func catalogRunsAfterCursor(runs []expstore.RunSearchRun, cursorAt, cursorID str
 	filtered := runs[:0]
 	for _, run := range runs {
 		runTime := catalogTime(run.CreatedAt)
-		if runTime.Before(cursorTime) ||
-			(runTime.Equal(cursorTime) && (run.Project > cursorProject ||
-				(run.Project == cursorProject && run.RunID > cursorRun))) {
+		groupAfter := cursorGroup != nil && strings.TrimSpace(run.RunGroupID) > *cursorGroup
+		if runTime.Before(cursorTime) || (runTime.Equal(cursorTime) &&
+			(run.Project > cursorProject || (run.Project == cursorProject &&
+				(run.RunID > cursorRun || (run.RunID == cursorRun && groupAfter))))) {
 			filtered = append(filtered, run)
 		}
 	}
@@ -1134,12 +1219,12 @@ func validateKustoCatalogRowsScope(rows []KustoMetricRow, workspace string, proj
 	return nil
 }
 
-func catalogRunSearchRuns(runRows, metricRows []KustoMetricRow, opts expstore.RunSearchOptions) []expstore.RunSearchRun {
-	metricsByRun := catalogMetricSummariesByRun(metricRows)
+func catalogRunSearchRuns(runRows []KustoMetricRow, metricRows catalogMetricRows, opts expstore.RunSearchOptions) []expstore.RunSearchRun {
+	metricsByRun := catalogMetricSummariesByRun(metricRows.listed)
 	out := make([]expstore.RunSearchRun, 0, len(runRows))
-	seen := map[string]bool{}
+	seen := map[kustoSearchRunIdentity]bool{}
 	for _, row := range runRows {
-		key := catalogRunKey(row.Project, row.ExperimentID, row.RunID)
+		key := kustoSearchRunKey(row, true)
 		if row.RunID == "" || seen[key] {
 			continue
 		}
@@ -1177,7 +1262,11 @@ func catalogRunSearchRuns(runRows, metricRows []KustoMetricRow, opts expstore.Ru
 			Metrics:        metricsByRun[key],
 		}
 		if lifecycle == "succeeded" {
-			classification := expstore.ClassifyRun(run.RunRecord, run.Tags, run.Metrics, expstore.SuccessOptions{
+			successMetrics := run.Metrics
+			if retained, ok := metricRows.retained[key]; ok {
+				successMetrics = retained
+			}
+			classification := expstore.ClassifyRun(run.RunRecord, run.Tags, successMetrics, expstore.SuccessOptions{
 				Tags: run.Tags, MinStep: opts.MinStep,
 			})
 			run.LifecycleState = classification.LifecycleState
@@ -1191,8 +1280,8 @@ func catalogRunSearchRuns(runRows, metricRows []KustoMetricRow, opts expstore.Ru
 	return out
 }
 
-func catalogMetricSummariesByRun(rows []KustoMetricRow) map[string][]expstore.MetricSummaryRecord {
-	out := map[string][]expstore.MetricSummaryRecord{}
+func catalogMetricSummariesByRun(rows []KustoMetricRow) map[kustoSearchRunIdentity][]expstore.MetricSummaryRecord {
+	out := map[kustoSearchRunIdentity][]expstore.MetricSummaryRecord{}
 	for _, row := range rows {
 		if row.RunID == "" || row.MetricName == "" {
 			continue
@@ -1219,17 +1308,13 @@ func catalogMetricSummariesByRun(rows []KustoMetricRow) map[string][]expstore.Me
 		} else {
 			summary.LatestValue = row.Value
 		}
-		key := catalogRunKey(row.Project, row.ExperimentID, row.RunID)
+		key := kustoSearchRunKey(row, true)
 		out[key] = append(out[key], summary)
 	}
 	for key := range out {
 		sort.Slice(out[key], func(i, j int) bool { return out[key][i].MetricName < out[key][j].MetricName })
 	}
 	return out
-}
-
-func catalogRunKey(project, experimentID, runID string) string {
-	return strings.TrimSpace(project) + "\x00" + strings.TrimSpace(experimentID) + "\x00" + strings.TrimSpace(runID)
 }
 
 func catalogExperimentKey(project, experimentID string) string {
@@ -1252,6 +1337,7 @@ type catalogPageCursor struct {
 	At      string
 	Project string
 	ID      string
+	Group   string
 }
 
 func catalogRunPageCursor(rows []KustoMetricRow) catalogPageCursor {
@@ -1259,7 +1345,7 @@ func catalogRunPageCursor(rows []KustoMetricRow) catalogPageCursor {
 	for _, row := range rows {
 		cursors = append(cursors, catalogPageCursor{
 			At:      firstNonEmptyString(row.CreatedTime, row.SubmitTime, row.FirstActivityAt, row.LatestActivityAt),
-			Project: strings.TrimSpace(row.Project), ID: strings.TrimSpace(row.RunID),
+			Project: strings.TrimSpace(row.Project), ID: strings.TrimSpace(row.RunID), Group: strings.TrimSpace(row.RunGroupID),
 		})
 	}
 	sort.Slice(cursors, func(i, j int) bool {
@@ -1270,7 +1356,10 @@ func catalogRunPageCursor(rows []KustoMetricRow) catalogPageCursor {
 		if cursors[i].Project != cursors[j].Project {
 			return cursors[i].Project < cursors[j].Project
 		}
-		return cursors[i].ID < cursors[j].ID
+		if cursors[i].ID != cursors[j].ID {
+			return cursors[i].ID < cursors[j].ID
+		}
+		return cursors[i].Group < cursors[j].Group
 	})
 	return cursors[len(cursors)-1]
 }
@@ -1769,11 +1858,8 @@ func (s KustoSource) buildKustoSeriesQueryForSource(ctx context.Context, opts Se
 		// without the relative discovery lookback.
 		queryOptions.Since = ""
 		queryOptions.ExactRun = true
-		if opts.ExperimentID != "" {
-			// Auto matches a legacy run reported under its run group; rows are
-			// then narrowed to the exact identity in Go.
-			queryOptions.Target, queryOptions.TargetType = opts.ExperimentID, "auto"
-		}
+		queryOptions.ExactRunGroupID = opts.ExactRunGroupID
+		queryOptions.ExactExperimentID = opts.ExperimentID
 	}
 	var query string
 	if typed {
@@ -2013,18 +2099,22 @@ func filterKustoRowsByWorkspace(rows []KustoMetricRow, workspaceID string) []Kus
 	}
 	out := make([]KustoMetricRow, 0, len(rows))
 	for _, row := range rows {
-		rowWorkspace := strings.TrimSpace(row.WorkspaceID)
-		if rowWorkspace == "" {
-			var tags map[string]string
-			if json.Unmarshal([]byte(row.Tags), &tags) == nil {
-				rowWorkspace = strings.TrimSpace(tags[exptelemetry.TauWorkspaceTag])
-			}
-		}
-		if rowWorkspace == workspaceID {
+		if row.WorkspaceID = kustoRowWorkspace(row); row.WorkspaceID == workspaceID {
 			out = append(out, row)
 		}
 	}
 	return out
+}
+
+func kustoRowWorkspace(row KustoMetricRow) string {
+	if workspace := strings.TrimSpace(row.WorkspaceID); workspace != "" {
+		return workspace
+	}
+	var tags map[string]string
+	if json.Unmarshal([]byte(row.Tags), &tags) != nil {
+		return ""
+	}
+	return strings.TrimSpace(tags[exptelemetry.TauWorkspaceTag])
 }
 
 func (s KustoSource) scopedToWorkspace(workspace string) (KustoSource, error) {
@@ -2131,7 +2221,7 @@ func normalizeKustoLifecycle(value string) string {
 	}
 }
 
-func kustoExperimentSummaries(rows []KustoMetricRow, evidence kustoLifecycleEvidence, opts expstore.ExperimentSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []expstore.ExperimentSummary {
+func kustoExperimentSummaries(rows []KustoMetricRow, evidence kustoLifecycleEvidence, successRows map[kustoSearchRunIdentity][]KustoMetricRow, opts expstore.ExperimentSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []expstore.ExperimentSummary {
 	byExperiment := map[string][]KustoMetricRow{}
 	for _, row := range rows {
 		experimentID := firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID))
@@ -2152,7 +2242,7 @@ func kustoExperimentSummaries(rows []KustoMetricRow, evidence kustoLifecycleEvid
 		if !kustoExperimentMatches(experimentRows, opts, sourcePath) {
 			continue
 		}
-		out = append(out, kustoExperimentSummary(firstKustoExperimentID(experimentRows), experimentRows, evidence, now, staleAfter))
+		out = append(out, kustoExperimentSummary(firstKustoExperimentID(experimentRows), experimentRows, evidence, successRows, !opts.Start.IsZero(), sourcePath, now, staleAfter))
 	}
 	return out
 }
@@ -2197,7 +2287,7 @@ func kustoExperimentMatches(rows []KustoMetricRow, opts expstore.ExperimentSearc
 			return false
 		}
 	}
-	if len(opts.MetricFilters) > 0 && !kustoExperimentMatchesMetricFilters(rows, opts.MetricFilters, sourcePath) {
+	if len(opts.MetricFilters) > 0 && !kustoExperimentMatchesMetricFilters(rows, opts.MetricFilters, sourcePath, !opts.Start.IsZero()) {
 		return false
 	}
 	return true
@@ -2226,24 +2316,27 @@ func kustoRowMatchesQuery(row KustoMetricRow, query string) bool {
 	return false
 }
 
-func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, evidence kustoLifecycleEvidence, now time.Time, staleAfter time.Duration) expstore.ExperimentSummary {
-	runIDs := map[string]bool{}
+func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, evidence kustoLifecycleEvidence, successRows map[kustoSearchRunIdentity][]KustoMetricRow, ranged bool, sourcePath string, now time.Time, staleAfter time.Duration) expstore.ExperimentSummary {
 	groupIDs := map[string]bool{}
 	metricNames := map[string]bool{}
 	stateCounts := map[string]int{}
 	lifecycleCounts := map[string]int{}
 	latest := ""
 	project := ""
-	runViews := kustoRunViewsWithEvidence(rows, evidence, now, staleAfter)
-	for _, run := range runViews {
-		if run.RunID != "" && !runIDs[run.RunID] {
-			runIDs[run.RunID] = true
+	var runCount int
+	if successRows != nil {
+		runs := kustoRunSearchRuns(rows, evidence, successRows, expstore.RunSearchOptions{}, true, sourcePath, now, staleAfter)
+		runCount = len(runs)
+		for _, run := range runs {
 			stateCounts[run.State]++
-			lifecycleState := run.LifecycleState
-			if lifecycleState == "" {
-				lifecycleState = run.State
-			}
-			lifecycleCounts[lifecycleState]++
+			lifecycleCounts[run.LifecycleState]++
+		}
+	} else {
+		runViews := kustoRunViewsWithEvidence(rows, evidence, ranged, now, staleAfter)
+		runCount = len(runViews)
+		for _, run := range runViews {
+			stateCounts[run.State]++
+			lifecycleCounts[firstNonEmptyString(run.LifecycleState, run.State)]++
 		}
 	}
 	for _, row := range rows {
@@ -2272,7 +2365,7 @@ func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, evidence
 			CreatedAt:    firstKustoTime(rows),
 			UpdatedAt:    latest,
 		},
-		RunCount:        len(runIDs),
+		RunCount:        runCount,
 		RunGroupCount:   len(groupIDs),
 		StateCounts:     stateCounts,
 		LifecycleCounts: lifecycleCounts,
@@ -2281,8 +2374,12 @@ func kustoExperimentSummary(experimentID string, rows []KustoMetricRow, evidence
 	}
 }
 
-func kustoExperimentMatchesMetricFilters(rows []KustoMetricRow, filters []expstore.MetricFilter, sourcePath string) bool {
-	summariesByRun := kustoMetricSummariesByRun(rows, sourcePath)
+func kustoExperimentMatchesMetricFilters(rows []KustoMetricRow, filters []expstore.MetricFilter, sourcePath string, ranged bool) bool {
+	byRun := groupKustoSearchRuns(rows, ranged)
+	summariesByRun := make([][]expstore.MetricSummaryRecord, 0, len(byRun))
+	for key, runRows := range byRun {
+		summariesByRun = append(summariesByRun, summarizeKustoRunMetrics(key.runID, sourcePath, runRows))
+	}
 	for _, filter := range filters {
 		matchedFilter := false
 		for _, summaries := range summariesByRun {
@@ -2298,39 +2395,73 @@ func kustoExperimentMatchesMetricFilters(rows []KustoMetricRow, filters []expsto
 	return true
 }
 
-func kustoMetricSummariesByRun(rows []KustoMetricRow, sourcePath string) map[string][]expstore.MetricSummaryRecord {
-	sourcePath = firstNonEmptyString(sourcePath, KustoStorePathForIngestion(""))
-	rowsByRun := map[string][]expstore.MetricRow{}
+func summarizeKustoRunMetrics(runID, sourcePath string, rows []KustoMetricRow) []expstore.MetricSummaryRecord {
+	metricRows := make([]expstore.MetricRow, 0, len(rows))
 	for _, row := range rows {
-		if strings.TrimSpace(row.RunID) == "" || strings.TrimSpace(row.MetricName) == "" {
+		if strings.TrimSpace(row.MetricName) == "" || isKustoRunStatusMetric(row) {
 			continue
 		}
-		if isKustoRunStatusMetric(row) {
-			continue
-		}
-		key := kustoSearchRunKey(row)
-		rowsByRun[key] = append(rowsByRun[key], kustoMetricRow(row))
+		metricRows = append(metricRows, kustoMetricRow(row))
 	}
-	out := map[string][]expstore.MetricSummaryRecord{}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for key, metricRows := range rowsByRun {
-		runID := metricRows[0].RunID
-		file := expstore.MetricFileRecord{
-			FileID:        "kusto:" + runID,
-			Path:          sourcePath,
-			Format:        "kusto",
-			SchemaVersion: expstore.MetricSchemaVersion,
-			RunID:         runID,
-			CreatedAt:     now,
-		}
-		out[key] = expstore.SummarizeMetricRows(file, metricRows)
+	if len(metricRows) == 0 {
+		return nil
 	}
-	return out
+	file := expstore.MetricFileRecord{
+		FileID:        "kusto:" + runID,
+		Path:          firstNonEmptyString(sourcePath, KustoStorePathForIngestion("")),
+		Format:        "kusto",
+		SchemaVersion: expstore.MetricSchemaVersion,
+		RunID:         runID,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	return expstore.SummarizeMetricRows(file, metricRows)
 }
 
-func kustoSearchRunKey(row KustoMetricRow) string {
-	experimentID := firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID))
-	return catalogRunKey(row.Project, experimentID, row.RunID)
+type kustoSearchRunIdentity struct {
+	workspaceID, project, experimentID, runGroupID, runID string
+}
+
+func kustoSearchRunKey(row KustoMetricRow, ranged bool) kustoSearchRunIdentity {
+	key := kustoSearchRunIdentity{
+		project:      strings.TrimSpace(row.Project),
+		experimentID: firstNonEmptyString(strings.TrimSpace(row.ExperimentID), strings.TrimSpace(row.RunGroupID)),
+		runID:        strings.TrimSpace(row.RunID),
+	}
+	if ranged {
+		key.workspaceID = kustoRowWorkspace(row)
+		key.runGroupID = strings.TrimSpace(row.RunGroupID)
+	}
+	return key
+}
+
+func groupKustoSearchRuns(rows []KustoMetricRow, ranged bool) map[kustoSearchRunIdentity][]KustoMetricRow {
+	byID := map[kustoSearchRunIdentity][]KustoMetricRow{}
+	for _, row := range rows {
+		key := kustoSearchRunKey(row, ranged)
+		if key.runID != "" {
+			byID[key] = append(byID[key], row)
+		}
+	}
+	return byID
+}
+
+// File-backed catalog reads already have the retained rows in memory. Keep
+// their success evidence separate from the selected rows used for presentation.
+func fileCatalogSuccessRows(members, retained []KustoMetricRow) map[kustoSearchRunIdentity][]KustoMetricRow {
+	selected := make(map[kustoSearchRunIdentity][]KustoMetricRow)
+	for _, row := range members {
+		key := kustoSearchRunKey(row, true)
+		if key.runID != "" {
+			selected[key] = nil
+		}
+	}
+	for _, row := range retained {
+		key := kustoSearchRunKey(row, true)
+		if _, ok := selected[key]; ok {
+			selected[key] = append(selected[key], row)
+		}
+	}
+	return selected
 }
 
 func kustoMetricRow(row KustoMetricRow) expstore.MetricRow {
@@ -2362,31 +2493,26 @@ type kustoRankedRun struct {
 	orderAt string
 }
 
-func kustoRunSearchRuns(rows []KustoMetricRow, evidence kustoLifecycleEvidence, opts expstore.RunSearchOptions, sourcePath string, now time.Time, staleAfter time.Duration) []kustoRankedRun {
-	byID := map[string][]KustoMetricRow{}
-	for _, row := range rows {
-		if strings.TrimSpace(row.RunID) == "" {
-			continue
-		}
-		key := kustoSearchRunKey(row)
-		byID[key] = append(byID[key], row)
-	}
-	summariesByRun := kustoMetricSummariesByRun(rows, sourcePath)
-	ids := make([]string, 0, len(byID))
+func kustoRunSearchRuns(rows []KustoMetricRow, evidence kustoLifecycleEvidence, successRows map[kustoSearchRunIdentity][]KustoMetricRow, opts expstore.RunSearchOptions, groupAware bool, sourcePath string, now time.Time, staleAfter time.Duration) []kustoRankedRun {
+	byID := groupKustoSearchRuns(rows, groupAware)
+	ids := make([]kustoSearchRunIdentity, 0, len(byID))
 	for id := range byID {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
+	slices.SortFunc(ids, func(a, b kustoSearchRunIdentity) int {
+		return cmp.Or(cmp.Compare(a.project, b.project), cmp.Compare(a.experimentID, b.experimentID),
+			cmp.Compare(a.runID, b.runID), cmp.Compare(a.runGroupID, b.runGroupID), cmp.Compare(a.workspaceID, b.workspaceID))
+	})
 	out := make([]kustoRankedRun, 0, len(ids))
 	for _, id := range ids {
 		runRows := byID[id]
 		view := kustoRunView(runRows[0].RunID, runRows, now, staleAfter)
 		orderAt := firstNonEmptyString(view.CompletedAt, view.StartedAt, view.CreatedAt)
-		if lifecycleRows := evidence.rowsFor(runRows); len(lifecycleRows) != len(runRows) {
+		if lifecycleRows := evidence.rowsFor(id, runRows); len(lifecycleRows) != len(runRows) {
 			view = kustoRunViewWithLifecycle(runRows[0].RunID, runRows, lifecycleRows, now, staleAfter)
 		}
 		tags := view.Tags
-		summaries := summariesByRun[id]
+		summaries := summarizeKustoRunMetrics(id.runID, sourcePath, runRows)
 		run := expstore.RunRecord{
 			RunID:        view.RunID,
 			Project:      view.Project,
@@ -2402,9 +2528,18 @@ func kustoRunSearchRuns(rows []KustoMetricRow, evidence kustoLifecycleEvidence, 
 		successful := view.Successful
 		reasons := view.SuccessReasons
 		if lifecycleState == "succeeded" {
-			classification := expstore.ClassifyRun(run, tags, summaries, expstore.SuccessOptions{
-				Tags:          tags,
-				MetricFilters: opts.MetricFilters,
+			successTags, successMetrics := tags, summaries
+			successFilters := opts.MetricFilters
+			if retained, ok := successRows[id]; ok {
+				successTags = kustoMergedTags(retained)
+				if len(retained) != len(runRows) {
+					successMetrics = summarizeKustoRunMetrics(id.runID, sourcePath, retained)
+				}
+				successFilters = nil // Explicit filters still use the selected metrics below.
+			}
+			classification := expstore.ClassifyRun(run, successTags, successMetrics, expstore.SuccessOptions{
+				Tags:          successTags,
+				MetricFilters: successFilters,
 				MinStep:       opts.MinStep,
 			})
 			lifecycleState = classification.LifecycleState
@@ -2442,6 +2577,9 @@ func kustoRunSearchMatches(run expstore.RunSearchRun, opts expstore.RunSearchOpt
 		return false
 	}
 	if opts.RunGroupID != "" && run.RunGroupID != opts.RunGroupID {
+		return false
+	}
+	if opts.ExactRunGroupID != nil && strings.TrimSpace(run.RunGroupID) != *opts.ExactRunGroupID {
 		return false
 	}
 	if opts.State != "" && normalizeKustoLifecycle(run.State) != opts.State {
@@ -2517,21 +2655,20 @@ func firstKustoDataRow(rows []KustoMetricRow) KustoMetricRow {
 
 func latestKustoStatusRow(rows []KustoMetricRow) (KustoMetricRow, bool) {
 	var latest KustoMetricRow
-	ok := false
+	var latestAt time.Time
 	for _, row := range rows {
 		if !isKustoRunStatusMetric(row) {
 			continue
 		}
-		if !ok || row.WallTime > latest.WallTime {
+		if at := parseLifecycleTime(row.WallTime); at.After(latestAt) {
 			latest = row
-			ok = true
+			latestAt = at
 		}
 	}
-	return latest, ok
+	return latest, !latestAt.IsZero()
 }
 
-func kustoRunStatusState(row KustoMetricRow) string {
-	tags := kustoRowTags(row)
+func kustoRunStatusState(value float64, tags map[string]string) string {
 	if state := normalizeKustoLifecycle(tags[expkusto.RunStatusStateTag]); state != "" {
 		switch state {
 		case "succeeded", "failed", "cancelled":
@@ -2539,19 +2676,18 @@ func kustoRunStatusState(row KustoMetricRow) string {
 		}
 	}
 	switch {
-	case row.Value > 0:
+	case value > 0:
 		return "succeeded"
-	case row.Value < -1:
+	case value < -1:
 		return "cancelled"
-	case row.Value < 0:
+	case value < 0:
 		return "failed"
 	default:
 		return "running"
 	}
 }
 
-func kustoRunStatusReasons(row KustoMetricRow) []string {
-	tags := kustoRowTags(row)
+func kustoRunStatusReasons(tags map[string]string) []string {
 	reasons := []string{"run emitted terminal status marker"}
 	if reason := strings.TrimSpace(tags[expkusto.RunStatusReasonTag]); reason != "" {
 		reasons = append(reasons, reason)
@@ -2597,12 +2733,15 @@ func lastKustoMetricTime(rows []KustoMetricRow) string {
 
 func boundKustoMetricTime(rows []KustoMetricRow, min bool) string {
 	out := ""
+	var bound time.Time
 	for _, row := range rows {
 		if isKustoRunStatusMetric(row) || row.WallTime == "" {
 			continue
 		}
-		if out == "" || (min && row.WallTime < out) || (!min && row.WallTime > out) {
+		at := parseLifecycleTime(row.WallTime)
+		if !at.IsZero() && (bound.IsZero() || (min && at.Before(bound)) || (!min && at.After(bound))) {
 			out = row.WallTime
+			bound = at
 		}
 	}
 	return out
@@ -2749,20 +2888,13 @@ func filterKustoRowsSince(rows []KustoMetricRow, since string) ([]KustoMetricRow
 }
 
 // kustoLifecycleEvidence holds retained lifecycle evidence for the runs a time
-// range selected, keyed by complete run identity. A ranged search takes
-// membership, metric values, and ordering from in-range rows only, and
-// classifies lifecycle with this evidence so it matches an unbounded read:
-// every run_status marker (latest wins, terminal outranks freshness) plus the
-// time of the latest ordinary sample, recorded at or after the range start
-// (the same window the legacy remote query reads).
-type kustoLifecycleEvidence map[kustoLifecycleIdentity][]KustoMetricRow
+// range selected. Only the latest valid marker and post-range freshness are
+// retained; neither can change membership, ordering, or metric values.
+type kustoLifecycleEvidence map[kustoSearchRunIdentity]kustoRetainedRunEvidence
 
-type kustoLifecycleIdentity struct {
-	workspaceID, project, experimentID, runGroupID, runID string
-}
-
-func kustoLifecycleKey(row KustoMetricRow) kustoLifecycleIdentity {
-	return kustoLifecycleIdentity{row.WorkspaceID, row.Project, row.ExperimentID, row.RunGroupID, row.RunID}
+type kustoRetainedRunEvidence struct {
+	status, activity     *KustoMetricRow
+	statusAt, activityAt time.Time
 }
 
 func splitKustoLifecycleEvidenceRows(rows []KustoMetricRow) (data, retained []KustoMetricRow) {
@@ -2782,93 +2914,77 @@ func splitKustoLifecycleEvidenceRows(rows []KustoMetricRow) (data, retained []Ku
 
 // collectKustoLifecycleEvidence selects evidence for the identities present in
 // members from candidate rows in one pass, without per-run reads.
-func collectKustoLifecycleEvidence(start time.Time, members []KustoMetricRow, candidates ...[]KustoMetricRow) kustoLifecycleEvidence {
-	selected := map[kustoLifecycleIdentity]bool{}
-	selectedRuns := map[string]bool{}
-	for i := range members {
-		if strings.TrimSpace(members[i].RunID) != "" {
-			selected[kustoLifecycleKey(members[i])] = true
-			selectedRuns[members[i].RunID] = true
-		}
+func collectKustoLifecycleEvidence(end time.Time, metricNames []string, members []KustoMetricRow, candidates ...[]KustoMetricRow) kustoLifecycleEvidence {
+	if len(members) == 0 {
+		return nil
 	}
 	evidence := kustoLifecycleEvidence{}
-	latest := map[kustoLifecycleIdentity]*KustoMetricRow{}
+	selectedRuns := map[string]bool{}
+	for _, row := range members {
+		key := kustoSearchRunKey(row, true)
+		if key.runID != "" {
+			evidence[key] = kustoRetainedRunEvidence{}
+			selectedRuns[key.runID] = true
+		}
+	}
 	for _, rows := range candidates {
 		for i := range rows {
 			row := &rows[i]
-			if !selectedRuns[row.RunID] {
+			if !selectedRuns[strings.TrimSpace(row.RunID)] {
 				continue
 			}
-			key := kustoLifecycleKey(*row)
-			if !selected[key] {
+			key := kustoSearchRunKey(*row, true)
+			current, selected := evidence[key]
+			if !selected {
 				continue
 			}
-			if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(row.WallTime)); err != nil || at.Before(start) {
+			at := parseLifecycleTime(row.WallTime)
+			if at.IsZero() {
 				continue
 			}
 			if isKustoRunStatusMetric(*row) {
-				evidence[key] = append(evidence[key], *row)
+				if at.After(current.statusAt) {
+					current.status, current.statusAt = row, at
+					evidence[key] = current
+				}
 				continue
 			}
-			if row.MetricName == "" || row.WallTime == "" {
-				continue
-			}
-			if current, ok := latest[key]; !ok || row.WallTime > current.WallTime {
-				latest[key] = row
+			name := strings.TrimSpace(row.MetricName)
+			if !at.Before(end) && at.After(current.activityAt) && name != "" &&
+				(len(metricNames) == 0 || slices.Contains(metricNames, name)) {
+				current.activity, current.activityAt = row, at
+				evidence[key] = current
 			}
 		}
-	}
-	for key, row := range latest {
-		evidence[key] = append(evidence[key], KustoMetricRow{
-			WorkspaceID: row.WorkspaceID, Project: row.Project, ExperimentID: row.ExperimentID,
-			RunGroupID: row.RunGroupID, RunID: row.RunID, MetricName: row.MetricName, WallTime: row.WallTime,
-		})
 	}
 	return evidence
 }
 
-// rowsFor returns rows plus the retained evidence for each identity in rows,
-// for lifecycle classification only.
-func (e kustoLifecycleEvidence) rowsFor(rows []KustoMetricRow) []KustoMetricRow {
-	if len(e) == 0 {
+func (e kustoLifecycleEvidence) rowsFor(key kustoSearchRunIdentity, rows []KustoMetricRow) []KustoMetricRow {
+	retained := e[key]
+	if retained.status == nil && retained.activity == nil {
 		return rows
 	}
-	out := rows
-	seen := map[kustoLifecycleIdentity]bool{}
-	for _, row := range rows {
-		key := kustoLifecycleKey(row)
-		if seen[key] || len(e[key]) == 0 {
-			continue
-		}
-		seen[key] = true
-		if len(out) == len(rows) {
-			out = append([]KustoMetricRow(nil), rows...)
-		}
-		out = append(out, e[key]...)
+	out := make([]KustoMetricRow, 0, len(rows)+2)
+	out = append(out, rows...)
+	if retained.status != nil {
+		out = append(out, *retained.status)
+	}
+	if retained.activity != nil {
+		out = append(out, KustoMetricRow{MetricName: retained.activity.MetricName, WallTime: retained.activity.WallTime})
 	}
 	return out
 }
 
-func kustoRunViewsWithEvidence(rows []KustoMetricRow, evidence kustoLifecycleEvidence, now time.Time, staleAfter time.Duration) []RunView {
-	if len(evidence) == 0 {
+func kustoRunViewsWithEvidence(rows []KustoMetricRow, evidence kustoLifecycleEvidence, ranged bool, now time.Time, staleAfter time.Duration) []RunView {
+	if !ranged {
 		views, _ := kustoRuns(rows, 0, now, staleAfter)
 		return views
 	}
-	byID := map[string][]KustoMetricRow{}
-	ids := []string{}
-	for _, row := range rows {
-		if row.RunID == "" {
-			continue
-		}
-		if _, ok := byID[row.RunID]; !ok {
-			ids = append(ids, row.RunID)
-		}
-		byID[row.RunID] = append(byID[row.RunID], row)
-	}
-	sort.Strings(ids)
-	out := make([]RunView, 0, len(ids))
-	for _, id := range ids {
-		out = append(out, kustoRunViewWithLifecycle(id, byID[id], evidence.rowsFor(byID[id]), now, staleAfter))
+	byID := groupKustoSearchRuns(rows, true)
+	out := make([]RunView, 0, len(byID))
+	for id, runRows := range byID {
+		out = append(out, kustoRunViewWithLifecycle(runRows[0].RunID, runRows, evidence.rowsFor(id, runRows), now, staleAfter))
 	}
 	return out
 }
@@ -3137,9 +3253,27 @@ func kustoRunViewWithLifecycle(runID string, rows, lifecycleRows []KustoMetricRo
 	classification := classifyKustoRun(lifecycleRows, now, staleAfter)
 	tags := kustoMergedTags(rows)
 	resultURI := firstNonEmptyString(tags[expkusto.RunStatusArtifactURITag], tags[expkusto.RunStatusCheckpointURITag])
-	if statusRow, ok := latestKustoStatusRow(lifecycleRows); ok && resultURI == "" {
-		statusTags := kustoRowTags(statusRow)
-		resultURI = firstNonEmptyString(statusTags[expkusto.RunStatusArtifactURITag], statusTags[expkusto.RunStatusCheckpointURITag])
+	if classification.HasStatus {
+		resultURI = ""
+		statusTags := classification.StatusTags
+		if classification.Truth.OutcomeState != "" {
+			resultURI = firstNonEmptyString(statusTags[expkusto.RunStatusArtifactURITag], statusTags[expkusto.RunStatusCheckpointURITag])
+		} else {
+			delete(statusTags, expkusto.RunStatusArtifactURITag)
+			delete(statusTags, expkusto.RunStatusCheckpointURITag)
+		}
+		for _, key := range [...]string{
+			expkusto.RunStatusStateTag, expkusto.RunStatusReasonTag, expkusto.RunStatusMessageTag,
+			expkusto.RunStatusArtifactURITag, expkusto.RunStatusCheckpointURITag,
+		} {
+			delete(tags, key)
+			if value := statusTags[key]; value != "" {
+				if tags == nil {
+					tags = map[string]string{}
+				}
+				tags[key] = value
+			}
+		}
 	}
 	launch := experiment.ParseLaunch(tags[experiment.LaunchTag])
 	if launch != nil {
@@ -3178,6 +3312,8 @@ type kustoRunClassification struct {
 	Reasons     []string
 	StartedAt   string
 	CompletedAt string
+	HasStatus   bool
+	StatusTags  map[string]string
 }
 
 func classifyKustoRun(rows []KustoMetricRow, now time.Time, staleAfter time.Duration) kustoRunClassification {
@@ -3190,11 +3326,13 @@ func classifyKustoRun(rows []KustoMetricRow, now time.Time, staleAfter time.Dura
 	terminalAt := time.Time{}
 	controlPlaneAt := time.Time{}
 	reasons := []string{}
+	var statusTags map[string]string
 	if hasStatus {
-		statusState := kustoRunStatusState(statusRow)
+		statusTags = kustoRowTags(statusRow)
+		statusState := kustoRunStatusState(statusRow.Value, statusTags)
 		if terminalOutcome(statusState) != "" {
 			outcome = statusState
-			reasons = kustoRunStatusReasons(statusRow)
+			reasons = kustoRunStatusReasons(statusTags)
 			explicitReason = strings.Join(reasons, ": ")
 			explicitSource = "tau_terminal_marker"
 			terminalAt = parseLifecycleTime(statusRow.WallTime)
@@ -3220,6 +3358,8 @@ func classifyKustoRun(rows []KustoMetricRow, now time.Time, staleAfter time.Dura
 		Successful: truth.OutcomeState == "succeeded",
 		Reasons:    reasons,
 		StartedAt:  firstNonEmptyString(firstMetricAt, firstKustoTime(rows)),
+		HasStatus:  hasStatus,
+		StatusTags: statusTags,
 		CompletedAt: func() string {
 			if truth.OutcomeState == "" {
 				return ""

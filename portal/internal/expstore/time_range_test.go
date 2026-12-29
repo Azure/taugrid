@@ -273,6 +273,147 @@ func TestHistoricalSearchIncludesRunsWithInRangeLifecycleEvidence(t *testing.T) 
 	}
 }
 
+func TestHistoricalExperimentSearchUsesOnlyEligibleChildren(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "children"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := store.db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const older, measured, inRange, later = "2026-09-10T15:00:00Z", "2026-09-10T17:30:00Z", "2026-09-10T18:10:00Z", "2026-09-10T21:00:00Z"
+	for _, id := range []string{"mixed", "indexed-only"} {
+		exec(`INSERT INTO experiments (experiment_id,project,name,description,source,created_at,updated_at)
+				VALUES (?,'children',?,'experiment metadata','explicit',?,?)`, id, id, older, older)
+	}
+	for _, row := range []struct{ run, experiment, workspace, group, state, at, metric string }{
+		{"old-success", "mixed", "workspace-a", "old", "succeeded", older, "retired_loss"},
+		{"in-range-failure", "mixed", "workspace-a", "current", "failed", inRange, "live_loss"},
+		{"later-failure", "indexed-only", "workspace-a", "later", "failed", later, "future_loss"},
+		{"measured-failure", "indexed-only", "workspace-a", "current", "failed", measured, "live_loss"},
+		{"foreign-success", "mixed", "workspace-b", "foreign", "succeeded", inRange, "foreign_loss"},
+	} {
+		exec(`INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,started_at,completed_at,index_version)
+				VALUES (?,'children',?,?,?,?,?,?,?)`, row.run, row.experiment, row.group, row.state, row.at, row.at, row.at, SchemaVersion)
+		exec(`INSERT INTO tags(scope_type,scope_id,key,value) VALUES ('run',?,?,?),('run',?,'model',?)`,
+			row.run, exptelemetry.TauWorkspaceTag, row.workspace, row.run, row.group)
+		exec(`INSERT INTO metric_summaries (run_id,metric_name,count,finite_count,non_finite_count,latest_value,updated_at)
+				VALUES (?,?,1,1,0,0.2,?)`, row.run, row.metric, row.at)
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	exec(`INSERT INTO metric_measurements (run_id,wall_time_us,file_id) VALUES ('measured-failure',?,'measurement')`,
+		start.Add(30*time.Minute).UnixMicro())
+	opts := ExperimentSearchOptions{Project: "children", Workspace: "workspace-a", Start: start, End: start.Add(time.Hour)}
+	search := func(t *testing.T, opts ExperimentSearchOptions) ExperimentSearchResult {
+		t.Helper()
+		out, err := store.SearchExperiments(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	all := search(t, opts)
+	if len(all.Experiments) != 2 || all.Experiments[0].ExperimentID != "mixed" || all.Experiments[1].ExperimentID != "indexed-only" {
+		t.Errorf("eligible experiment order = %+v, want mixed before indexed-only", all.Experiments)
+	}
+	for _, row := range all.Experiments {
+		wantLatest := inRange
+		if row.ExperimentID == "indexed-only" {
+			wantLatest = measured
+		}
+		if row.RunCount != 1 || row.RunGroupCount != 1 || row.StateCounts["failed"] != 1 ||
+			row.LifecycleCounts["failed"] != 1 || row.LifecycleCounts["succeeded"] != 0 ||
+			row.LatestRunAt != wantLatest || !slices.Equal(row.MetricNames, []string{"live_loss"}) {
+			t.Errorf("%s summary includes ineligible children: %+v", row.ExperimentID, row)
+		}
+	}
+	for _, test := range []struct {
+		name string
+		set  func(*ExperimentSearchOptions)
+	}{
+		{"lifecycle", func(o *ExperimentSearchOptions) { o.Lifecycle = "succeeded" }},
+		{"old tag text", func(o *ExperimentSearchOptions) { o.Query = "old" }},
+		{"old metric text", func(o *ExperimentSearchOptions) { o.Query = "retired_loss" }},
+		{"old tag", func(o *ExperimentSearchOptions) { o.Tags = map[string]string{"model": "old"} }},
+		{"foreign tag", func(o *ExperimentSearchOptions) { o.Tags = map[string]string{"model": "foreign"} }},
+		{"old metric name", func(o *ExperimentSearchOptions) { o.MetricNames = []string{"retired_loss"} }},
+		{"old metric filter", func(o *ExperimentSearchOptions) {
+			o.MetricFilters = []MetricFilter{{MetricName: "retired_loss", Field: "latest", Op: "<", Value: 0.5}}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filtered := opts
+			test.set(&filtered)
+			if got := search(t, filtered); len(got.Experiments) != 0 {
+				t.Fatalf("ranged search matched an ineligible child: %+v", got.Experiments)
+			}
+		})
+	}
+	metadata := opts
+	metadata.Query = "experiment metadata"
+	if got := search(t, metadata); len(got.Experiments) != 2 {
+		t.Errorf("experiment metadata query lost eligible parents: %+v", got.Experiments)
+	}
+	pageOpts := opts
+	pageOpts.Lifecycle, pageOpts.Limit = "failed", 1
+	for i, want := range []string{"mixed", "indexed-only"} {
+		page := search(t, pageOpts)
+		if len(page.Experiments) != 1 || page.Experiments[0].ExperimentID != want || page.Truncated != (i == 0) {
+			t.Errorf("page %d = %+v, want %s and truncated=%v", i+1, page, want, i == 0)
+			break
+		}
+		item := page.Experiments[0]
+		pageOpts.CursorAt, pageOpts.CursorID = item.LatestRunAt, item.Project+"\x00"+item.ExperimentID
+	}
+	for _, since := range []string{"", inRange} {
+		legacy := ExperimentSearchOptions{Project: opts.Project, Workspace: opts.Workspace, Since: since, Lifecycle: "succeeded"}
+		got := search(t, legacy)
+		if len(got.Experiments) != 1 || got.Experiments[0].ExperimentID != "mixed" || got.Experiments[0].RunCount != 2 {
+			t.Errorf("legacy since=%q no longer summarizes all workspace children: %+v", since, got.Experiments)
+		}
+	}
+}
+
+func TestHistoricalExperimentLifecycleSearchScansPastNonmatchingBatch(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "pages"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const startAt, early, later = "2026-09-10T18:00:00Z", "2026-09-10T18:05:00Z", "2026-09-10T18:15:00Z"
+	if _, err := store.db.ExecContext(ctx, `
+			WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 1000)
+			INSERT INTO experiments (experiment_id,project,name,source,created_at,updated_at)
+			SELECT printf('exp-%04d',i),'pages','batch','explicit',?,? FROM n`, early, early); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+			INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,index_version)
+			SELECT experiment_id,'pages',experiment_id,'group',
+				CASE WHEN experiment_id='exp-0000' THEN 'succeeded' ELSE 'failed' END,
+				CASE WHEN experiment_id='exp-0000' THEN ? ELSE ? END, ?
+			FROM experiments WHERE project='pages'`, early, later, SchemaVersion); err != nil {
+		t.Fatal(err)
+	}
+	start, err := time.Parse(time.RFC3339, startAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.SearchExperiments(ctx, ExperimentSearchOptions{
+		Project: "pages", Start: start, End: start.Add(time.Hour), Limit: 1, Lifecycle: "succeeded",
+	})
+	if err != nil || len(result.Experiments) != 1 || result.Experiments[0].ExperimentID != "exp-0000" || result.Truncated {
+		t.Fatalf("lifecycle search missed the only success after the first candidate batch: %+v, %v", result, err)
+	}
+}
+
 func TestHistoricalExperimentMembershipUsesChildActivityNotExperimentWrites(t *testing.T) {
 	ctx := t.Context()
 	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "writes"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})

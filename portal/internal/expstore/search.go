@@ -305,7 +305,10 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		clauses = append(clauses, "r.project = ?")
 		args = append(args, opts.Project)
 	}
-	if opts.RunGroupID != "" {
+	if opts.ExactRunGroupID != nil {
+		clauses = append(clauses, "r.run_group_id = ?")
+		args = append(args, *opts.ExactRunGroupID)
+	} else if opts.RunGroupID != "" {
 		clauses = append(clauses, "r.run_group_id = ?")
 		args = append(args, opts.RunGroupID)
 	}

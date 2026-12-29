@@ -107,11 +107,12 @@ type SeriesOptions struct {
 	MaxRuns       int
 	MaxMetricRows int
 	MaxPoints     int
-	// ExactRun scopes the read to the Project/ExperimentID/RunID identity the
+	// ExactRun scopes the read to the Project/ExperimentID/RunID and group identity the
 	// caller already resolved under the authorized scope. Kusto reads then
 	// omit the relative discovery lookback; step filters and budgets apply.
-	ExactRun     bool
-	ExperimentID string
+	ExactRun        bool
+	ExperimentID    string
+	ExactRunGroupID *string
 }
 
 type Source interface {

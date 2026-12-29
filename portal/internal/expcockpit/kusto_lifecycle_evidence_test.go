@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Azure/taugrid/core/expkusto"
+	"github.com/Azure/taugrid/core/exptelemetry"
 	"github.com/Azure/taugrid/portal/internal/expstore"
 )
 
@@ -86,6 +88,158 @@ func evidenceFileSource(t *testing.T, rows []KustoMetricRow) KustoSource {
 
 func evidenceRunKey(run expstore.RunSearchRun) string {
 	return run.ExperimentID + "/" + run.RunID
+}
+
+func TestKustoCatalogHistoryUsesRetainedSuccessEvidence(t *testing.T) {
+	const oldAt, terminalAt, inRangeAt, outsideAt = "2026-09-16T17:55:00Z", "2026-09-16T18:05:00Z", "2026-09-16T18:04:00Z", "2026-09-16T20:05:00Z"
+	const tags = `{"tau.status.state":"succeeded","tau.success.min_step":"100"}`
+	start := time.Date(2026, 9, 16, 18, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	runAt := func(experiment, group, at string) KustoMetricRow {
+		row := evidenceMarker("workspace-a", "project-a", experiment, "shared", at, "succeeded")
+		row.RunGroupID, row.Tags = group, tags
+		row.CreatedTime, row.FirstActivityAt, row.LatestActivityAt, row.CompletionTime = at, at, at, at
+		row.FirstMetricAt, row.LatestMetricAt, row.State, row.HasLifecycle, row.HasMetrics = at, at, "succeeded", true, true
+		return row
+	}
+	good, low, otherGroup, outside := runAt("good", "trainer", terminalAt), runAt("low", "trainer", terminalAt), runAt("low", "nonmember", outsideAt), runAt("late", "trainer", outsideAt)
+	sample := func(run KustoMetricRow, name, at string, step int64, value float64) KustoMetricRow {
+		row := evidenceSample(run.WorkspaceID, run.Project, run.ExperimentID, run.RunID, at, value)
+		row.RunGroupID, row.MetricName, row.Step = run.RunGroupID, name, step
+		row.FirstActivityAt, row.LatestActivityAt, row.MaxStep, row.LatestStep = at, at, &step, &step
+		row.LatestValue = &value
+		return row
+	}
+	display := []KustoMetricRow{
+		sample(good, "loss", inRangeAt, 5, 0.4), sample(low, "loss", inRangeAt, 5, 0.4),
+		sample(outside, "loss", outsideAt, 100, 0.2),
+	}
+	olderSamples := []KustoMetricRow{
+		sample(good, "warmup", oldAt, 100, 0.2), sample(low, "warmup", oldAt, 99, 0.2),
+		sample(otherGroup, "warmup", oldAt, 100, 0.2),
+	}
+	foreignWorkspace, foreignProject := low, low
+	foreignWorkspace.WorkspaceID, foreignProject.Project = "workspace-b", "project-b"
+	olderSamples = append(olderSamples,
+		sample(foreignWorkspace, "warmup", oldAt, 100, 0.2), sample(foreignProject, "warmup", oldAt, 100, 0.2))
+	for _, transport := range []string{"typed", "file"} {
+		t.Run(transport, func(t *testing.T) {
+			rowsJSON := func(rows []KustoMetricRow) (string, error) {
+				raw, err := json.Marshal(rows)
+				return string(raw), err
+			}
+			var source KustoSource
+			var sawRetained bool
+			switch transport {
+			case "typed":
+				source = KustoSource{
+					WorkspaceID: "workspace-a", AllowedProjects: []string{"project-a"},
+					NativeQuery: func(_ context.Context, query string) (string, error) {
+						if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+							return rowsJSON([]KustoMetricRow{good, low, otherGroup, outside})
+						}
+						if !strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+							return "", fmt.Errorf("unexpected catalog query: %s", query)
+						}
+						if strings.Contains(query, "2026-09-16T18:00:00Z") {
+							return rowsJSON(display[:2])
+						}
+						sawRetained = true
+						for _, want := range []string{
+							"workspace_id == 'workspace-a'",
+							"(['project'] == 'project-a' and experiment_id == 'good' and run_id == 'shared' and run_group_id == 'trainer')",
+							"(['project'] == 'project-a' and experiment_id == 'low' and run_id == 'shared' and run_group_id == 'trainer')",
+						} {
+							if !strings.Contains(query, want) {
+								t.Errorf("retained query omitted %q: %s", want, query)
+							}
+						}
+						for _, unwanted := range []string{"ago(", "latest_activity_at >", "metric_name in", "'late'", "'nonmember'", "'workspace-b'", "'project-b'"} {
+							if strings.Contains(query, unwanted) {
+								t.Errorf("retained query contains %q: %s", unwanted, query)
+							}
+						}
+						return rowsJSON(append(slices.Clone(display[:2]), olderSamples[:3]...))
+					},
+				}
+			case "file":
+				rows := append([]KustoMetricRow{good, low, otherGroup, outside}, display...)
+				rows = append(rows, olderSamples...)
+				source = evidenceFileSource(t, rows)
+			}
+
+			opts := expstore.RunSearchOptions{
+				Workspace: "workspace-a", Project: "project-a", Start: start, End: end, Lifecycle: "succeeded",
+			}
+			runs, err := source.SearchCatalogRuns(t.Context(), opts)
+			if err != nil || len(runs.Runs) != 1 || runs.Runs[0].ExperimentID != "good" {
+				t.Errorf("succeeded runs = %+v, %v; want only good/trainer", runs.Runs, err)
+			} else if m := runs.Runs[0].Metrics; len(m) != 1 || m[0].MetricName != "loss" || m[0].LatestValue != 0.4 {
+				t.Errorf("retained success evidence changed displayed metrics: %+v", m)
+			}
+			experimentOpts := expstore.ExperimentSearchOptions{
+				Workspace: opts.Workspace, Project: opts.Project, Start: start, End: end, Lifecycle: opts.Lifecycle,
+			}
+			experiments, err := source.SearchCatalogExperiments(t.Context(), experimentOpts)
+			if err != nil || len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "good" ||
+				experiments.Experiments[0].LifecycleCounts["succeeded"] != 1 {
+				t.Errorf("succeeded experiments = %+v, %v; want only good", experiments.Experiments, err)
+			}
+			filter := expstore.MetricFilter{MetricName: "warmup", Field: "latest", Op: "<", Value: 0.5}
+			opts.MetricFilters, experimentOpts.MetricFilters = []expstore.MetricFilter{filter}, []expstore.MetricFilter{filter}
+			if runs, err := source.SearchCatalogRuns(t.Context(), opts); err != nil || len(runs.Runs) != 0 {
+				t.Errorf("out-of-range warmup satisfied explicit run filter: %+v, %v", runs.Runs, err)
+			}
+			if experiments, err := source.SearchCatalogExperiments(t.Context(), experimentOpts); err != nil || len(experiments.Experiments) != 0 {
+				t.Errorf("out-of-range warmup satisfied explicit experiment filter: %+v, %v", experiments.Experiments, err)
+			}
+			if transport == "typed" && !sawRetained {
+				t.Error("typed transport never queried retained summaries")
+			}
+		})
+	}
+}
+
+func TestKustoCatalogRetainedEvidenceDoesNotFallBack(t *testing.T) {
+	transportErr := errors.New("retained series unavailable")
+	for _, test := range []struct {
+		name        string
+		experiment  string
+		wantQueries int
+		wantError   error
+	}{
+		{"incomplete identity", "", 1, nil},
+		{"retained transport error", "experiment-a", 3, transportErr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			queries := 0
+			source := KustoSource{
+				WorkspaceID: "workspace-a",
+				NativeQuery: func(_ context.Context, query string) (string, error) {
+					queries++
+					if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+						return fmt.Sprintf(`[{
+							"workspace_id":"workspace-a","project":"project-a","experiment_id":%q,"run_id":"run-a",
+							"state":"succeeded","latest_activity_at":"2026-09-16T10:05:00Z",
+							"tags":"{\"tau.success.min_step\":\"100\"}"
+						}]`, test.experiment), nil
+					}
+					if strings.Contains(query, "2026-09-16T10:00:00Z") {
+						return "[]", nil
+					}
+					return "", transportErr
+				},
+			}
+			_, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{
+				Project: "project-a", Start: evidenceStart, End: evidenceEnd, Lifecycle: "succeeded",
+			})
+			if err == nil || queries != test.wantQueries ||
+				(test.wantError != nil && !errors.Is(err, test.wantError)) ||
+				(test.wantError == nil && !strings.Contains(err.Error(), "complete project, experiment, and run identity")) {
+				t.Fatalf("got %d queries and error %v, want %d queries and %v (or incomplete identity)", queries, err, test.wantQueries, test.wantError)
+			}
+		})
+	}
 }
 
 func TestKustoRangedSearchClassifiesWithRetainedLifecycleEvidence(t *testing.T) {
@@ -199,13 +353,203 @@ func TestKustoRangedSearchEvidenceDoesNotChangeMembershipOrPages(t *testing.T) {
 	}
 }
 
+func TestKustoRangedSearchCoalescesWorkspaceRepresentations(t *testing.T) {
+	const workspace, project, experiment = "workspace-a", "project-a", "experiment-a"
+	const legacyTag = `{"tau_workspace":"workspace-a"}`
+	for _, statusWorkspace := range []struct{ name, field, tags string }{
+		{"explicit status", workspace, `{"tau.status.state":"succeeded"}`},
+		{"tag-only status", "", `{"tau_workspace":"workspace-a","tau.status.state":"succeeded"}`},
+	} {
+		t.Run(statusWorkspace.name, func(t *testing.T) {
+			first := evidenceSample(workspace, project, experiment, "shared", "2026-09-16T10:30:00Z", 0.5)
+			second := evidenceSample("", project, experiment, "shared", "2026-09-16T10:35:00Z", 0.7)
+			second.Step, second.Tags = first.Step+1, legacyTag
+			older := evidenceSample(workspace, project, experiment, "older", "2026-09-16T10:05:00Z", 0.3)
+			status := evidenceMarker(statusWorkspace.field, project, experiment, "shared", "2026-09-16T11:05:00Z", "succeeded")
+			status.Tags = statusWorkspace.tags
+			foreign := evidenceSample("workspace-b", project, experiment, "shared", "2026-09-16T10:45:00Z", 9)
+			foreign.Step, foreign.Tags = second.Step+1, legacyTag
+			foreignStatus := evidenceMarker("workspace-b", project, experiment, "shared", "2026-09-16T11:10:00Z", "failed")
+			foreignStatus.Tags = `{"tau_workspace":"workspace-a","tau.status.state":"failed"}`
+			source := evidenceFileSource(t, []KustoMetricRow{first, second, older, status, foreign, foreignStatus})
+			opts := expstore.RunSearchOptions{
+				Workspace: workspace, Project: project, ExactExperimentID: experiment,
+				Start: evidenceStart, End: evidenceEnd, Limit: 1,
+			}
+
+			page, err := source.SearchCatalogRuns(t.Context(), opts)
+			if err != nil || len(page.Runs) != 1 {
+				t.Fatalf("first page: %+v, %v", page, err)
+			}
+			run := page.Runs[0]
+			if page.Total != 2 || !page.Truncated || run.RunID != "shared" || run.LifecycleState != "succeeded" ||
+				run.CompletedAt != status.WallTime || len(run.Metrics) != 1 ||
+				run.Metrics[0].Count != 2 || run.Metrics[0].LatestValue != 0.7 {
+				t.Errorf("workspace representations split the run or lost scoped evidence: %+v", page)
+			}
+			opts.CursorAt, opts.CursorID, opts.CursorRunGroupID = run.CreatedAt, run.Project+"\x00"+run.RunID, &run.RunGroupID
+			next, err := source.SearchCatalogRuns(t.Context(), opts)
+			if err != nil || len(next.Runs) != 1 || next.Runs[0].RunID != "older" || next.Truncated {
+				t.Errorf("cursor did not advance to the distinct older run: %+v, %v", next, err)
+			}
+			experiments, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{
+				Workspace: workspace, Project: project, Start: evidenceStart, End: evidenceEnd,
+			})
+			if err != nil || len(experiments.Experiments) != 1 {
+				t.Fatalf("experiment search: %+v, %v", experiments, err)
+			}
+			got := experiments.Experiments[0]
+			if got.RunCount != 2 || got.LifecycleCounts["succeeded"] != 1 || got.LifecycleCounts["failed"] != 0 {
+				t.Errorf("workspace representations split experiment children or included foreign status: %+v", got)
+			}
+		})
+	}
+}
+
+func TestKustoRangedSearchIsolatesSameRunIDAcrossGroups(t *testing.T) {
+	first := evidenceSample("workspace-a", "project-a", "experiment-a", "shared", "2026-09-16T10:30:00Z", 0.5)
+	second := evidenceSample("workspace-a", "project-a", "experiment-a", "shared", "2026-09-16T10:40:00Z", 0.7)
+	second.RunGroupID = "group-b"
+	marker := evidenceMarker("workspace-a", "project-a", "experiment-a", "shared", "2026-09-16T11:05:00Z", "succeeded")
+	marker.RunGroupID = second.RunGroupID
+	for _, withMarker := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retained=%v", withMarker), func(t *testing.T) {
+			rows := []KustoMetricRow{first, second}
+			if withMarker {
+				rows = append(rows, marker)
+			}
+			source := evidenceFileSource(t, rows)
+			opts := expstore.RunSearchOptions{Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, RunGroupID: first.RunGroupID}
+			runs, err := source.SearchRuns(t.Context(), opts)
+			if err != nil || len(runs.Runs) != 1 {
+				t.Fatalf("group A search = %+v, %v", runs, err)
+			}
+			if run := runs.Runs[0]; run.Successful || len(run.Metrics) != 1 || run.Metrics[0].LatestValue != 0.5 {
+				t.Errorf("group A inherited group B's evidence or metric: %+v", run)
+			}
+			experiments, err := source.SearchExperiments(t.Context(), expstore.ExperimentSearchOptions{
+				Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd,
+				MetricFilters: []expstore.MetricFilter{{MetricName: "loss", Field: "latest", Op: "<", Value: 0.6}},
+			})
+			if err != nil || len(experiments.Experiments) != 1 {
+				t.Fatalf("group A's metric should match experiment search: %+v, %v", experiments, err)
+			}
+			wantSucceeded := 0
+			if withMarker {
+				wantSucceeded = 1
+			}
+			if got := experiments.Experiments[0]; got.RunCount != 2 || got.LifecycleCounts["succeeded"] != wantSucceeded {
+				t.Errorf("experiment merged separate runs: %+v", got)
+			}
+		})
+	}
+}
+
+func TestKustoRangedSearchKeepsPreStartTerminalEvidence(t *testing.T) {
+	marker := evidenceMarker("workspace-a", "project-a", "experiment-a", "run-a", "2026-09-16T09:59:00Z", "succeeded")
+	marker.Tags = `{"tau.status.state":"succeeded","tau.status.artifact_uri":"az://results/run-a"}`
+	earlier := evidenceMarker("workspace-a", "project-a", "experiment-a", "run-a", "2026-09-16T10:58:00+01:00", "failed")
+	sample := evidenceSample("workspace-a", "project-a", "experiment-a", "run-a", "2026-09-16T10:01:00Z", 0.5)
+	source := evidenceFileSource(t, []KustoMetricRow{marker, earlier, sample})
+	runs, err := source.SearchRuns(t.Context(), expstore.RunSearchOptions{
+		Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, Lifecycle: "succeeded",
+	})
+	if err != nil || len(runs.Runs) != 1 {
+		t.Fatalf("in-range sample lost pre-start terminal state: %+v, %v", runs, err)
+	}
+	if run := runs.Runs[0]; run.ResultURI != "az://results/run-a" || run.CompletedAt != marker.WallTime ||
+		run.CreatedAt != sample.WallTime || len(run.Metrics) != 1 || run.Metrics[0].LatestValue != 0.5 {
+		t.Errorf("retained terminal state lost result metadata or changed in-range data: %+v", run)
+	}
+	experiments, err := source.SearchExperiments(t.Context(), expstore.ExperimentSearchOptions{
+		Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, Lifecycle: "succeeded",
+	})
+	if err != nil || len(experiments.Experiments) != 1 || experiments.Experiments[0].LifecycleCounts["succeeded"] != 1 {
+		t.Errorf("experiment lost pre-start terminal state: %+v, %v", experiments, err)
+	}
+}
+
+func TestKustoRangedSearchUsesResultFromSelectedStatus(t *testing.T) {
+	old := evidenceMarker("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T10:20:00Z", "failed")
+	old.Tags = `{"tau.status.state":"failed","tau.status.artifact_uri":"az://fixture/old"}`
+	for _, tc := range []struct {
+		name, tags, uri, state string
+	}{
+		{"artifact", `{"tau.status.state":"succeeded","tau.status.artifact_uri":"az://fixture/new"}`, "az://fixture/new", "succeeded"},
+		{"checkpoint", `{"tau.status.state":"succeeded","tau.status.checkpoint_uri":"az://fixture/checkpoint"}`, "az://fixture/checkpoint", "succeeded"},
+		{"no URI", `{"tau.status.state":"succeeded"}`, "", "succeeded"},
+		{"restart", `{"tau.status.state":"running"}`, "", "stale"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := "succeeded"
+			if tc.name == "restart" {
+				status = "running"
+			}
+			latest := evidenceMarker("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T11:05:00Z", status)
+			latest.Tags = tc.tags
+			source := evidenceFileSource(t, []KustoMetricRow{old, evidenceSample("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T10:30:00Z", 0.5), latest})
+			for _, opts := range []expstore.RunSearchOptions{
+				{Workspace: "workspace-a"},
+				{Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd},
+			} {
+				result, err := source.SearchRuns(t.Context(), opts)
+				if err != nil || len(result.Runs) != 1 {
+					t.Fatalf("expected one run: %+v, %v", result, err)
+				}
+				got := result.Runs[0]
+				if got.LifecycleState != tc.state || got.ResultURI != tc.uri ||
+					got.Tags[expkusto.RunStatusArtifactURITag] == "az://fixture/old" ||
+					(tc.state == "succeeded" && got.CompletedAt != latest.WallTime) {
+					t.Errorf("ranged=%v: state=%s result=%s completed=%s tags=%v",
+						!opts.Start.IsZero(), got.LifecycleState, got.ResultURI, got.CompletedAt, got.Tags)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkKustoRangedEvidenceSearch(b *testing.B) {
+	for _, tc := range []struct {
+		name                string
+		runs, unrelatedRows int
+	}{
+		{"small", 20, 0},
+		{"fanout", 500, 0},
+		{"unrelated", 20, 20000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var rows []KustoMetricRow
+			for i := range tc.runs {
+				id := fmt.Sprint(i)
+				rows = append(rows, evidenceSample("workspace-a", "project-a", "experiment-a", id, "2026-09-16T10:30:00Z", 0.5))
+				for j := range 12 {
+					at := evidenceEnd.Add(time.Duration(j) * time.Minute).Format(time.RFC3339)
+					rows = append(rows, evidenceMarker("workspace-a", "project-a", "experiment-a", id, at, "succeeded"))
+				}
+			}
+			for i := range tc.unrelatedRows {
+				rows = append(rows, evidenceSample("workspace-a", "project-a", "experiment-a", fmt.Sprint(i+tc.runs), "2026-09-16T09:30:00Z", 0.5))
+			}
+			source := KustoSource{Metrics: rows, WorkspaceID: "workspace-a", Now: func() time.Time { return evidenceNow }}
+			opts := expstore.RunSearchOptions{Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, Limit: 20}
+			b.ReportAllocs()
+			for b.Loop() {
+				result, err := source.SearchRuns(b.Context(), opts)
+				if err != nil || result.Total != tc.runs {
+					b.Fatalf("search total=%d: %v", result.Total, err)
+				}
+			}
+		})
+	}
+}
+
 func TestKustoLegacyRemoteRangedSearchFetchesRetainedEvidenceInOneQuery(t *testing.T) {
 	ctx := context.Background()
 	// The transport returns what ADX returns for the generated query: in-range
 	// page rows plus flagged retained evidence for those identities only.
 	response := []map[string]any{
 		{"workspace_id": "workspace-a", "project": "project-a", "experiment_id": "experiment-a", "run_group_id": "group", "run_id": "finished", "metric_name": "loss", "step": 1, "wall_time": "2026-09-16T10:30:00Z", "value": 0.5},
-		{"workspace_id": "workspace-a", "project": "project-a", "experiment_id": "experiment-a", "run_group_id": "group", "run_id": "finished", "metric_name": expkusto.RunStatusMetricName, "wall_time": "2026-09-16T11:05:00Z", "value": 1, "tags": `{"tau.status.state":"succeeded"}`, "lifecycle_evidence": true},
+		{"workspace_id": "workspace-a", "project": "project-a", "experiment_id": "experiment-a", "run_group_id": "group", "run_id": "finished", "metric_name": expkusto.RunStatusMetricName, "wall_time": "2026-09-16T09:59:00Z", "value": 1, "tags": `{"tau.status.state":"succeeded"}`, "lifecycle_evidence": true},
 		{"workspace_id": "workspace-a", "project": "project-a", "experiment_id": "experiment-a", "run_group_id": "group", "run_id": "finished", "metric_name": "loss", "wall_time": "2026-09-16T11:04:00Z", "lifecycle_evidence": true},
 	}
 	raw, err := json.Marshal(response)
@@ -245,8 +589,9 @@ func TestKustoLegacyRemoteRangedSearchFetchesRetainedEvidenceInOneQuery(t *testi
 				"let page_run_ids = page_runs | distinct run_id;",
 				"in (page_run_ids)",
 				"join kind=leftsemi (page_runs) on workspace_id, project_id, experiment_id, run_group_id, run_id",
-				"metric_name == 'tau/run_status' or (wall_time >= todatetime('2026-09-16T11:00:00Z')",
-				"summarize arg_max(wall_time, *) by workspace_id, project_id, experiment_id, run_group_id, run_id",
+				"let retained_status =",
+				"let retained_activity =",
+				"summarize arg_max(wall_time, metric_name, value, tags) by workspace_id, project_id, experiment_id, run_group_id, run_id",
 				"summarize arg_max(wall_time, metric_name) by workspace_id, project_id, experiment_id, run_group_id, run_id",
 				"extend lifecycle_evidence=true",
 				"workspace_id == 'workspace-a'",
@@ -290,8 +635,7 @@ func TestKustoRangedSearchEvidenceWindowAndResultURI(t *testing.T) {
 	source := evidenceFileSource(t, []KustoMetricRow{
 		evidenceSample("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T10:30:00Z", 0.5),
 		marker,
-		// Evidence before the range start is outside the window both paths read;
-		// the later retained marker decides the outcome and supplies the URI.
+		// Evidence before the range is also read, but the latest marker wins.
 		evidenceMarker("workspace-a", "project-a", "experiment-a", "finished", "2026-09-16T09:00:00Z", "failed"),
 	})
 	runs, err := source.SearchRuns(ctx, expstore.RunSearchOptions{Workspace: "workspace-a", Start: evidenceStart, End: evidenceEnd, Limit: 10})
@@ -312,17 +656,21 @@ func TestKustoLegacyRangedEvidenceIsBoundedAndHonorsMetricNames(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pruned := "| where exported_at >= todatetime('2026-09-16T10:00:00Z')\n| where run_id in (page_run_ids)"
+		pruned := "| where todatetime(wall_time) >= todatetime('2026-09-16T11:00:00Z')"
 		if ingestion == "remote-write" {
-			pruned = "| where Timestamp >= todatetime('2026-09-16T10:00:00Z')\n| where tostring(Labels.run_id) in (page_run_ids)"
+			pruned = "| where Timestamp >= todatetime('2026-09-16T11:00:00Z')"
+		}
+		_, evidence, _ := strings.Cut(query, "let retained_status =")
+		status, activity, _ := strings.Cut(evidence, "let retained_activity =")
+		if !strings.Contains(status, "== 'tau/run_status'") || strings.Contains(status, ">= todatetime(") {
+			t.Fatalf("%s status is not selected independently of the range: %s", ingestion, status)
 		}
 		for _, want := range []string{
 			pruned,
-			"| where isnotnull(wall_time) and wall_time >= todatetime('2026-09-16T10:00:00Z')",
-			"metric_name in ('loss', 'tau/run_status'))",
+			"metric_name in ('loss', 'tau/run_status')",
 		} {
-			if !strings.Contains(query, want) {
-				t.Fatalf("%s retained evidence missing %q:\n%s", ingestion, want, query)
+			if !strings.Contains(activity, want) {
+				t.Fatalf("%s freshness evidence missing %q:\n%s", ingestion, want, activity)
 			}
 		}
 	}

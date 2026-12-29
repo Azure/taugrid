@@ -178,23 +178,38 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 			metricBackfill.Warnings = append(metricBackfill.Warnings, measurementIndexWarning)
 		}
 	}
-	experiments, err := s.experimentCandidates(ctx, opts)
-	if err != nil {
-		return ExperimentSearchResult{}, err
+	batchSize := opts.Limit + 1
+	if opts.Lifecycle != "" {
+		batchSize = 1000
 	}
-	summaries := make([]ExperimentSummary, 0, len(experiments))
-	for _, experiment := range experiments {
-		summary, err := s.experimentSummary(ctx, experiment, opts)
+	summaries := make([]ExperimentSummary, 0, opts.Limit+1)
+	for {
+		experiments, err := s.experimentCandidates(ctx, opts, batchSize)
 		if err != nil {
 			return ExperimentSearchResult{}, err
 		}
-		if opts.Lifecycle != "" && summary.LifecycleCounts[opts.Lifecycle] == 0 {
-			continue
+		for _, experiment := range experiments {
+			summary, err := s.experimentSummary(ctx, experiment, opts)
+			if err != nil {
+				return ExperimentSearchResult{}, err
+			}
+			if opts.Lifecycle != "" && summary.LifecycleCounts[opts.Lifecycle] == 0 {
+				continue
+			}
+			summaries = append(summaries, summary)
+			if len(summaries) > opts.Limit {
+				break
+			}
 		}
-		summaries = append(summaries, summary)
-		if len(summaries) > opts.Limit {
+		if len(summaries) > opts.Limit || len(experiments) < batchSize || opts.Start.IsZero() || opts.Lifecycle == "" {
 			break
 		}
+		last := experiments[len(experiments)-1]
+		opts.CursorAt = last.latestRunAt
+		if opts.CursorAt == "" {
+			opts.CursorAt = last.UpdatedAt
+		}
+		opts.CursorID = last.Project + "\x00" + last.ExperimentID
 	}
 	truncated := len(summaries) > opts.Limit
 	if truncated {
@@ -214,26 +229,43 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 	}, nil
 }
 
-func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchOptions) ([]ExperimentRecord, error) {
-	with := `WITH workspace_run_experiments AS (
-  SELECT re.experiment_id, re.run_id
-  FROM runs re
-  WHERE re.experiment_id != '' AND (? = '' OR EXISTS (
+type experimentCandidate struct {
+	ExperimentRecord
+	latestRunAt string
+}
+
+func experimentRunEligibility(opts ExperimentSearchOptions) (string, []any) {
+	predicate := `(? = '' OR EXISTS (
     SELECT 1 FROM tags workspace_tag
     WHERE workspace_tag.scope_type = 'run'
-      AND workspace_tag.scope_id = re.run_id
+      AND workspace_tag.scope_id = r.run_id
       AND workspace_tag.key = ?
       AND workspace_tag.value = ?
   ) OR NOT EXISTS (
     SELECT 1 FROM tags workspace_tag
     WHERE workspace_tag.scope_type = 'run'
-      AND workspace_tag.scope_id = re.run_id
+      AND workspace_tag.scope_id = r.run_id
       AND workspace_tag.key = ?
-  ))
+  ))`
+	args := []any{opts.Workspace, exptelemetry.TauWorkspaceTag, opts.Workspace, exptelemetry.TauWorkspaceTag}
+	if !opts.Start.IsZero() {
+		rangePredicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
+		predicate += " AND " + rangePredicate
+		args = append(args, rangeArgs...)
+	}
+	return predicate, args
+}
+
+func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchOptions, limit int) ([]experimentCandidate, error) {
+	predicate, args := experimentRunEligibility(opts)
+	with := `WITH eligible_runs AS (
+  SELECT r.experiment_id, r.run_id, r.started_at, r.completed_at, r.created_at
+  FROM runs r
+  WHERE r.experiment_id != '' AND ` + predicate + `
 )
 `
-	clauses := []string{"(? = '' OR EXISTS (SELECT 1 FROM workspace_run_experiments scoped_re WHERE scoped_re.experiment_id = e.experiment_id))"}
-	args := []any{opts.Workspace, exptelemetry.TauWorkspaceTag, opts.Workspace, exptelemetry.TauWorkspaceTag, opts.Workspace}
+	clauses := []string{"(? = '' OR EXISTS (SELECT 1 FROM eligible_runs scoped_re WHERE scoped_re.experiment_id = e.experiment_id))"}
+	args = append(args, opts.Workspace)
 	if opts.Project != "" {
 		clauses = append(clauses, "e.project = ?")
 		args = append(args, opts.Project)
@@ -241,11 +273,11 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 	if opts.Query != "" {
 		like := "%" + strings.ToLower(opts.Query) + "%"
 		clauses = append(clauses, `(lower(e.experiment_id) LIKE ? OR lower(e.name) LIKE ? OR lower(coalesce(e.description, '')) LIKE ? OR lower(e.project) LIKE ? OR EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
+  SELECT 1 FROM eligible_runs re
   JOIN tags t ON t.scope_type = 'run' AND t.scope_id = re.run_id
   WHERE re.experiment_id = e.experiment_id AND (lower(t.key) LIKE ? OR lower(t.value) LIKE ?)
 ) OR EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
+  SELECT 1 FROM eligible_runs re
   JOIN metric_summaries ms ON ms.run_id = re.run_id
   WHERE re.experiment_id = e.experiment_id AND lower(ms.metric_name) LIKE ?
 ))`)
@@ -253,7 +285,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 	}
 	for _, key := range sortedKeys(opts.Tags) {
 		clauses = append(clauses, `EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
+  SELECT 1 FROM eligible_runs re
   JOIN tags t ON t.scope_type = 'run' AND t.scope_id = re.run_id
   WHERE re.experiment_id = e.experiment_id AND t.key = ? AND t.value = ?
 )`)
@@ -265,7 +297,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 			continue
 		}
 		clauses = append(clauses, `EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
+  SELECT 1 FROM eligible_runs re
   JOIN metric_summaries ms ON ms.run_id = re.run_id
   WHERE re.experiment_id = e.experiment_id AND ms.metric_name = ?
 )`)
@@ -280,7 +312,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 			return nil, fmt.Errorf("metric filter metric name is required")
 		}
 		clauses = append(clauses, fmt.Sprintf(`EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
+  SELECT 1 FROM eligible_runs re
   JOIN metric_summaries ms ON ms.run_id = re.run_id
   WHERE re.experiment_id = e.experiment_id AND ms.metric_name = ? AND %s %s ?
 )`, column, sqliteMetricOperator(filter.Op)))
@@ -292,9 +324,8 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 			return nil, err
 		}
 		clauses = append(clauses, `(e.updated_at >= ? OR EXISTS (
-  SELECT 1 FROM workspace_run_experiments re
-  JOIN runs r ON r.run_id = re.run_id
-  WHERE re.experiment_id = e.experiment_id AND coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) >= ?
+  SELECT 1 FROM eligible_runs r
+  WHERE r.experiment_id = e.experiment_id AND coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) >= ?
 ))`)
 		args = append(args, since, since)
 	} else if !opts.Start.IsZero() {
@@ -303,61 +334,63 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 		// child-run predicate. Creation time only qualifies an experiment that
 		// has no runs in any workspace; a run in another workspace neither
 		// matches here nor makes the experiment look empty.
-		predicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
 		clauses = append(clauses, "((NOT EXISTS (SELECT 1 FROM runs any_run WHERE any_run.experiment_id = e.experiment_id) AND "+
 			timeRangePredicate("e.created_at")+") OR EXISTS ("+
-			"SELECT 1 FROM workspace_run_experiments re JOIN runs r ON r.run_id = re.run_id "+
-			"WHERE re.experiment_id = e.experiment_id AND "+predicate+"))")
+			"SELECT 1 FROM eligible_runs r WHERE r.experiment_id = e.experiment_id))")
 		args = append(args, timeRangeArgs(opts.Start, opts.End)...)
-		args = append(args, rangeArgs...)
 	}
 	where := ""
 	if len(clauses) > 0 {
 		where = "WHERE " + strings.Join(clauses, " AND ")
 	}
-	limit := opts.Limit + 1
-	if opts.Lifecycle != "" {
-		limit = 1000
-	}
+	const cursorAt = "coalesce(latest_run_at, e.updated_at) COLLATE tau_rfc3339_nano"
 	having := ""
 	if opts.CursorAt != "" || opts.CursorID != "" {
 		project, experimentID, err := searchCursorParts(opts.CursorAt, opts.CursorID)
 		if err != nil {
 			return nil, err
 		}
-		cursorAt := "coalesce(max(coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) COLLATE tau_rfc3339_nano), e.updated_at) COLLATE tau_rfc3339_nano"
 		having = fmt.Sprintf(`
 HAVING %s < ? COLLATE tau_rfc3339_nano OR (%s = ? COLLATE tau_rfc3339_nano AND (e.project > ? OR (e.project = ? AND e.experiment_id > ?)))`,
 			cursorAt, cursorAt)
 		args = append(args, opts.CursorAt, opts.CursorAt, project, project, experimentID)
 	}
 	rows, err := s.db.QueryContext(ctx, with+`
-SELECT e.experiment_id, e.project, e.name, coalesce(e.description, ''), e.source, e.created_at, e.updated_at
+SELECT e.experiment_id, e.project, e.name, coalesce(e.description, ''), e.source, e.created_at, e.updated_at,
+       max(coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) COLLATE tau_rfc3339_nano) AS latest_run_at
 FROM experiments e
-LEFT JOIN workspace_run_experiments re ON re.experiment_id = e.experiment_id
-LEFT JOIN runs r ON r.run_id = re.run_id
+LEFT JOIN eligible_runs r ON r.experiment_id = e.experiment_id
 `+where+`
 GROUP BY e.experiment_id, e.project, e.name, e.description, e.source, e.created_at, e.updated_at
 `+having+`
-ORDER BY coalesce(max(coalesce(nullif(r.started_at, ''), nullif(r.completed_at, ''), r.created_at) COLLATE tau_rfc3339_nano), e.updated_at) COLLATE tau_rfc3339_nano DESC, e.project ASC, e.experiment_id ASC
+ORDER BY `+cursorAt+` DESC, e.project ASC, e.experiment_id ASC
 LIMIT `+strconv.Itoa(limit), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []ExperimentRecord{}
+	out := []experimentCandidate{}
 	for rows.Next() {
-		var exp ExperimentRecord
-		if err := rows.Scan(&exp.ExperimentID, &exp.Project, &exp.Name, &exp.Description, &exp.Source, &exp.CreatedAt, &exp.UpdatedAt); err != nil {
+		var exp experimentCandidate
+		var latest sql.NullString
+		if err := rows.Scan(&exp.ExperimentID, &exp.Project, &exp.Name, &exp.Description, &exp.Source, &exp.CreatedAt, &exp.UpdatedAt, &latest); err != nil {
 			return nil, err
 		}
+		exp.latestRunAt = latest.String
 		out = append(out, exp)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) experimentSummary(ctx context.Context, experiment ExperimentRecord, opts ExperimentSearchOptions) (ExperimentSummary, error) {
-	runs, err := s.runRecordsWhere(ctx, "WHERE r.experiment_id = ?", []any{experiment.ExperimentID}, 0)
+func (s *Store) experimentSummary(ctx context.Context, experiment experimentCandidate, opts ExperimentSearchOptions) (ExperimentSummary, error) {
+	where, args := "WHERE r.experiment_id = ?", []any{experiment.ExperimentID}
+	ranged := !opts.Start.IsZero()
+	if ranged {
+		predicate, eligibilityArgs := experimentRunEligibility(opts)
+		where += " AND " + predicate
+		args = append(args, eligibilityArgs...)
+	}
+	runs, err := s.runRecordsWhere(ctx, where, args, 0)
 	if err != nil {
 		return ExperimentSummary{}, err
 	}
@@ -366,7 +399,7 @@ func (s *Store) experimentSummary(ctx context.Context, experiment ExperimentReco
 	if err != nil {
 		return ExperimentSummary{}, err
 	}
-	if opts.Workspace != "" {
+	if !ranged && opts.Workspace != "" {
 		scoped := runs[:0]
 		for _, run := range runs {
 			if runWorkspace := tags[run.RunID][exptelemetry.TauWorkspaceTag]; runWorkspace == opts.Workspace || runWorkspace == "" {
@@ -385,11 +418,16 @@ func (s *Store) experimentSummary(ctx context.Context, experiment ExperimentReco
 	metricNames := map[string]bool{}
 	groupIDs := map[string]bool{}
 	latestRunAt := ""
+	if ranged {
+		latestRunAt = experiment.latestRunAt
+	}
 	for _, run := range runs {
 		stateCounts[normalizeRunState(run.State)]++
 		groupIDs[run.RunGroupID] = true
-		if candidate := latestRunTimestamp(run); timestampAfter(candidate, latestRunAt) {
-			latestRunAt = candidate
+		if !ranged {
+			if candidate := latestRunTimestamp(run); timestampAfter(candidate, latestRunAt) {
+				latestRunAt = candidate
+			}
 		}
 		for _, summary := range metricSummaries[run.RunID] {
 			metricNames[summary.MetricName] = true
@@ -401,7 +439,7 @@ func (s *Store) experimentSummary(ctx context.Context, experiment ExperimentReco
 		lifecycleCounts[classification.LifecycleState]++
 	}
 	return ExperimentSummary{
-		ExperimentRecord: experiment,
+		ExperimentRecord: experiment.ExperimentRecord,
 		RunCount:         len(runs),
 		RunGroupCount:    len(groupIDs),
 		StateCounts:      stateCounts,

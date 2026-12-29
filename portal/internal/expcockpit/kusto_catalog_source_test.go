@@ -471,7 +471,7 @@ func TestKustoCatalogRunIdentityIncludesExperiment(t *testing.T) {
 		{Project: "project-a", ExperimentID: "experiment-a", RunID: "shared", MetricName: "loss-a", LatestValue: catalogFloat64Pointer(1)},
 		{Project: "project-a", ExperimentID: "experiment-b", RunID: "shared", MetricName: "loss-b", LatestValue: catalogFloat64Pointer(2)},
 	}
-	runs := catalogRunSearchRuns(runRows, metricRows, expstore.RunSearchOptions{})
+	runs := catalogRunSearchRuns(runRows, catalogMetricRows{listed: metricRows}, expstore.RunSearchOptions{})
 	if len(runs) != 2 {
 		t.Fatalf("same project/run ID across experiments was collapsed: %+v", runs)
 	}
@@ -501,13 +501,62 @@ func TestKustoCatalogMetricEnrichmentScopesExactRunIdentities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identityFilter := "| where (['project'] == 'project-a' and experiment_id == 'older-experiment' and run_id == 'shared-run')"
+	identityFilter := "| where (['project'] == 'project-a' and experiment_id == 'older-experiment' and run_id == 'shared-run' and run_group_id == '')"
 	if !strings.Contains(metricQuery, identityFilter) ||
 		strings.Index(metricQuery, identityFilter) > strings.Index(metricQuery, "| top 1001 by latest_activity_at desc") {
 		t.Fatalf("metric enrichment was not identity-scoped before its cutoff:\n%s", metricQuery)
 	}
 	if len(result.Runs) != 1 || len(result.Runs[0].Metrics) != 1 {
 		t.Fatalf("exact older run lost metric enrichment: %+v", result.Runs)
+	}
+}
+
+func TestKustoCatalogGroupsKeepTheirOwnMetricsAndCursor(t *testing.T) {
+	const at = "2026-09-01T10:00:00Z"
+	a := `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"shared","created_time":"` + at + `","state":"succeeded","has_metrics":true}`
+	b := strings.ReplaceAll(a, "group-a", "group-b")
+	metricA := `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"shared","metric_name":"loss","latest_value":0.5}`
+	metricB := strings.NewReplacer("group-a", "group-b", "0.5", "0.7").Replace(metricA)
+	var queries []string
+	source := KustoSource{
+		WorkspaceID: "workspace-a", AllowedProjects: []string{"project-a"},
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			queries = append(queries, query)
+			if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+				if strings.Contains(query, "strcmp(run_group_id, 'group-a') > 0") {
+					return "[" + b + "]", nil
+				}
+				return "[" + a + "," + b + "]", nil
+			}
+			return "[" + metricA + "," + metricB + "]", nil
+		},
+	}
+	opts := expstore.RunSearchOptions{
+		Workspace: "workspace-a", Project: "project-a", ExactExperimentID: "experiment-a", Limit: 1,
+	}
+	first, err := source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(first.Runs) != 1 || !first.Truncated ||
+		first.Runs[0].RunGroupID != "group-a" || len(first.Runs[0].Metrics) != 1 || first.Runs[0].Metrics[0].LatestValue != 0.5 {
+		t.Fatalf("group A page = %+v, %v", first, err)
+	}
+	group := "group-a"
+	opts.CursorAt, opts.CursorID, opts.CursorRunGroupID = at, "project-a\x00shared", &group
+	second, err := source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(second.Runs) != 1 || second.Truncated ||
+		second.Runs[0].RunGroupID != "group-b" || len(second.Runs[0].Metrics) != 1 || second.Runs[0].Metrics[0].LatestValue != 0.7 {
+		t.Fatalf("group B page = %+v, %v", second, err)
+	}
+	group = "group-b"
+	opts.CursorAt, opts.CursorID, opts.CursorRunGroupID = "", "", nil
+	opts.ExactRunID, opts.ExactRunGroupID, opts.ExactRead = "shared", &group, true
+	queries = nil
+	exact, err := source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(exact.Runs) != 1 || len(exact.Runs[0].Metrics) != 1 || exact.Runs[0].Metrics[0].LatestValue != 0.7 {
+		t.Fatalf("exact group B = %+v, %v", exact, err)
+	}
+	if len(queries) != 2 || !strings.Contains(queries[0], "| where run_group_id == 'group-b'") ||
+		!strings.Contains(queries[1], "and run_group_id == 'group-b')") || strings.Contains(strings.Join(queries, "\n"), "ago(") {
+		t.Fatalf("exact identity was not scoped before querying metrics: %v", queries)
 	}
 }
 
@@ -573,13 +622,13 @@ func TestKustoCatalogMinStepAppliesBeforeLifecycleFilter(t *testing.T) {
 		MetricName: "loss", MaxStep: &maxStep, LatestStep: &maxStep, LatestValue: catalogFloat64Pointer(1),
 	}}
 	required := int64(10)
-	runs := catalogRunSearchRuns(runRows, metricRows, expstore.RunSearchOptions{
+	runs := catalogRunSearchRuns(runRows, catalogMetricRows{listed: metricRows}, expstore.RunSearchOptions{
 		Lifecycle: "succeeded", MinStep: &required,
 	})
 	if len(runs) != 0 {
 		t.Fatalf("run below MinStep passed succeeded lifecycle filter: %+v", runs)
 	}
-	allRuns := catalogRunSearchRuns(runRows, metricRows, expstore.RunSearchOptions{MinStep: &required})
+	allRuns := catalogRunSearchRuns(runRows, catalogMetricRows{listed: metricRows}, expstore.RunSearchOptions{MinStep: &required})
 	if len(allRuns) != 1 || allRuns[0].LifecycleState != "incomplete" || allRuns[0].Successful {
 		t.Fatalf("MinStep did not reclassify typed run before filtering: %+v", allRuns)
 	}
@@ -594,7 +643,7 @@ func TestKustoCatalogLatestFilterKeepsSucceededRun(t *testing.T) {
 		Project: "project-a", ExperimentID: "experiment-a", RunID: "run-a",
 		MetricName: "loss", LatestStep: &latestStep, LatestValue: catalogFloat64Pointer(0.25),
 	}}
-	runs := catalogRunSearchRuns(runRows, metricRows, expstore.RunSearchOptions{
+	runs := catalogRunSearchRuns(runRows, catalogMetricRows{listed: metricRows}, expstore.RunSearchOptions{
 		Lifecycle: "succeeded",
 		MetricFilters: []expstore.MetricFilter{{
 			MetricName: "loss", Field: "latest", Op: "<", Value: 0.5,

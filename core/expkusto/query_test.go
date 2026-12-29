@@ -11,6 +11,59 @@ import (
 	"github.com/Azure/taugrid/core/exptelemetry"
 )
 
+func TestBuildRangedExperimentSearchDoesNotClipRetainedStatus(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for _, ingestion := range []string{"projection", "remote-write"} {
+		t.Run(ingestion, func(t *testing.T) {
+			query, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+				WorkspaceID: "workspace-a", Project: "project-a", Start: start, End: start.Add(time.Hour), Ingestion: ingestion,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			membership, evidence, found := strings.Cut(query, "let page_runs =")
+			if !found || !strings.Contains(membership, kqlDateTime(start)) || strings.Contains(evidence, kqlDateTime(start)) {
+				t.Fatalf("only membership may be bounded by the range start:\n%s", query)
+			}
+			if !strings.Contains(evidence, kqlDateTime(start.Add(time.Hour))) {
+				t.Fatalf("freshness evidence lost its post-range bound:\n%s", evidence)
+			}
+		})
+	}
+}
+
+func TestExactMetricsQueryScopesExplicitEmptyGroupBeforeDownsampling(t *testing.T) {
+	group := ""
+	opts := MetricsQueryOptions{
+		WorkspaceID: "workspace-a", Project: "project-a", Target: "experiment-b", ExactExperimentID: "experiment-a",
+		RunIDs: []string{"shared"}, MetricNames: []string{"loss"}, ExactRun: true, ExactRunGroupID: &group,
+	}
+	for _, transport := range []struct {
+		name  string
+		build func(MetricsQueryOptions) (string, error)
+	}{
+		{"projection", BuildMetricsQuery},
+		{"remote-write", func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "remote-write"
+			return BuildMetricsQuery(opts)
+		}},
+		{"typed", BuildTypedMetricsQuery},
+	} {
+		t.Run(transport.name, func(t *testing.T) {
+			query, err := transport.build(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoped, _, _ := strings.Cut(query, ");\n")
+			if !strings.Contains(scoped, "| where run_group_id == ''") ||
+				!strings.Contains(scoped, "tostring(column_ifexists('question_id', '')), tostring(run_group_id)) == 'experiment-a'") ||
+				strings.Contains(query, "experiment-b") || strings.Contains(query, "ago(") {
+				t.Errorf("missing resolved group in exact query scope:\n%s", query)
+			}
+		})
+	}
+}
+
 func TestBuildRunHistoryQuerySelectsInRangeMembershipBeforeLatestState(t *testing.T) {
 	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
 	end := start.Add(time.Hour)

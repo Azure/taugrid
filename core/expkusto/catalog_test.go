@@ -136,8 +136,8 @@ func TestBuildRunCatalogQueryAppliesCursorBeforeBoundedTake(t *testing.T) {
 	}
 	for _, want := range []string{
 		"cursor_sort_at=coalesce(created_time, submit_time, first_activity_at, latest_activity_at)",
-		"['project'] > 'project-a'",
-		"run_id > 'run-1000'",
+		"strcmp(['project'], 'project-a') > 0",
+		"strcmp(run_id, 'run-1000') > 0",
 		"order by cursor_sort_at desc, ['project'] asc, run_id asc",
 	} {
 		if !strings.Contains(query, want) {
@@ -215,8 +215,8 @@ func TestBuildExperimentCatalogQueryPagesGroupedExperiments(t *testing.T) {
 	}
 	for _, want := range []string{
 		"summarize experiment_cursor_at=max(latest_activity_at) by workspace_id, ['project'], experiment_id",
-		"['project'] > 'project-a'",
-		"experiment_id > 'experiment-1000'",
+		"strcmp(['project'], 'project-a') > 0",
+		"strcmp(experiment_id, 'experiment-1000') > 0",
 		"| take 1000;",
 		"join kind=inner page_experiments",
 	} {

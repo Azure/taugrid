@@ -90,21 +90,25 @@ export function useRunsQuery(experiment: string, input: {
   return useStellarQuery(historyRangeURL(path, input.range, { resetCursor: false }), decodeRunPage, !!experiment);
 }
 
-export function useRunDetailQuery(experiment: string, runID: string, project: string) {
+function runIdentityParams(experiment: string, project: string, group: string | undefined) {
+  return {project: project || undefined, target: experiment || undefined, group};
+}
+
+export function useRunDetailQuery(experiment: string, runID: string, project: string, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}`, {
-    project: project || undefined, target: experiment,
+    ...runIdentityParams(experiment, project, group),
   }), decodeRunDetail, !!experiment && !!runID);
 }
 
-export function useRunResolverQuery(runID: string, project: string, enabled = true) {
+export function useRunResolverQuery(runID: string, project: string, enabled = true, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}`, {
-    project: project || undefined,
+    ...runIdentityParams('', project, group),
   }), decodeRunDetail, enabled && !!runID);
 }
 
-export function useMetricCatalogQuery(experiment: string, runID: string, project: string) {
+export function useMetricCatalogQuery(experiment: string, runID: string, project: string, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}/metrics`, {
-    project: project || undefined, target: experiment,
+    ...runIdentityParams(experiment, project, group),
   }), decodeMetricCatalog, !!experiment && !!runID);
 }
 
@@ -115,10 +119,9 @@ export interface SeriesRange {
   maxPoints: number;
 }
 
-export function useMetricSeriesQuery(experiment: string, runID: string, metric: string, project: string, range: SeriesRange) {
+export function useMetricSeriesQuery(experiment: string, runID: string, metric: string, project: string, range: SeriesRange, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}/series`, {
-    project: project || undefined,
-    target: experiment,
+    ...runIdentityParams(experiment, project, group),
     metric,
     start_step: range.startStep,
     end_step: range.endStep,
