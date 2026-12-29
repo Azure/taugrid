@@ -7,10 +7,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+type failingFlushEmitter struct {
+	recordErr error
+	flushErr  error
+	flushed   bool
+}
+
+func (f *failingFlushEmitter) Record(_ context.Context, _ Outcome) error {
+	return f.recordErr
+}
+
+func (f *failingFlushEmitter) Flush() error {
+	f.flushed = true
+	return f.flushErr
+}
 
 func TestJSONLSink_WritesOneLinePerOutcome(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.jsonl")
@@ -92,6 +108,26 @@ func TestMulti_FansOutToAll(t *testing.T) {
 		if len(data) == 0 {
 			t.Errorf("file %s is empty after Multi.Record", p)
 		}
+	}
+}
+
+func TestMulti_FlushJoinsAllErrors(t *testing.T) {
+	firstErr := errors.New("jsonl close failed")
+	secondErr := errors.New("kusto ingestion timeout")
+
+	e1 := &failingFlushEmitter{flushErr: firstErr}
+	e2 := &failingFlushEmitter{flushErr: secondErr}
+	m := &Multi{Emitters: []ResultEmitter{e1, e2}}
+
+	err := m.Flush()
+	if !e1.flushed || !e2.flushed {
+		t.Fatalf("expected all emitters to flush: e1=%v e2=%v", e1.flushed, e2.flushed)
+	}
+	if !errors.Is(err, firstErr) {
+		t.Errorf("expected joined error to include %v, got %v", firstErr, err)
+	}
+	if !errors.Is(err, secondErr) {
+		t.Errorf("expected joined error to include %v, got %v", secondErr, err)
 	}
 }
 

@@ -3,7 +3,10 @@
 
 package results
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 type ResultEmitter interface {
 	Record(ctx context.Context, o Outcome) error
@@ -25,11 +28,11 @@ func (m *Multi) Record(ctx context.Context, o Outcome) error {
 }
 
 func (m *Multi) Flush() error {
-	var firstErr error
+	var errs []error
 	for _, e := range m.Emitters {
-		if err := e.Flush(); err != nil && firstErr == nil {
-			firstErr = err
+		if err := e.Flush(); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return firstErr
+	return errors.Join(errs...)
 }
