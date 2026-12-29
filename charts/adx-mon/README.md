@@ -250,7 +250,7 @@ cluster DNS.
 | `functions.items.<name>.enabled` | Enable individual function | `true` |
 | `functions.items.<name>.database` | Target ADX database | varies |
 
-Available functions: `gpuHealth`, `nodeHealth`, `containerMetrics`, `kueueMetrics`, `ncclErrors`, `xidErrors`, `trainingJobSummary`, `tauExpMetricEventRows`, `tauExpSeriesCatalogRows`, `tauExpRunCatalogRows`.
+Available functions: `gpuHealth`, `nodeHealth`, `containerMetrics`, `kueueMetrics`, `ncclErrors`, `xidErrors`, `trainingJobSummary`, `tauExpMetricEventRows`, `tauExpWindowMetricEventRows`, `tauExpSeriesCatalogRows`, `tauExpRunCatalogRows`.
 
 The additive typed delivery path is disabled by default. Enable
 `managementCommands.typedMetricEventsV1.enabled` to create
@@ -276,6 +276,16 @@ table and require the ADX database/table Ingestor role; the adx-mon operator
 retains management-command ownership. The collector uses digest-derived
 `ingest-by:` tags for chunk replay suppression and `event_id` for record-level
 deduplication.
+
+Typed Stellar searches with a date window require
+`functions.items.tauExpWindowMetricEventRows.enabled=true`. Enable this
+opt-in function in the same database as `TauExpMetricEventsV1` before
+updating Portal. It filters the requested workspace, project, complete run
+identity and observation window before selecting the latest revision per
+`event_id`. This relies on typed writers preserving those identity fields
+across revisions, and on the original event table covering the requested
+history. It creates no new table or materialized view. Existing `since`
+and exact reads continue to use their existing functions.
 
 The opt-in v1 experiment catalog creates three physical materialized views in
 the Metrics database: `TauExpTypedSeriesCatalogV1`,

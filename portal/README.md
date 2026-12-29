@@ -154,6 +154,8 @@ show. Lifecycle uses retained evidence for the selected run in its own group.
 Raw Kusto rows may identify their workspace with the legacy `tau_workspace`
 tag when `workspace_id` is blank. The same workspace in either format is
 treated as one identity; an explicit workspace takes precedence over the tag.
+Legacy `source=auto` run search prefers the local result only when the workspace,
+project, effective experiment, group, and run ID all match.
 A run with eligible in-range activity can match `lifecycle=succeeded` even
 when its latest status marker is before the start or at or after the end.
 In Stellar, retained series can also satisfy a configured success requirement
@@ -162,19 +164,35 @@ or satisfy explicit metric filters outside the list range.
 An out-of-range marker does not by itself add a run to the results.
 For raw Kusto runs, the chosen terminal marker supplies its result link; if
 it has no artifact or checkpoint URI, an older marker's link is not reused.
+Typed ADX date-window searches require the opt-in `TauExpWindowMetricEventRows`
+function from the adx-mon chart. Window metrics read scoped original events;
+retained success evidence still uses the series catalog. If catalog evidence
+shows that original observations are missing from the selected window, the
+Portal reports partial coverage and does not use that run's partial statistics
+for exact filtering. If the same run identity is present in more than one
+cluster, the date search omits the ambiguous run and reports it as partial.
+The legacy live ADX endpoints, including `source=auto` backed by a live remote,
+reject exact window metric filters rather than falling back to a different source.
 Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
 of the selected interval, not its age.
 
 Local history uses recorded run activity and indexed measurement wall times, not
-metric import time. An experiment matches through its runs; its creation time
-counts only when it has no runs. Experiment child filters, counts and pagination
-use only workspace-visible runs eligible for the selected range. For an existing
-local store, run `taugrid-portal experiment index-measurements --store /path/to/store`. Run another
+metric import time. For a run first registered by a JSONL import, the timestamp
+is kept for compatibility but does not count as activity. Importing into an
+existing run leaves its creation evidence unchanged; older registrations with
+unknown provenance are not reclassified. An experiment matches through its
+runs; its creation time counts only when it has no runs. Experiment child filters,
+counts and pagination use only workspace-visible runs eligible for the selected
+range. For an existing local store, run
+`taugrid-portal experiment index-measurements --store /path/to/store`. Run another
 batch with `--after-file` set to the reported `next_file` until no continuation
 remains. Review any warnings, then retry without `--after-file` to recheck files
 that could not be indexed. Historical searches flag incomplete coverage until
-the local index is ready. The command does not change the original metrics.
+the local index is ready, and omit window statistics for runs with unindexed
+files. The command builds the observation-time and value indexes and restores
+missing retained summaries used for lifecycle classification. It does not
+change the original metrics.
 
 The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
 to 30 days or both `start` and `end` aligned to whole UTC hours. It returns

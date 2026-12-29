@@ -31,8 +31,9 @@ func timeRangeArgs(start, end time.Time) []any {
 }
 
 func runTimeRangePredicate(start, end time.Time) (string, []any) {
-	const first = "coalesce(nullif(trim(r.started_at), ''), r.created_at) COLLATE tau_rfc3339_nano"
-	predicate := "(" + timeRangePredicate("r.created_at") + " OR " +
+	const created = "CASE WHEN r.created_at_is_registration = 0 THEN r.created_at END"
+	const first = "coalesce(nullif(trim(r.started_at), ''), " + created + ") COLLATE tau_rfc3339_nano"
+	predicate := "(" + timeRangePredicate(created) + " OR " +
 		timeRangePredicate("r.started_at") + " OR " + timeRangePredicate("r.completed_at") +
 		" OR EXISTS (SELECT 1 FROM events ev WHERE ev.run_id = r.run_id AND " + timeRangePredicate("ev.time") + ")" +
 		" OR (tau_valid_timestamp(" + first + ") AND " + first + ` < ? COLLATE tau_rfc3339_nano AND (

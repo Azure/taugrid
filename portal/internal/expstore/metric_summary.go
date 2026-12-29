@@ -37,61 +37,58 @@ type metricSummaryBuilder struct {
 }
 
 func SummarizeMetricRows(metricFile MetricFileRecord, rows []MetricRow) []MetricSummaryRecord {
-	if len(rows) == 0 {
-		return nil
-	}
-	builders := map[string]*metricSummaryBuilder{}
+	builders := metricSummaryBuilders{}
 	for i, row := range rows {
-		metricName := strings.TrimSpace(row.MetricName)
-		if metricName == "" {
-			continue
-		}
-		builder := builders[metricName]
-		if builder == nil {
-			builder = &metricSummaryBuilder{
-				record: MetricSummaryRecord{
-					FileID:     metricFile.FileID,
-					RunID:      firstNonEmpty(row.RunID, metricFile.RunID),
-					Project:    firstNonEmpty(row.Project, metricFile.Project),
-					RunGroupID: firstNonEmpty(row.RunGroupID, metricFile.RunGroupID),
-					MetricName: metricName,
-					UpdatedAt:  metricFile.CreatedAt,
-				},
-			}
-			builders[metricName] = builder
-		}
-		builder.record.Count++
-		updateStepRange(&builder.record.MinStep, &builder.record.MaxStep, row.Step)
-		if math.IsNaN(row.Value) || math.IsInf(row.Value, 0) {
-			builder.record.NonFiniteCount++
-			continue
-		}
-		builder.record.FiniteCount++
-		if builder.record.FiniteCount == 1 {
-			builder.record.MinValue = row.Value
-			builder.record.MaxValue = row.Value
-		} else {
-			if row.Value < builder.record.MinValue {
-				builder.record.MinValue = row.Value
-			}
-			if row.Value > builder.record.MaxValue {
-				builder.record.MaxValue = row.Value
-			}
-		}
-		order := metricSummaryOrder{
-			step:       cloneInt64(row.Step),
-			wallTime:   cloneInt64(row.WallTime),
-			updatedAt:  metricFile.CreatedAt,
-			fileID:     metricFile.FileID,
-			rowOrdinal: int64(i),
-		}
-		if builder.record.FiniteCount == 1 || metricSummaryOrderAfter(order, builder.order) {
-			builder.order = order
-			builder.record.LatestStep = cloneInt64(row.Step)
-			builder.record.LatestWallTime = cloneInt64(row.WallTime)
-			builder.record.LatestValue = row.Value
-			builder.record.LatestFileID = metricFile.FileID
-		}
+		builders.add(metricFile, row, int64(i))
+	}
+	return builders.summaries()
+}
+
+type metricSummaryBuilders map[string]*metricSummaryBuilder
+
+func (builders metricSummaryBuilders) add(file MetricFileRecord, row MetricRow, ordinal int64) {
+	name := strings.TrimSpace(row.MetricName)
+	if name == "" {
+		return
+	}
+	builder := builders[name]
+	if builder == nil {
+		builder = &metricSummaryBuilder{record: MetricSummaryRecord{
+			FileID: file.FileID, RunID: firstNonEmpty(row.RunID, file.RunID),
+			Project: firstNonEmpty(row.Project, file.Project), RunGroupID: firstNonEmpty(row.RunGroupID, file.RunGroupID),
+			MetricName: name, UpdatedAt: file.CreatedAt,
+		}}
+		builders[name] = builder
+	}
+	record := &builder.record
+	record.Count++
+	updateStepRange(&record.MinStep, &record.MaxStep, row.Step)
+	if math.IsNaN(row.Value) || math.IsInf(row.Value, 0) {
+		record.NonFiniteCount++
+		return
+	}
+	record.FiniteCount++
+	if record.FiniteCount == 1 {
+		record.MinValue, record.MaxValue = row.Value, row.Value
+	} else {
+		record.MinValue = min(record.MinValue, row.Value)
+		record.MaxValue = max(record.MaxValue, row.Value)
+	}
+	order := metricSummaryOrder{
+		step: row.Step, wallTime: row.WallTime, updatedAt: file.CreatedAt,
+		fileID: file.FileID, rowOrdinal: ordinal,
+	}
+	if record.FiniteCount == 1 || metricSummaryOrderAfter(order, builder.order) {
+		order.step, order.wallTime = cloneInt64(row.Step), cloneInt64(row.WallTime)
+		builder.order = order
+		record.LatestStep, record.LatestWallTime = order.step, order.wallTime
+		record.LatestValue, record.LatestFileID = row.Value, file.FileID
+	}
+}
+
+func (builders metricSummaryBuilders) summaries() []MetricSummaryRecord {
+	if len(builders) == 0 {
+		return nil
 	}
 	names := make([]string, 0, len(builders))
 	for name := range builders {

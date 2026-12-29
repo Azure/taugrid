@@ -740,6 +740,9 @@ func (s *Server) baseKustoSource() expcockpit.KustoSource {
 }
 
 func (s *Server) searchExperiments(ctx context.Context, source string, opts expstore.ExperimentSearchOptions) (expstore.ExperimentSearchResult, error) {
+	if err := s.validateLegacyWindowMetricFilters(source, opts.Start, opts.MetricNames, opts.MetricFilters); err != nil {
+		return expstore.ExperimentSearchResult{}, err
+	}
 	switch source {
 	case "local":
 		return s.searchLocalExperiments(ctx, opts)

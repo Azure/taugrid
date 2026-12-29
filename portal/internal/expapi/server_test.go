@@ -807,6 +807,98 @@ func TestAutoSearchDeduplicatesOnlyTheSameExperimentRun(t *testing.T) {
 	}
 }
 
+func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "local", Project: "project-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	metricsFile := filepath.Join(t.TempDir(), "auto-ranged.jsonl")
+	if err := os.WriteFile(metricsFile, []byte(
+		`{"project":"project-a","experiment_id":"exp-a","run_group_id":"g1","run_id":"shared","metric_name":"one","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1,"tags":"{\"tau_workspace\":\"workspace-a\"}"}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g2","run_id":"shared","metric_name":"two","step":1,"wall_time":"2026-09-18T12:00:00Z","value":2,"tags":"{\"tau_workspace\":\"workspace-b\"}"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "auto", StorePath: store.Root, KustoMetricsFile: metricsFile, Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRuns := func(t *testing.T, want map[string]int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/stellar/runs?project=project-a&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z", nil))
+		var result runSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("run search returned %d: %s", rec.Code, rec.Body.String())
+		}
+		got := make(map[string]int)
+		for _, run := range result.Runs {
+			got[run.Source+"/"+run.RunGroupID+"/"+strings.Join(run.MetricNames, ",")]++
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("run search returned %v, want %v", got, want)
+		}
+	}
+	t.Run("empty local store", func(t *testing.T) {
+		assertRuns(t, map[string]int{"kusto/g1/one": 1, "kusto/g2/two": 1})
+	})
+	t.Run("prefer local only for a complete duplicate", func(t *testing.T) {
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{
+			Run: expstore.RunRecord{
+				RunID: "shared", Project: "project-a", ExperimentID: "exp-a", RunGroupID: "g1",
+				CreatedAt: "2026-09-18T12:00:00Z",
+			},
+			Tags: []expstore.TagRecord{{ScopeType: "run", ScopeID: "shared", Key: exptelemetry.TauWorkspaceTag, Value: "workspace-a"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertRuns(t, map[string]int{"local/g1/": 1, "kusto/g2/two": 1})
+	})
+	t.Run("workspace is part of the key", func(t *testing.T) {
+		run := func(workspace, source string) sourcedRun {
+			return sourcedRun{RunSearchRun: expstore.RunSearchRun{
+				RunRecord: expstore.RunRecord{Project: "project-a", ExperimentID: "exp-a", RunGroupID: "g1", RunID: "shared"},
+				Tags:      map[string]string{exptelemetry.TauWorkspaceTag: workspace},
+			}, Source: source}
+		}
+		local, remote := run("workspace-a", "local"), run("workspace-b", "kusto")
+		result := mergeRunSearchResults(runSearchResponse{Runs: []sourcedRun{local}}, runSearchResponse{Runs: []sourcedRun{remote}}, 10)
+		if len(result.Runs) != 2 {
+			t.Fatalf("merge retained %d runs across distinct workspaces, want 2", len(result.Runs))
+		}
+	})
+}
+
+func TestLegacyRemoteWindowMetricFiltersFailBeforeAutoFallback(t *testing.T) {
+	calls := 0
+	server, err := NewServer(Options{
+		StorePath: seedExpAPIStore(t, 1), Workspace: "workspace-a",
+		KustoNativeQuery: func(context.Context, string) (string, error) {
+			calls++
+			return "[]", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range []string{"runs", "experiments"} {
+		for _, source := range []string{"kusto", "auto"} {
+			t.Run(resource+"/"+source, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stellar/"+resource+
+					"?source="+source+"&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z&metric_filter=loss%3C1", nil))
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "does not support exact window metric") || calls != 0 {
+					t.Fatalf("expected a capability error before querying remote or falling back, got %d %s (%d calls)", rec.Code, rec.Body.String(), calls)
+				}
+			})
+		}
+	}
+}
+
 func TestV2CanonicalKustoReadsFromMetricsFileWithoutLiveTransport(t *testing.T) {
 	metricsFile := filepath.Join(t.TempDir(), "typed-compatible-metrics.jsonl")
 	if err := os.WriteFile(metricsFile, []byte(

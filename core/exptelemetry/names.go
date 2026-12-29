@@ -14,10 +14,11 @@ const (
 	RemoteWriteTable             = "ExperimentMetrics"
 	RemoteWriteDashboardFunction = "ExperimentMetricsDashboardRows"
 
-	MetricEventsTable            = "TauExpMetricEventsV1"
-	MetricEventsJSONMapping      = "TauExpMetricEventsV1Json"
-	MetricEventsDeduplicatedView = "TauExpMetricEventsV1Dedup"
-	MetricEventRowsFunction      = "TauExpMetricEventRows"
+	MetricEventsTable             = "TauExpMetricEventsV1"
+	MetricEventsJSONMapping       = "TauExpMetricEventsV1Json"
+	MetricEventsDeduplicatedView  = "TauExpMetricEventsV1Dedup"
+	MetricEventRowsFunction       = "TauExpMetricEventRows"
+	WindowMetricEventRowsFunction = "TauExpWindowMetricEventRows"
 
 	ProjectionTable             = "TauExpMetrics"
 	ProjectionMetricsSpoolFile  = ProjectionTable + ".jsonl"

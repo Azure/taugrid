@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,12 +56,16 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	if opts.Limit > 1000 {
 		opts.Limit = 1000
 	}
-	backfill, err := s.EnsureMetricSummaries(ctx)
-	if err != nil {
-		return RunSearchResult{}, err
-	}
+	var backfill MetricSummaryBackfillResult
 	var incomplete bool
-	if !opts.Start.IsZero() {
+	if opts.Start.IsZero() {
+		var err error
+		backfill, err = s.EnsureMetricSummaries(ctx)
+		if err != nil {
+			return RunSearchResult{}, err
+		}
+	} else {
+		var err error
 		incomplete, err = s.measurementIndexIncomplete(ctx, opts.Workspace, opts.Project, opts.ExactExperimentID)
 		if err != nil {
 			return RunSearchResult{}, fmt.Errorf("check measurement index coverage: %w", err)
@@ -73,8 +78,8 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	if err != nil {
 		return RunSearchResult{}, err
 	}
-	if opts.Lifecycle != "" {
-		result, err := s.searchRunsByLifecycle(ctx, opts, where, args, backfill)
+	if opts.Lifecycle != "" || (!opts.Start.IsZero() && (len(opts.MetricNames) > 0 || len(opts.MetricFilters) > 0)) {
+		result, err := s.searchFilteredRuns(ctx, opts, where, args, backfill)
 		result.MeasurementIndexIncomplete = incomplete
 		return result, err
 	}
@@ -110,7 +115,7 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	}, nil
 }
 
-func (s *Store) searchRunsByLifecycle(ctx context.Context, opts RunSearchOptions, where string, args []any, backfill MetricSummaryBackfillResult) (RunSearchResult, error) {
+func (s *Store) searchFilteredRuns(ctx context.Context, opts RunSearchOptions, where string, args []any, backfill MetricSummaryBackfillResult) (RunSearchResult, error) {
 	offset := 0
 	searchRuns := []RunSearchRun{}
 	truncated := false
@@ -127,7 +132,7 @@ func (s *Store) searchRunsByLifecycle(ctx context.Context, opts RunSearchOptions
 			return RunSearchResult{}, err
 		}
 		for _, run := range batchRuns {
-			if run.LifecycleState != opts.Lifecycle {
+			if opts.Lifecycle != "" && run.LifecycleState != opts.Lifecycle {
 				continue
 			}
 			searchRuns = append(searchRuns, run)
@@ -167,13 +172,25 @@ func (s *Store) searchRunRecords(ctx context.Context, runs []RunRecord, opts Run
 	if err != nil {
 		return nil, err
 	}
+	listed, successFilters := summaries, opts.MetricFilters
+	if !opts.Start.IsZero() {
+		listed, err = s.windowMetricSummariesByRun(ctx, runIDs, opts.Start, opts.End)
+		if err != nil {
+			return nil, err
+		}
+		successFilters = nil
+	}
 	searchRuns := make([]RunSearchRun, 0, len(runs))
 	for _, run := range runs {
 		runTags := tags[run.RunID]
-		runSummaries := summaries[run.RunID]
-		classification := ClassifyRun(run, runTags, runSummaries, SuccessOptions{
+		runSummaries := listed[run.RunID]
+		names := metricSummaryNames(runSummaries)
+		if !opts.Start.IsZero() && !matchesWindowMetrics(runSummaries, names, opts.MetricNames, opts.MetricFilters) {
+			continue
+		}
+		classification := ClassifyRun(run, runTags, summaries[run.RunID], SuccessOptions{
 			Tags:          runTags,
-			MetricFilters: opts.MetricFilters,
+			MetricFilters: successFilters,
 			MinStep:       opts.MinStep,
 		})
 		searchRuns = append(searchRuns, RunSearchRun{
@@ -182,11 +199,25 @@ func (s *Store) searchRunRecords(ctx context.Context, runs []RunRecord, opts Run
 			Successful:     classification.Successful,
 			SuccessReasons: classification.Reasons,
 			Tags:           runTags,
-			MetricNames:    metricSummaryNames(runSummaries),
+			MetricNames:    names,
 			Metrics:        runSummaries,
 		})
 	}
 	return searchRuns, nil
+}
+
+func matchesWindowMetrics(summaries []MetricSummaryRecord, names, required []string, filters []MetricFilter) bool {
+	for _, name := range required {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(names, name) {
+			return false
+		}
+	}
+	for _, filter := range filters {
+		if !metricFilterMatches(summaries, filter) {
+			return false
+		}
+	}
+	return true
 }
 
 func ParseMetricFilter(spec string) (MetricFilter, error) {
@@ -338,12 +369,21 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 	}
 	if opts.Query != "" {
 		like := "%" + strings.ToLower(opts.Query) + "%"
+		metricText := "SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND lower(ms.metric_name) LIKE ?"
+		if !opts.Start.IsZero() {
+			metricText = `SELECT 1 FROM metric_window_samples s
+WHERE s.run_id = r.run_id AND s.wall_time_us >= ? AND s.wall_time_us < ? AND lower(s.metric_name) LIKE ?
+AND NOT EXISTS (SELECT 1 FROM metric_files pending WHERE pending.run_id = r.run_id
+  AND NOT EXISTS (SELECT 1 FROM metric_window_files covered WHERE covered.file_id = pending.file_id))`
+		}
 		clauses = append(clauses, `(lower(r.run_id) LIKE ? OR lower(r.project) LIKE ? OR lower(r.run_group_id) LIKE ? OR lower(coalesce(r.owner, '')) LIKE ? OR lower(coalesce(r.result_uri, '')) LIKE ? OR lower(coalesce(g.name, '')) LIKE ? OR EXISTS (
   SELECT 1 FROM tags t WHERE t.scope_type = 'run' AND t.scope_id = r.run_id AND (lower(t.key) LIKE ? OR lower(t.value) LIKE ?)
-) OR EXISTS (
-  SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND lower(ms.metric_name) LIKE ?
-))`)
-		args = append(args, like, like, like, like, like, like, like, like, like)
+) OR EXISTS (`+metricText+`))`)
+		args = append(args, like, like, like, like, like, like, like, like)
+		if !opts.Start.IsZero() {
+			args = append(args, ceilUnixMicro(opts.Start), ceilUnixMicro(opts.End))
+		}
+		args = append(args, like)
 	}
 	if opts.Workspace != "" {
 		clauses = append(clauses, workspaceRunClause)
@@ -357,7 +397,7 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 	}
 	for _, metricName := range opts.MetricNames {
 		metricName = strings.TrimSpace(metricName)
-		if metricName == "" {
+		if metricName == "" || !opts.Start.IsZero() {
 			continue
 		}
 		clauses = append(clauses, `EXISTS (
@@ -372,6 +412,9 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		}
 		if filter.MetricName == "" {
 			return "", nil, fmt.Errorf("metric filter metric name is required")
+		}
+		if !opts.Start.IsZero() {
+			continue
 		}
 		clauses = append(clauses, fmt.Sprintf(`EXISTS (
   SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND ms.metric_name = ? AND %s %s ?

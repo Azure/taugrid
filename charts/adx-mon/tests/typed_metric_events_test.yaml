@@ -3,6 +3,7 @@ templates:
   - templates/management-commands/typed-metric-events-v1.yaml
   - templates/management-commands/typed-metric-events-v1-retention.yaml
   - templates/functions/tau-exp-metric-event-rows.yaml
+  - templates/functions/tau-exp-window-metric-event-rows.yaml
 release:
   name: adx-mon
 tests:
@@ -17,6 +18,31 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: suppresses the scoped window function by default
+    template: templates/functions/tau-exp-window-metric-event-rows.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: filters the observation window and complete scope before deduplication
+    template: templates/functions/tau-exp-window-metric-event-rows.yaml
+    set:
+      functions.items.tauExpWindowMetricEventRows.enabled: true
+      functions.items.tauExpWindowMetricEventRows.database: Isolated
+    asserts:
+      - equal:
+          path: spec.database
+          value: Isolated
+      - matchRegex:
+          path: spec.body
+          pattern: 'TauExpWindowMetricEventRows\(scope_workspaces:dynamic, scope_projects:dynamic, scope_keys:dynamic, lo:datetime, hi:datetime\)'
+      - matchRegex:
+          path: spec.body
+          pattern: 'wall_time >= lo and wall_time < hi[\s\S]*pack_array\(workspace_id,[\s\S]*\) in \(selected\)[\s\S]*summarize arg_max\(exported_at,[\s\S]*\) by event_id'
+      - notMatchRegex:
+          path: spec.body
+          pattern: 'TauExpMetricEventsV1Dedup'
 
   - it: creates the exact additive table mapping and policies
     template: templates/management-commands/typed-metric-events-v1.yaml

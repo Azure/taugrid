@@ -103,6 +103,7 @@ func TestKustoCatalogHistoryUsesRetainedSuccessEvidence(t *testing.T) {
 		return row
 	}
 	good, low, otherGroup, outside := runAt("good", "trainer", terminalAt), runAt("low", "trainer", terminalAt), runAt("low", "nonmember", outsideAt), runAt("late", "trainer", outsideAt)
+	good.FirstMetricAt, low.FirstMetricAt = oldAt, oldAt
 	sample := func(run KustoMetricRow, name, at string, step int64, value float64) KustoMetricRow {
 		row := evidenceSample(run.WorkspaceID, run.Project, run.ExperimentID, run.RunID, at, value)
 		row.RunGroupID, row.MetricName, row.Step = run.RunGroupID, name, step
@@ -138,11 +139,13 @@ func TestKustoCatalogHistoryUsesRetainedSuccessEvidence(t *testing.T) {
 						if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
 							return rowsJSON([]KustoMetricRow{good, low, otherGroup, outside})
 						}
+						if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") {
+							return rowsJSON(append(slices.Clone(display[:2]),
+								sample(good, expkusto.RunStatusMetricName, terminalAt, 0, 1),
+								sample(low, expkusto.RunStatusMetricName, terminalAt, 0, 1)))
+						}
 						if !strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
 							return "", fmt.Errorf("unexpected catalog query: %s", query)
-						}
-						if strings.Contains(query, "2026-09-16T18:00:00Z") {
-							return rowsJSON(display[:2])
 						}
 						sawRetained = true
 						for _, want := range []string{

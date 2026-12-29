@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS runs (
   state TEXT NOT NULL,
   owner TEXT,
   created_at TEXT NOT NULL,
+  created_at_is_registration INTEGER NOT NULL DEFAULT 0,
   started_at TEXT,
   completed_at TEXT,
   config_hash TEXT,
@@ -201,6 +202,22 @@ CREATE TABLE IF NOT EXISTS metric_measurement_files (
   file_id TEXT PRIMARY KEY
 );
 
+CREATE TABLE IF NOT EXISTS metric_window_samples (
+  file_id TEXT NOT NULL,
+  row_ordinal INTEGER NOT NULL,
+  run_id TEXT NOT NULL,
+  wall_time_us INTEGER NOT NULL,
+  metric_name TEXT NOT NULL,
+  step INTEGER,
+  value REAL,
+  PRIMARY KEY (file_id, row_ordinal)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS metric_window_files (
+  file_id TEXT PRIMARY KEY
+);
+
+CREATE INDEX IF NOT EXISTS idx_metric_window_run_time ON metric_window_samples(run_id, wall_time_us);
 CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(run_group_id);
 CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
 CREATE INDEX IF NOT EXISTS idx_experiments_project ON experiments(project);

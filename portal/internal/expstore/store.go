@@ -180,6 +180,7 @@ var additiveColumnMigrations = []struct {
 	definition string
 }{
 	{"runs", "experiment_id", "experiment_id TEXT NOT NULL DEFAULT ''"},
+	{"runs", "created_at_is_registration", "created_at_is_registration INTEGER NOT NULL DEFAULT 0"},
 	{"artifacts", "preview", "preview TEXT"},
 	{"artifacts", "external_ref", "external_ref TEXT"},
 	{"artifacts", "caption", "caption TEXT"},

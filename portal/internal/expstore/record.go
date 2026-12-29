@@ -28,6 +28,7 @@ func (s *Store) recordRunDataLocked(ctx context.Context, opts RecordRunDataOptio
 	if opts.Command == "" {
 		opts.Command = "exp record"
 	}
+	registrationOnly := opts.CreatedAtIsRegistration && opts.Run.CreatedAt == ""
 	opts.Run = s.normalizeRunRecord(opts.Run, now)
 	if err := validateRunRecord(opts.Run); err != nil {
 		return RecordRunDataResult{}, err
@@ -67,7 +68,7 @@ func (s *Store) recordRunDataLocked(ctx context.Context, opts RecordRunDataOptio
 		}
 	}
 
-	runCreated, err := ensureRunRecord(ctx, tx, opts.Run)
+	runCreated, err := ensureRunRecord(ctx, tx, opts.Run, registrationOnly)
 	if err != nil {
 		return RecordRunDataResult{}, err
 	}
@@ -99,12 +100,10 @@ func (s *Store) recordRunDataLocked(ctx context.Context, opts RecordRunDataOptio
 			if int64(len(rows)) != file.RowCount {
 				return RecordRunDataResult{}, fmt.Errorf("measurement index: row count does not match file %q", file.FileID)
 			}
-			if err := indexMetricMeasurements(ctx, tx, file, func(add func(int64) error) error {
+			if err := indexMetricMeasurements(ctx, tx, file, func(add func(windowMetricRow) error) error {
 				for _, row := range rows {
-					if row.WallTime != nil {
-						if err := add(*row.WallTime); err != nil {
-							return err
-						}
+					if err := add(windowMetricRow{MetricName: row.MetricName, Step: row.Step, WallTime: row.WallTime, Value: row.Value}); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -263,7 +262,7 @@ func validateRecordCollections(opts RecordRunDataOptions) error {
 	return nil
 }
 
-func ensureRunRecord(ctx context.Context, tx *sql.Tx, run RunRecord) (bool, error) {
+func ensureRunRecord(ctx context.Context, tx *sql.Tx, run RunRecord, registrationOnly bool) (bool, error) {
 	var existing RunRecord
 	err := tx.QueryRowContext(ctx, `
 SELECT run_id, project, run_group_id,
@@ -299,12 +298,12 @@ FROM runs WHERE run_id = ?`, run.RunID).Scan(
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO runs(run_id, project, experiment_id, run_group_id, parent_run_id, state, owner,
                  created_at, started_at, completed_at, config_hash, code_sha, image_digest, tau_command,
-                 result_uri, index_version)
+                 result_uri, index_version, created_at_is_registration)
 VALUES (?, ?, ?, ?, nullif(?, ''), ?, nullif(?, ''),
         ?, nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''),
-        nullif(?, ''), nullif(?, ''), ?)
+        nullif(?, ''), nullif(?, ''), ?, ?)
 `, run.RunID, run.Project, run.ExperimentID, run.RunGroupID, run.ParentRunID, run.State, run.Owner,
-		run.CreatedAt, run.StartedAt, run.CompletedAt, run.ConfigHash, run.CodeSHA, run.ImageDigest, run.TauCommand, run.ResultURI, run.IndexVersion)
+		run.CreatedAt, run.StartedAt, run.CompletedAt, run.ConfigHash, run.CodeSHA, run.ImageDigest, run.TauCommand, run.ResultURI, run.IndexVersion, registrationOnly)
 	if err != nil {
 		return false, err
 	}

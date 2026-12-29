@@ -4,8 +4,10 @@
 package expkusto
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +73,59 @@ func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	b.WriteString("| join kind=inner top_experiments on workspace_id, " + kqlProjectColumn + ", experiment_id\n")
 	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, metric_name, first_activity_at, latest_activity_at, min_step, max_step, latest_step, latest_value, unit, source, split, latest_file_id, latest_file_path, step=tolong(latest_step), wall_time=todatetime(latest_activity_at), value=todouble(latest_value), metric_file_id=latest_file_id, metric_file_path=latest_file_path, tags=''\n")
 	b.WriteString("| order by latest_activity_at desc, " + kqlProjectColumn + " asc, experiment_id asc, run_group_id asc, run_id asc, metric_name asc\n")
+	return b.String(), nil
+}
+
+// BuildWindowSeriesCatalogQuery groups in-window samples from a bounded batch
+// of complete run identities, separately from retained lifecycle evidence.
+func BuildWindowSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
+	opts, projects, err := normalizeCatalogQueryOptions(opts)
+	if err != nil {
+		return "", err
+	}
+	if opts.Start.IsZero() || len(opts.RunIdentities) == 0 || len(opts.RunIdentities) > maxCatalogQueryLimit {
+		return "", fmt.Errorf("window series catalog requires absolute bounds and 1 to %d run identities", maxCatalogQueryLimit)
+	}
+	var workspaces, scopedProjects []string
+	keys := make([][5]string, 0, len(opts.RunIdentities))
+	for _, id := range opts.RunIdentities {
+		workspace := opts.WorkspaceID
+		if id.WorkspaceID != nil {
+			workspace = strings.TrimSpace(*id.WorkspaceID)
+		}
+		if (id.WorkspaceID == nil && workspace == "") || id.RunGroupID == nil {
+			return "", fmt.Errorf("window series catalog requires a workspace and group for each run identity")
+		}
+		project := strings.TrimSpace(id.Project)
+		if (opts.WorkspaceID != "" && workspace != opts.WorkspaceID) || (len(projects) > 0 && !slices.Contains(projects, project)) {
+			return "", fmt.Errorf("window series catalog identity is outside the query scope")
+		}
+		workspaces = append(workspaces, workspace)
+		scopedProjects = append(scopedProjects, project)
+		keys = append(keys, [5]string{workspace, project, strings.TrimSpace(id.ExperimentID), strings.TrimSpace(*id.RunGroupID), strings.TrimSpace(id.RunID)})
+	}
+	slices.Sort(workspaces)
+	slices.Sort(scopedProjects)
+	keyJSON, err := json.Marshal(keys)
+	if err != nil {
+		return "", fmt.Errorf("encode window series identities: %w", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s(dynamic([%s]), dynamic([%s]), dynamic(%s), %s, %s)\n",
+		exptelemetry.WindowMetricEventRowsFunction, kqlStringList(slices.Compact(workspaces)), kqlStringList(slices.Compact(scopedProjects)),
+		keyJSON, kqlDateTime(opts.Start), kqlDateTime(opts.End))
+	b.WriteString("| where isnotempty(metric_name)\n")
+	b.WriteString("| extend series_key=tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster))\n")
+	b.WriteString("| partition hint.strategy=native by series_key (\n")
+	b.WriteString("  extend finite=isfinite(value)\n")
+	b.WriteString("  | sort by finite desc, step desc nulls last, wall_time desc, event_id desc\n")
+	b.WriteString("  | extend sample_rank=row_number()\n")
+	b.WriteString("  | summarize first_activity_at=min(wall_time), latest_activity_at=max(wall_time), min_step=min(step), max_step=max(step), sample_count=count(), finite_count=countif(finite), arg_min(sample_rank, step, value) by workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster\n")
+	b.WriteString("  | project-away sample_rank\n")
+	b.WriteString("  | extend latest_step=iff(finite_count > 0, step, long(null)), latest_value=iff(finite_count > 0, value, real(null))\n")
+	b.WriteString("  | project-away step, value\n")
+	b.WriteString(")\n")
+	b.WriteString("| project-reorder workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, first_activity_at, latest_activity_at, min_step, max_step, sample_count, finite_count, latest_step, latest_value, cluster\n")
 	return b.String(), nil
 }
 

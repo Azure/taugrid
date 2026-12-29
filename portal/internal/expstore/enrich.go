@@ -105,7 +105,7 @@ func upsertRunEnrichment(ctx context.Context, tx *sql.Tx, incoming RunRecord) (R
 		return RunRecord{}, false, false, err
 	}
 	if !ok {
-		created, err := ensureRunRecord(ctx, tx, incoming)
+		created, err := ensureRunRecord(ctx, tx, incoming, false)
 		return incoming, created, false, err
 	}
 	merged, err := mergeRunRecordForEnrichment(existing, incoming)

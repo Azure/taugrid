@@ -16,6 +16,161 @@ import (
 	"github.com/parquet-go/parquet-go"
 )
 
+func TestHistoricalRunFiltersAndListsOnlyWindowMetrics(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "window"), InitOptions{Name: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	rows := []MetricRow{
+		{MetricName: "loss", Step: new(int64(20)), WallTime: new(start.UnixMicro()), Value: 0.6},
+		{MetricName: "loss", Step: new(int64(10)), WallTime: new(start.Add(time.Minute).UnixMicro()), Value: 0.75},
+		{MetricName: "loss", Step: new(int64(100)), WallTime: new(end.UnixMicro()), Value: 0.1},
+		{MetricName: "outside", Step: new(int64(100)), WallTime: new(end.UnixMicro()), Value: 0.1},
+	}
+	file := MetricFileRecord{FileID: "batch", RunID: "run", Path: "batch.parquet", Format: "parquet",
+		SchemaVersion: MetricSchemaVersion, RowCount: int64(len(rows)), CreatedAt: end.Format(time.RFC3339)}
+	if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
+		Run:         RunRecord{RunID: "run", CreatedAt: start.Format(time.RFC3339), State: "succeeded"},
+		MetricFiles: []MetricFileRecord{file}, MetricSummaries: SummarizeMetricRows(file, rows),
+		MetricRowsByFile: map[string][]MetricRow{file.FileID: rows},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	minStep := int64(50)
+	opts := RunSearchOptions{Start: start, End: end, MinStep: &minStep,
+		MetricFilters: []MetricFilter{{MetricName: "loss", Field: "latest", Op: "<", Value: 0.2}}}
+	result, err := store.SearchRuns(ctx, opts)
+	if err != nil || len(result.Runs) != 0 {
+		t.Fatalf("window latest filter returned %d runs, want 0 (err=%v)", len(result.Runs), err)
+	}
+	opts.MetricFilters[0].Value = 0.7
+	result, err = store.SearchRuns(ctx, opts)
+	if err != nil || len(result.Runs) != 1 {
+		t.Fatalf("matching window returned %d runs, want 1 (err=%v)", len(result.Runs), err)
+	}
+	run := result.Runs[0]
+	if !run.Successful || !slices.Equal(run.MetricNames, []string{"loss"}) ||
+		len(run.Metrics) != 1 || run.Metrics[0].LatestValue != 0.6 {
+		t.Fatalf("expected one window metric with latest 0.6 and retained success, got %+v", run)
+	}
+	plan, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+windowMetricSummariesSQL, `["run"]`, start.UnixMicro(), end.UnixMicro())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	indexed := false
+	for plan.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := plan.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		indexed = indexed || strings.Contains(detail, "SEARCH s USING INDEX idx_metric_window_run_time (run_id=? AND wall_time_us>? AND wall_time_us<?)")
+	}
+	if err := plan.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !indexed {
+		t.Fatal("window aggregation did not use both time bounds on the run/time index")
+	}
+}
+
+func TestHistoricalExperimentMatchesOneChildButSummarizesAll(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "window"), InitOptions{Name: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for _, child := range []struct {
+		id, state string
+		rows      []MetricRow
+	}{
+		{"a", "succeeded", []MetricRow{
+			{MetricName: "loss", WallTime: new(start.UnixMicro()), Value: 0.6},
+			{MetricName: "accuracy", WallTime: new(start.UnixMicro()), Value: 0.92},
+		}},
+		{"b", "failed", []MetricRow{{MetricName: "accuracy", WallTime: new(start.UnixMicro()), Value: 0.95}}},
+		{"c", "succeeded", []MetricRow{{MetricName: "out-of-window", WallTime: new(end.UnixMicro()), Value: 1}}},
+	} {
+		file := MetricFileRecord{FileID: child.id, RunID: child.id, Path: child.id + ".parquet", Format: "parquet",
+			SchemaVersion: MetricSchemaVersion, RowCount: int64(len(child.rows)), CreatedAt: end.Format(time.RFC3339)}
+		if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
+			Run: RunRecord{RunID: child.id, ExperimentID: "exp-a", RunGroupID: child.id,
+				CreatedAt: start.Add(-time.Hour).Format(time.RFC3339), State: child.state},
+			MetricFiles: []MetricFileRecord{file}, MetricSummaries: SummarizeMetricRows(file, child.rows),
+			MetricRowsByFile: map[string][]MetricRow{file.FileID: child.rows},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := ExperimentSearchOptions{
+		Query: "exp-a", Start: start, End: end,
+		MetricFilters: []MetricFilter{
+			{MetricName: "loss", Field: "latest", Op: "<", Value: 0.7},
+			{MetricName: "accuracy", Field: "latest", Op: ">=", Value: 0.93},
+		},
+	}
+	strict, err := store.SearchExperiments(ctx, opts)
+	if err != nil || len(strict.Experiments) != 0 {
+		t.Fatalf("split-child conditions returned %d experiments, want 0 (err=%v)", len(strict.Experiments), err)
+	}
+	opts.MetricFilters[1].Value = 0.90
+	relaxed, err := store.SearchExperiments(ctx, opts)
+	if err != nil || len(relaxed.Experiments) != 1 {
+		t.Fatalf("same-child match returned %d experiments, want 1 (err=%v)", len(relaxed.Experiments), err)
+	}
+	summary := relaxed.Experiments[0]
+	if summary.RunCount != 2 || summary.RunGroupCount != 2 || summary.LifecycleCounts["failed"] != 1 ||
+		!slices.Equal(summary.MetricNames, []string{"accuracy", "loss"}) {
+		t.Fatalf("summary did not describe all and only eligible children: %+v", summary)
+	}
+}
+
+func TestBackfillMeasurementsRestoresRetainedSuccessEvidence(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "window"), InitOptions{Name: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	rows := []MetricRow{
+		{MetricName: "loss", Step: new(int64(1)), WallTime: new(start.UnixMicro()), Value: 0.6},
+		{MetricName: "loss", Step: new(int64(100)), WallTime: new(end.UnixMicro()), Value: 0.1},
+	}
+	if err := parquet.WriteFile(filepath.Join(store.Root, "older.parquet"), rows); err != nil {
+		t.Fatal(err)
+	}
+	file := MetricFileRecord{FileID: "older", RunID: "run", Path: "older.parquet", Format: "parquet",
+		SchemaVersion: MetricSchemaVersion, RowCount: int64(len(rows)), CreatedAt: end.Format(time.RFC3339)}
+	if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
+		Run: RunRecord{RunID: "run", CreatedAt: start.Format(time.RFC3339), State: "succeeded",
+			ExperimentID: "exp-a"},
+		MetricFiles: []MetricFileRecord{file},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if backfill, err := store.BackfillMeasurements(ctx, "", 1); err != nil || backfill.Indexed != 1 {
+		t.Fatalf("explicit backfill did not index the legacy file: %+v, %v", backfill, err)
+	}
+	minStep := int64(50)
+	got, err := store.SearchRuns(ctx, RunSearchOptions{Start: start, End: end, MinStep: &minStep, Lifecycle: "succeeded"})
+	if err != nil || len(got.Runs) != 1 || !got.Runs[0].Successful {
+		t.Fatalf("missing success evidence after index-measurements: %+v, %v", got, err)
+	}
+	if got.MeasurementIndexIncomplete || len(got.Runs[0].Metrics) != 1 || got.Runs[0].Metrics[0].LatestValue != 0.6 {
+		t.Fatalf("backfill incorrectly mixed window and retained evidence: %+v", got)
+	}
+}
+
 func TestHistoricalSearchIncludesEnclosingLocalLifetime(t *testing.T) {
 	ctx := t.Context()
 	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "overlap"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
@@ -160,6 +315,10 @@ func TestBackfillMeasurementTimesFromExistingPacket(t *testing.T) {
 	if first.MeasurementIndexIncomplete || len(first.Runs) != 1 || first.Runs[0].RunID != "legacy" {
 		t.Fatalf("index not used or wrong workspace contributed a warning: %+v", first)
 	}
+	metric := first.Runs[0].Metrics
+	if len(metric) != 1 || metric[0].MetricName != "loss" || metric[0].LatestValue != 1 || metric[0].Count != 1024 {
+		t.Fatalf("backfill did not retain the independent samples at one observed timestamp: %+v", metric)
+	}
 	if excluded := read(start, measurement); len(excluded.Runs) != 0 {
 		t.Fatalf("upper endpoint must be excluded: %+v", excluded)
 	}
@@ -298,16 +457,30 @@ func TestHistoricalExperimentSearchUsesOnlyEligibleChildren(t *testing.T) {
 		{"measured-failure", "indexed-only", "workspace-a", "current", "failed", measured, "live_loss"},
 		{"foreign-success", "mixed", "workspace-b", "foreign", "succeeded", inRange, "foreign_loss"},
 	} {
-		exec(`INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,started_at,completed_at,index_version)
-				VALUES (?,'children',?,?,?,?,?,?,?)`, row.run, row.experiment, row.group, row.state, row.at, row.at, row.at, SchemaVersion)
-		exec(`INSERT INTO tags(scope_type,scope_id,key,value) VALUES ('run',?,?,?),('run',?,'model',?)`,
-			row.run, exptelemetry.TauWorkspaceTag, row.workspace, row.run, row.group)
-		exec(`INSERT INTO metric_summaries (run_id,metric_name,count,finite_count,non_finite_count,latest_value,updated_at)
-				VALUES (?,?,1,1,0,0.2,?)`, row.run, row.metric, row.at)
+		sampleTime, err := time.Parse(time.RFC3339, row.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.run == "measured-failure" {
+			sampleTime = sampleTime.Add(time.Hour)
+		}
+		file := MetricFileRecord{FileID: row.run, Path: row.run + ".parquet", Format: "parquet",
+			SchemaVersion: MetricSchemaVersion, RunID: row.run, RowCount: 1, CreatedAt: row.at}
+		rows := []MetricRow{{MetricName: row.metric, WallTime: new(sampleTime.UnixMicro()), Value: 0.2}}
+		if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
+			Run: RunRecord{RunID: row.run, ExperimentID: row.experiment, Project: "children", RunGroupID: row.group,
+				State: row.state, CreatedAt: row.at, StartedAt: row.at, CompletedAt: row.at},
+			Tags: []TagRecord{
+				{ScopeType: "run", ScopeID: row.run, Key: exptelemetry.TauWorkspaceTag, Value: row.workspace},
+				{ScopeType: "run", ScopeID: row.run, Key: "model", Value: row.group},
+			},
+			MetricFiles: []MetricFileRecord{file}, MetricSummaries: SummarizeMetricRows(file, rows),
+			MetricRowsByFile: map[string][]MetricRow{file.FileID: rows},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
-	exec(`INSERT INTO metric_measurements (run_id,wall_time_us,file_id) VALUES ('measured-failure',?,'measurement')`,
-		start.Add(30*time.Minute).UnixMicro())
 	opts := ExperimentSearchOptions{Project: "children", Workspace: "workspace-a", Start: start, End: start.Add(time.Hour)}
 	search := func(t *testing.T, opts ExperimentSearchOptions) ExperimentSearchResult {
 		t.Helper()

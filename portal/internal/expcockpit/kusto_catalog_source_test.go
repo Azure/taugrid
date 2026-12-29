@@ -194,8 +194,186 @@ func TestKustoCatalogRangeKeepsSameRunIDAcrossExperiments(t *testing.T) {
 		}
 	}
 	if !strings.Contains(queries[0], "created_time >= todatetime('2026-09-18T18:00:00Z')") ||
-		!strings.Contains(queries[1], "first_activity_at < todatetime('2026-09-18T19:00:00Z')") {
+		!strings.Contains(queries[1], exptelemetry.WindowMetricEventRowsFunction+"(") ||
+		!strings.Contains(queries[1], "todatetime('2026-09-18T18:00:00Z'), todatetime('2026-09-18T19:00:00Z')") {
 		t.Fatalf("custom range was not passed to both bounded catalog queries:\n%s", strings.Join(queries, "\n"))
+	}
+}
+
+func TestKustoCatalogRangeFiltersWindowValueWithoutChangingRetainedSuccess(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			switch {
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				return `[
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"loss","sample_count":2,"finite_count":2,"latest_step":20,"latest_value":0.6,"latest_activity_at":"2026-09-28T10:10:00Z"},
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"invalid","sample_count":1,"finite_count":0,"latest_activity_at":"2026-09-28T10:10:00Z"}
+				]`, nil
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T11:05:00Z","state":"succeeded"}]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"loss","latest_step":100,"max_step":100,"latest_value":0.1,"latest_activity_at":"2026-09-28T11:05:00Z"}]`, nil
+			default:
+				return "", fmt.Errorf("unexpected catalog query: %s", query)
+			}
+		},
+	}
+	for _, test := range []struct {
+		name, metric string
+		limit        float64
+		want         int
+	}{
+		{"out-of-window value does not match", "loss", 0.2, 0},
+		{"window value matches and retained step qualifies", "loss", 0.7, 1},
+		{"missing finite latest is not zero", "invalid", 0.2, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			minStep := int64(50)
+			got, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{
+				Workspace: "workspace-a", Project: "fixture", Start: start, End: start.Add(time.Hour),
+				MetricFilters: []expstore.MetricFilter{{MetricName: test.metric, Field: "latest", Op: "<", Value: test.limit}},
+				MinStep:       &minStep,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Runs) != test.want {
+				t.Fatalf("window filter returned %d runs, want %d", len(got.Runs), test.want)
+			}
+			if test.want == 1 {
+				run := got.Runs[0]
+				if !run.Successful || len(run.Metrics) != 2 || run.Metrics[1].MetricName != "loss" || run.Metrics[1].LatestValue != 0.6 {
+					t.Fatalf("expected in-window loss and independent retained success, got %+v", run)
+				}
+			}
+		})
+	}
+}
+
+func TestKustoCatalogRangeExperimentMatchesOneChildButSummarizesAll(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	const childA = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g1","run_id":"A","first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:15:00Z","state":"running"}`
+	const childB = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g2","run_id":"B","first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:20:00Z","state":"failed"}`
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				if strings.Contains(query, "matching_catalog_runs") {
+					return "[" + childA + "]", nil
+				}
+				return "[" + childA + "," + childB + "]", nil
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				return `[
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g1","run_id":"A","metric_name":"loss","sample_count":1,"finite_count":1,"latest_value":0.6},
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g1","run_id":"A","metric_name":"accuracy","sample_count":1,"finite_count":1,"latest_value":0.92},
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g2","run_id":"B","metric_name":"accuracy","sample_count":1,"finite_count":1,"latest_value":0.95}
+				]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+				return `[]`, nil
+			default:
+				return "", fmt.Errorf("unexpected catalog query: %s", query)
+			}
+		},
+	}
+	opts := expstore.ExperimentSearchOptions{
+		Workspace: "workspace-a", Project: "fixture", Start: start, End: start.Add(time.Hour),
+		MetricFilters: []expstore.MetricFilter{
+			{MetricName: "loss", Field: "latest", Op: "<", Value: 0.7},
+			{MetricName: "accuracy", Field: "latest", Op: ">=", Value: 0.93},
+		},
+	}
+	strict, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(strict.Experiments) != 0 {
+		t.Fatalf("split-child conditions returned %+v, err=%v", strict.Experiments, err)
+	}
+	opts.MetricNames = []string{"loss"}
+	opts.MetricFilters[1].Value = 0.90
+	relaxed, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(relaxed.Experiments) != 1 {
+		t.Fatalf("same-child match returned %+v, err=%v", relaxed.Experiments, err)
+	}
+	summary := relaxed.Experiments[0]
+	if summary.RunCount != 2 || summary.RunGroupCount != 2 || summary.LifecycleCounts["failed"] != 1 {
+		t.Fatalf("summary excluded an eligible child: %+v", summary)
+	}
+}
+
+func TestKustoCatalogRangeDoesNotFilterOnKnownPartialSamples(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","first_activity_at":"2026-09-28T10:05:00Z","first_metric_at":"2026-09-28T10:05:00Z","latest_metric_at":"2026-09-28T10:25:00Z","latest_activity_at":"2026-09-28T10:25:00Z","has_metrics":true}]`, nil
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				return `[
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"loss","sample_count":1,"finite_count":1,"latest_value":0.4,"first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:05:00Z"},
+					{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"other","sample_count":2,"finite_count":2,"latest_value":1,"first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:25:00Z"}
+				]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"loss","first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:20:00Z","latest_value":0.9}]`, nil
+			default:
+				return "", fmt.Errorf("unexpected catalog query: %s", query)
+			}
+		},
+	}
+	opts := expstore.RunSearchOptions{Start: start, End: start.Add(time.Hour)}
+	got, err := source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(got.Runs) != 1 || len(got.Runs[0].Metrics) != 0 ||
+		!strings.Contains(strings.Join(got.Warnings, " "), "window metric coverage is incomplete") {
+		t.Fatalf("known partial coverage must retain membership without metrics: %+v, %v", got, err)
+	}
+	opts.MetricFilters = []expstore.MetricFilter{{MetricName: "loss", Field: "latest", Op: "<", Value: 0.5}}
+	got, err = source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(got.Runs) != 0 || len(got.Warnings) == 0 {
+		t.Fatalf("known partial coverage satisfied an exact filter: %+v, %v", got, err)
+	}
+}
+
+func TestKustoCatalogRangeDoesNotAttachMetricsFromAnotherCluster(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"a","cluster":"cluster-a","created_time":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:05:00Z"}]`, nil
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"a","cluster":"cluster-b","metric_name":"loss","sample_count":1,"finite_count":1,"latest_value":0.1}]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+				return `[]`, nil
+			default:
+				return "", fmt.Errorf("unexpected catalog query: %s", query)
+			}
+		},
+	}
+	got, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{
+		Start: start, End: start.Add(time.Hour),
+		MetricFilters: []expstore.MetricFilter{{MetricName: "loss", Field: "latest", Op: "<", Value: 0.5}},
+	})
+	if err != nil || len(got.Runs) != 0 || !strings.Contains(strings.Join(got.Warnings, " "), "cluster") {
+		t.Fatalf("another cluster's metrics must not match this run: %+v, %v", got, err)
+	}
+}
+
+func TestKustoFileRangeExperimentRequiresMetricNameAndValueOnSameChild(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := evidenceFileSource(t, []KustoMetricRow{
+		{WorkspaceID: "workspace-a", Project: "fixture", ExperimentID: "exp-a", RunGroupID: "g1", RunID: "a", MetricName: "loss", WallTime: start.Format(time.RFC3339), Value: 0.6},
+		{WorkspaceID: "workspace-a", Project: "fixture", ExperimentID: "exp-a", RunGroupID: "g2", RunID: "b", MetricName: "accuracy", WallTime: start.Format(time.RFC3339), Value: 0.95},
+	})
+	source.AllowedProjects = []string{"fixture"}
+	got, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{
+		Workspace: "workspace-a", Project: "fixture", Start: start, End: start.Add(time.Hour),
+		MetricNames:   []string{"loss"},
+		MetricFilters: []expstore.MetricFilter{{MetricName: "accuracy", Field: "latest", Op: ">", Value: 0.9}},
+	})
+	if err != nil || len(got.Experiments) != 0 {
+		t.Fatalf("split-child conditions returned %d experiments, want 0 (err=%v)", len(got.Experiments), err)
 	}
 }
 
@@ -240,14 +418,18 @@ func TestFilterKustoRowsTimeRangeKeepsSpanningActivity(t *testing.T) {
 	}
 }
 
-func TestKustoCatalogRangeKeepsSpanningRunAfterTransport(t *testing.T) {
+func TestKustoCatalogRangeDistinguishesLifecycleSpanFromMetricEnvelope(t *testing.T) {
 	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
 	end := start.Add(time.Hour)
 	source := KustoSource{
 		WorkspaceID: "workspace-a",
 		NativeQuery: func(_ context.Context, query string) (string, error) {
 			if strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
-				return `[{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"spanning","first_activity_at":"2026-09-18T17:00:00Z","latest_activity_at":"2026-09-18T20:00:00Z","state":"running","has_lifecycle":true}]`, nil
+				return `[
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"spanning","first_activity_at":"2026-09-18T17:00:00Z","latest_activity_at":"2026-09-18T20:00:00Z","pod_start_time":"2026-09-18T17:00:00Z","latest_observation_at":"2026-09-18T20:00:00Z","state":"running","has_lifecycle":true},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"gap","first_activity_at":"2026-09-18T17:00:00Z","latest_activity_at":"2026-09-18T20:00:00Z","first_metric_at":"2026-09-18T17:00:00Z","latest_metric_at":"2026-09-18T20:00:00Z","has_metrics":true},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"missing-evidence","first_activity_at":"2026-09-18T18:15:00Z","first_metric_at":"2026-09-18T18:15:00Z","latest_metric_at":"2026-09-18T18:15:00Z","has_metrics":true}
+				]`, nil
 			}
 			return `[]`, nil
 		},
@@ -258,8 +440,11 @@ func TestKustoCatalogRangeKeepsSpanningRunAfterTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Runs) != 1 || result.Runs[0].RunID != "spanning" {
-		t.Fatalf("spanning catalog run was discarded: %+v", result)
+	if len(result.Runs) != 2 || result.Runs[0].RunID != "missing-evidence" || result.Runs[1].RunID != "spanning" {
+		t.Fatalf("window must keep the known point and lifecycle span, but not the two-point envelope: %+v", result.Runs)
+	}
+	if !strings.Contains(strings.Join(result.Warnings, " "), "window metric coverage is incomplete") {
+		t.Fatalf("missing original samples must be distinct from an empty window: %+v", result.Warnings)
 	}
 }
 
@@ -914,6 +1099,124 @@ func TestKustoCatalogExperimentSearchScansPastFilteredSourcePage(t *testing.T) {
 	if runCalls != 2 || len(result.Experiments) != 1 ||
 		result.Experiments[0].ExperimentID != "needle-experiment" {
 		t.Fatalf("runCalls=%d result=%+v", runCalls, result)
+	}
+}
+
+func TestKustoCatalogRangeContinuesAfterWindowVerificationEmptiesPage(t *testing.T) {
+	firstPage := make([]map[string]string, 1000)
+	for i := range firstPage {
+		firstPage[i] = map[string]string{
+			"workspace_id": "workspace-a", "project": "fixture", "experiment_id": fmt.Sprintf("exp-%04d", i),
+			"run_id": fmt.Sprintf("run-%04d", i), "created_time": "2026-09-28T12:00:00Z",
+			"latest_activity_at": "2026-09-28T12:00:00Z",
+		}
+	}
+	firstRaw, err := json.Marshal(firstPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for _, resource := range []string{"runs", "experiments"} {
+		t.Run(resource, func(t *testing.T) {
+			calls := 0
+			source := KustoSource{
+				WorkspaceID: "workspace-a",
+				NativeQuery: func(_ context.Context, query string) (string, error) {
+					if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+						return `[]`, nil
+					}
+					calls++
+					if calls == 1 {
+						return string(firstRaw), nil
+					}
+					if !strings.Contains(query, "_at < todatetime('2026-09-28T12:00:00Z')") || !strings.Contains(query, "0999'") {
+						t.Fatalf("next source page did not advance past the last raw candidate: %s", query)
+					}
+					return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"matching","run_id":"matching","created_time":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:05:00Z","state":"running"}]`, nil
+				},
+			}
+			var got int
+			if resource == "runs" {
+				result, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{Start: start, End: end, Limit: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = len(result.Runs)
+			} else {
+				result, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{Start: start, End: end, Limit: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = len(result.Experiments)
+			}
+			if calls != 2 || got != 1 {
+				t.Fatalf("verified %d results in %d source pages, want 1 result after two pages", got, calls)
+			}
+		})
+	}
+}
+
+func TestKustoCatalogRangeExperimentCursorUsesVerifiedActivity(t *testing.T) {
+	const verifiedNew = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"new","run_id":"new","created_time":"2026-09-28T10:40:00Z","latest_activity_at":"2026-09-28T10:40:00Z"}`
+	const verifiedOld = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"old","run_id":"old","created_time":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T10:10:00Z"}`
+	const misleading = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"old","run_id":"misleading","first_activity_at":"2026-09-28T09:00:00Z","latest_activity_at":"2026-09-28T12:00:00Z","has_metrics":true}`
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") {
+				return `[]`, nil
+			}
+			if strings.Contains(query, "experiment_cursor_at <") {
+				return `[]`, nil
+			}
+			return "[" + misleading + "," + verifiedOld + "," + verifiedNew + "]", nil
+		},
+	}
+	opts := expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1}
+	first, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(first.Experiments) != 1 || first.Experiments[0].ExperimentID != "new" {
+		t.Fatalf("unexpected first page: %+v, %v", first, err)
+	}
+	opts.CursorAt = first.Experiments[0].LatestRunAt
+	opts.CursorID = "fixture\x00new"
+	second, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(second.Experiments) != 1 || second.Experiments[0].ExperimentID != "old" {
+		t.Fatalf("unexpected second page: %+v, %v", second, err)
+	}
+}
+
+func TestKustoCatalogRangeExperimentBudgetDoesNotReturnUnverifiedPrefix(t *testing.T) {
+	const raw = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-%04d","run_id":"child-%d","latest_activity_at":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","has_metrics":true}`
+	const verified = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-0000","run_id":"observed","created_time":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:05:00Z"}`
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	calls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+				strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+				return `[]`, nil
+			}
+			batch := make([]string, maxCatalogWindowRows/2)
+			for i := range batch {
+				batch[i] = fmt.Sprintf(raw, calls*1000+i%1000, i/1000)
+			}
+			if calls == 0 {
+				batch = append(batch, verified)
+			}
+			calls++
+			if calls > 2 {
+				return "", fmt.Errorf("did not stop within the candidate budget")
+			}
+			return "[" + strings.Join(batch, ",") + "]", nil
+		},
+	}
+	got, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1})
+	if err != nil || len(got.Experiments) != 0 || !got.Truncated || !strings.Contains(strings.Join(got.Warnings, " "), "candidate scan budget") {
+		t.Fatalf("invalid budget result: %+v, %v", got, err)
 	}
 }
 

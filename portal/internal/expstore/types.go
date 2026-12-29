@@ -218,6 +218,8 @@ type RecordRunDataOptions struct {
 	IdempotencyKey   string
 	Command          string
 	RequestHash      string
+	// CreatedAtIsRegistration marks a generated creation timestamp on a newly inserted run.
+	CreatedAtIsRegistration bool `json:",omitempty"`
 }
 
 type RecordRunDataResult struct {
@@ -358,6 +360,7 @@ type SuccessOptions struct {
 
 type RunSearchRun struct {
 	RunRecord
+	WorkspaceID    string                `json:"-"`
 	LifecycleState string                `json:"lifecycle_state"`
 	Successful     bool                  `json:"successful"`
 	SuccessReasons []string              `json:"success_reasons,omitempty"`
