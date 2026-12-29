@@ -4,12 +4,88 @@
 package expkusto
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 )
+
+func TestWindowSeriesQueryRoundTripsAuthorizedScope(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	const workspace = `workspace'\`
+	const project = `project'\`
+	legacy := CatalogRunIdentity{
+		WorkspaceID: new(""), Project: project, ExperimentID: "exp", RunID: "legacy", RunGroupID: new(""),
+	}
+	scoped := CatalogRunIdentity{
+		WorkspaceID: new(workspace), Project: project, ExperimentID: "exp", RunID: "scoped", RunGroupID: new("group"),
+	}
+	for _, tt := range []struct {
+		name        string
+		identities  []CatalogRunIdentity
+		workspace   string
+		projects    []string
+		wantScopes  []string
+		errContains string
+	}{
+		{name: "explicit empty only", identities: []CatalogRunIdentity{legacy}, wantScopes: []string{""}},
+		{name: "mixed scopes", identities: []CatalogRunIdentity{scoped, legacy}, wantScopes: []string{"", workspace}},
+		{name: "fixed matching scope", identities: []CatalogRunIdentity{scoped}, workspace: workspace, wantScopes: []string{workspace}},
+		{name: "workspace outside fixed scope", identities: []CatalogRunIdentity{legacy}, workspace: workspace, errContains: "outside the query scope"},
+		{name: "project outside allowlist", identities: []CatalogRunIdentity{scoped}, projects: []string{"other"}, errContains: "outside the query scope"},
+		{name: "unspecified workspace", identities: []CatalogRunIdentity{
+			{Project: project, ExperimentID: "exp", RunID: "unknown", RunGroupID: new("")},
+		}, errContains: "requires a workspace and group"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query, err := BuildWindowSeriesCatalogQuery(CatalogQueryOptions{
+				WorkspaceID: tt.workspace, Projects: tt.projects, Start: start, End: start.Add(time.Hour), RunIdentities: tt.identities,
+			})
+			if tt.errContains != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.errContains) {
+					t.Fatalf("scope error = %v, want %q", err, tt.errContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, ok := strings.CutPrefix(query, exptelemetry.WindowMetricEventRowsFunction+"(dynamic(")
+			if !ok {
+				t.Fatalf("window function call not found: %s", query)
+			}
+			workspaceArg, args, ok := strings.Cut(args, "), dynamic(")
+			if !ok {
+				t.Fatalf("workspace scope argument not found: %s", query)
+			}
+			projectArg, args, ok := strings.Cut(args, "), dynamic(")
+			if !ok {
+				t.Fatalf("project scope argument not found: %s", query)
+			}
+			var workspaces, projects []string
+			if err := json.Unmarshal([]byte(workspaceArg), &workspaces); err != nil || !slices.Equal(workspaces, tt.wantScopes) {
+				t.Errorf("workspace argument %q: decoded %q, err=%v, want %q", workspaceArg, workspaces, err, tt.wantScopes)
+			}
+			if err := json.Unmarshal([]byte(projectArg), &projects); err != nil || !slices.Equal(projects, []string{project}) {
+				t.Errorf("project argument %q: decoded %q, err=%v, want [%q]", projectArg, projects, err, project)
+			}
+			keysArg, _, ok := strings.Cut(args, "), todatetime(")
+			var keys [][5]string
+			if !ok || json.Unmarshal([]byte(keysArg), &keys) != nil || len(keys) != len(tt.identities) {
+				t.Fatalf("invalid selected keys: %s", args)
+			}
+			for i, key := range keys {
+				id := tt.identities[i]
+				if want := [5]string{*id.WorkspaceID, id.Project, id.ExperimentID, *id.RunGroupID, id.RunID}; key != want {
+					t.Errorf("selected key = %q, want %q", key, want)
+				}
+			}
+		})
+	}
+}
 
 func TestBuildSeriesCatalogQueryUsesStableFunctionAndFilters(t *testing.T) {
 	query, err := BuildSeriesCatalogQuery(CatalogQueryOptions{

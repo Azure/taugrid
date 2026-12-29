@@ -106,13 +106,21 @@ func BuildWindowSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	}
 	slices.Sort(workspaces)
 	slices.Sort(scopedProjects)
+	workspaceJSON, err := json.Marshal(slices.Compact(workspaces))
+	if err != nil {
+		return "", fmt.Errorf("encode window series workspaces: %w", err)
+	}
+	projectJSON, err := json.Marshal(slices.Compact(scopedProjects))
+	if err != nil {
+		return "", fmt.Errorf("encode window series projects: %w", err)
+	}
 	keyJSON, err := json.Marshal(keys)
 	if err != nil {
 		return "", fmt.Errorf("encode window series identities: %w", err)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s(dynamic([%s]), dynamic([%s]), dynamic(%s), %s, %s)\n",
-		exptelemetry.WindowMetricEventRowsFunction, kqlStringList(slices.Compact(workspaces)), kqlStringList(slices.Compact(scopedProjects)),
+	fmt.Fprintf(&b, "%s(dynamic(%s), dynamic(%s), dynamic(%s), %s, %s)\n",
+		exptelemetry.WindowMetricEventRowsFunction, workspaceJSON, projectJSON,
 		keyJSON, kqlDateTime(opts.Start), kqlDateTime(opts.End))
 	b.WriteString("| where isnotempty(metric_name)\n")
 	b.WriteString("| extend series_key=tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster))\n")
