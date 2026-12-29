@@ -801,7 +801,7 @@ func TestAutoSearchDeduplicatesOnlyTheSameExperimentRun(t *testing.T) {
 	}
 	result := mergeRunSearchResults(
 		runSearchResponse{Runs: []sourcedRun{run("exp-a", "local")}},
-		runSearchResponse{Runs: []sourcedRun{run("exp-a", "kusto"), run("exp-b", "kusto")}}, 10)
+		runSearchResponse{Runs: []sourcedRun{run("exp-a", "kusto"), run("exp-b", "kusto")}}, "", 10)
 	if len(result.Runs) != 2 || result.Runs[0].Source != "local" || result.Runs[1].ExperimentID != "exp-b" {
 		t.Fatalf("lost distinct experiment or local precedence: %+v", result.Runs)
 	}
@@ -866,11 +866,58 @@ func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
 			}, Source: source}
 		}
 		local, remote := run("workspace-a", "local"), run("workspace-b", "kusto")
-		result := mergeRunSearchResults(runSearchResponse{Runs: []sourcedRun{local}}, runSearchResponse{Runs: []sourcedRun{remote}}, 10)
+		result := mergeRunSearchResults(runSearchResponse{Runs: []sourcedRun{local}}, runSearchResponse{Runs: []sourcedRun{remote}}, "workspace-a", 10)
 		if len(result.Runs) != 2 {
 			t.Fatalf("merge retained %d runs across distinct workspaces, want 2", len(result.Runs))
 		}
 	})
+}
+
+func TestAutoSearchKeepsVisibleTaglessLocalRecord(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+		RunID: "shared", Project: "fixture", ExperimentID: "exp-a", RunGroupID: "group-a",
+		CreatedAt: "2026-09-18T12:00:00Z",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "adx.jsonl")
+	if err := os.WriteFile(file, []byte(
+		`{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"group-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "auto", StorePath: store.Root, KustoMetricsFile: file, Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"no range", ""},
+		{"date window", "&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stellar/runs?project=fixture"+tt.query, nil))
+			var out runSearchResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+				t.Fatalf("unexpected run search: %d %s", rec.Code, rec.Body.String())
+			}
+			got := make(map[string]int)
+			for _, run := range out.Runs {
+				got[run.Source+"/"+run.RunGroupID]++
+			}
+			if len(out.Runs) != 1 || got["local/group-a"] != 1 {
+				t.Fatalf("run identities = %v, want only local/group-a", got)
+			}
+		})
+	}
 }
 
 func TestLegacyRemoteWindowMetricFiltersFailBeforeAutoFallback(t *testing.T) {

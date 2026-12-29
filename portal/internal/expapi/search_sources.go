@@ -82,7 +82,7 @@ func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.Ru
 	case "auto":
 		result, warnings, err := searchAutoSources(ctx, s.hasKustoSource(), "run", localSearch, kustoSearch,
 			func(local, kusto runSearchResponse) runSearchResponse {
-				return mergeRunSearchResults(local, kusto, opts.Limit)
+				return mergeRunSearchResults(local, kusto, opts.Workspace, opts.Limit)
 			})
 		result.Warnings = append(result.Warnings, warnings...)
 		return result, err
@@ -99,7 +99,7 @@ func (s *Server) validateLegacyWindowMetricFilters(source string, start time.Tim
 	return nil
 }
 
-func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchResponse {
+func mergeRunSearchResults(local, kusto runSearchResponse, localWorkspace string, limit int) runSearchResponse {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -109,7 +109,12 @@ func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchR
 	runs := append([]sourcedRun{}, local.Runs...)
 	seen := make(map[runMergeIdentity]bool, len(runs))
 	for _, run := range runs {
-		seen[runSearchIdentity(run)] = true
+		key := runSearchIdentity(run)
+		if key.workspace == "" {
+			// Workspace-scoped local search already admits runs without a workspace tag.
+			key.workspace = localWorkspace
+		}
+		seen[key] = true
 	}
 	added, duplicates := 0, 0
 	for _, run := range kusto.Runs {
