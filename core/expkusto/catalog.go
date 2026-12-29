@@ -120,11 +120,13 @@ func BuildWindowSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	b.WriteString("  extend finite=isfinite(value)\n")
 	b.WriteString("  | sort by finite desc, step desc nulls last, wall_time desc, event_id desc\n")
 	b.WriteString("  | extend sample_rank=row_number()\n")
-	b.WriteString("  | summarize first_activity_at=min(wall_time), latest_activity_at=max(wall_time), min_step=min(step), max_step=max(step), sample_count=count(), finite_count=countif(finite), arg_min(sample_rank, step, value) by workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster\n")
+	b.WriteString("  | summarize first_activity_at=min(wall_time), latest_activity_at=max(wall_time), min_step=min(step), max_step=max(step), sample_count=count(), finite_count=countif(finite), arg_min(sample_rank, step, value) by workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster, source_store_id\n")
+	b.WriteString("  | summarize first_activity_at=min(first_activity_at), latest_activity_at=max(latest_activity_at), min_step=min(min_step), max_step=max(max_step), sample_count=sum(sample_count), finite_count=sum(finite_count), arg_min(sample_rank, step, value), store_bounds=make_list(bag_pack('source_store_id', source_store_id, 'first_activity_at', first_activity_at, 'latest_activity_at', latest_activity_at)) by workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, cluster\n")
 	b.WriteString("  | project-away sample_rank\n")
 	b.WriteString("  | extend latest_step=iff(finite_count > 0, step, long(null)), latest_value=iff(finite_count > 0, value, real(null))\n")
 	b.WriteString("  | project-away step, value\n")
 	b.WriteString(")\n")
+	b.WriteString("| extend store_bounds=tostring(store_bounds)\n")
 	b.WriteString("| project-reorder workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, first_activity_at, latest_activity_at, min_step, max_step, sample_count, finite_count, latest_step, latest_value, cluster\n")
 	return b.String(), nil
 }
@@ -160,12 +162,13 @@ func BuildRunCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	}
 
 	var b strings.Builder
+	writeCatalogClusterScope(&b, opts, projects)
 	if len(opts.MetricNames) > 0 {
 		b.WriteString("let matching_catalog_runs = " + exptelemetry.SeriesCatalogRowsFunction + "()\n")
 		fmt.Fprintf(&b, "| where metric_name in (%s)\n", kqlStringList(opts.MetricNames))
 		b.WriteString("| distinct workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id;\n")
 	}
-	b.WriteString(exptelemetry.RunCatalogRowsFunction + "()\n")
+	writeCatalogRunSource(&b, opts)
 	if len(opts.MetricNames) > 0 {
 		b.WriteString("| join kind=inner matching_catalog_runs on workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id\n")
 	}
@@ -184,7 +187,8 @@ func BuildRunCatalogQuery(opts CatalogQueryOptions) (string, error) {
 			catalogStringAfter(kqlProjectColumn, opts.AfterProject),
 			kqlProjectColumn, kqlIdentity(opts.AfterProject), afterRun)
 	}
-	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), cursor_sort_at\n")
+	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), cursor_sort_at")
+	writeCatalogClusterProjection(&b, opts)
 	b.WriteString("| order by cursor_sort_at desc, " + kqlProjectColumn + " asc, run_id asc, run_group_id asc\n")
 	fmt.Fprintf(&b, "| take %d\n", opts.Limit)
 	return b.String(), nil
@@ -199,13 +203,14 @@ func BuildExperimentCatalogQuery(opts CatalogQueryOptions) (string, error) {
 		return "", fmt.Errorf("--after-experiment-id is required with --after-at")
 	}
 	var b strings.Builder
+	writeCatalogClusterScope(&b, opts, projects)
 	if len(opts.MetricNames) > 0 {
 		b.WriteString("let matching_catalog_runs = " + exptelemetry.SeriesCatalogRowsFunction + "()\n")
 		fmt.Fprintf(&b, "| where metric_name in (%s)\n", kqlStringList(opts.MetricNames))
 		b.WriteString("| distinct workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id;\n")
 	}
 	b.WriteString("let scoped_runs = materialize(\n")
-	b.WriteString(exptelemetry.RunCatalogRowsFunction + "()\n")
+	writeCatalogRunSource(&b, opts)
 	if len(opts.MetricNames) > 0 {
 		b.WriteString("| join kind=inner matching_catalog_runs on workspace_id, cluster, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id\n")
 	}
@@ -226,9 +231,39 @@ func BuildExperimentCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	fmt.Fprintf(&b, "| take %d;\n", opts.Limit)
 	b.WriteString("scoped_runs\n")
 	b.WriteString("| join kind=inner page_experiments on workspace_id, " + kqlProjectColumn + ", experiment_id\n")
-	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), experiment_cursor_at\n")
+	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, first_activity_at, latest_activity_at, first_metric_at, latest_metric_at, latest_observation_at, terminal_at, state, reason, message, durable_id, result_scope, owning_resource_kind, owning_resource_name, namespace, local_queue, cluster_queue, workload_kind, resource_uid, submit_time, created_time, kueue_admitted_time, pod_start_time, completion_time, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version, metric_series_count, has_metrics, has_lifecycle, metric_name='', step=long(null), wall_time=todatetime(latest_activity_at), value=real(null), unit='', source='', split='', metric_file_id='', metric_file_path='', tags=tostring(tags), experiment_cursor_at")
+	writeCatalogClusterProjection(&b, opts)
 	b.WriteString("| order by experiment_cursor_at desc, " + kqlProjectColumn + " asc, experiment_id asc, run_id asc\n")
 	return b.String(), nil
+}
+
+const catalogLogicalRunColumns = "workspace_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id"
+
+func writeCatalogClusterScope(b *strings.Builder, opts CatalogQueryOptions, projects []string) {
+	if opts.Start.IsZero() {
+		return
+	}
+	b.WriteString("let authorized_runs = materialize(\n" + exptelemetry.RunCatalogRowsFunction + "()\n")
+	writeCatalogScopeFilters(b, opts, projects, false)
+	writeCatalogRunIdentityFilter(b, opts.RunIdentities)
+	b.WriteString(");\nlet cluster_conflicts = authorized_runs\n")
+	b.WriteString("| summarize clusters=make_set(cluster, 2) by " + catalogLogicalRunColumns + "\n")
+	b.WriteString("| where array_length(clusters) > 1\n| project " + catalogLogicalRunColumns + ", ambiguous_cluster=true;\n")
+}
+
+func writeCatalogRunSource(b *strings.Builder, opts CatalogQueryOptions) {
+	if opts.Start.IsZero() {
+		b.WriteString(exptelemetry.RunCatalogRowsFunction + "()\n")
+		return
+	}
+	b.WriteString("authorized_runs\n| lookup kind=leftouter cluster_conflicts on " + catalogLogicalRunColumns + "\n")
+}
+
+func writeCatalogClusterProjection(b *strings.Builder, opts CatalogQueryOptions) {
+	if !opts.Start.IsZero() {
+		b.WriteString(", ambiguous_cluster=coalesce(ambiguous_cluster, false)")
+	}
+	b.WriteByte('\n')
 }
 
 func catalogStringAfter(column, value string) string {
@@ -314,6 +349,10 @@ func writeCatalogFilters(b *strings.Builder, opts CatalogQueryOptions, projects 
 		since, _ := catalogSinceExpression(opts.Since)
 		fmt.Fprintf(b, "| where latest_activity_at > %s\n", since)
 	}
+	writeCatalogScopeFilters(b, opts, projects, includeMetrics)
+}
+
+func writeCatalogScopeFilters(b *strings.Builder, opts CatalogQueryOptions, projects []string, includeMetrics bool) {
 	if opts.WorkspaceID != "" {
 		fmt.Fprintf(b, "| where workspace_id == %s\n", kqlIdentity(opts.WorkspaceID))
 	}

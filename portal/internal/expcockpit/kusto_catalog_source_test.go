@@ -162,6 +162,12 @@ func TestKustoCatalogRangeKeepsSameRunIDAcrossExperiments(t *testing.T) {
 					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_id":"shared","first_activity_at":"2026-09-18T18:15:00Z","latest_activity_at":"2026-09-18T18:20:00Z","state":"succeeded","completion_time":"2026-09-18T18:20:00Z","has_lifecycle":true}
 				]`, nil
 			}
+			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") {
+				return `[
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","metric_name":"loss","first_activity_at":"2026-09-18T18:05:00Z","latest_activity_at":"2026-09-18T18:10:00Z","latest_step":10,"latest_value":0.5,"store_bounds":"[{\"first_activity_at\":\"2026-09-18T18:05:00Z\",\"latest_activity_at\":\"2026-09-18T18:10:00Z\"}]"},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_id":"shared","metric_name":"accuracy","first_activity_at":"2026-09-18T18:15:00Z","latest_activity_at":"2026-09-18T18:20:00Z","latest_step":10,"latest_value":0.9,"store_bounds":"[{\"first_activity_at\":\"2026-09-18T18:15:00Z\",\"latest_activity_at\":\"2026-09-18T18:20:00Z\"}]"}
+				]`, nil
+			}
 			return `[
 				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","metric_name":"loss","first_activity_at":"2026-09-18T18:05:00Z","latest_activity_at":"2026-09-18T18:10:00Z","latest_step":10,"latest_value":0.5},
 				{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_id":"shared","metric_name":"accuracy","first_activity_at":"2026-09-18T18:15:00Z","latest_activity_at":"2026-09-18T18:20:00Z","latest_step":10,"latest_value":0.9}
@@ -331,6 +337,73 @@ func TestKustoCatalogRangeDoesNotFilterOnKnownPartialSamples(t *testing.T) {
 	got, err = source.SearchCatalogRuns(t.Context(), opts)
 	if err != nil || len(got.Runs) != 0 || len(got.Warnings) == 0 {
 		t.Fatalf("known partial coverage satisfied an exact filter: %+v, %v", got, err)
+	}
+}
+
+func TestKustoCatalogRangeRejectsCrossPageClusterAmbiguity(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if !strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
+				return `[]`, nil
+			}
+			// The catalog attaches an ambiguity bit even when the other cluster
+			// lies beyond the page and neither record has a metric series.
+			flag := strings.Index(query, "ambiguous_cluster")
+			page := strings.Index(query, "| order by cursor_sort_at")
+			if flag >= 0 && flag < page {
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","cluster":"a","created_time":"2026-09-28T10:20:00Z","has_lifecycle":true,"ambiguous_cluster":true},
+				{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"successor","cluster":"a","created_time":"2026-09-28T10:10:00Z","has_lifecycle":true}]`, nil
+			}
+			return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","cluster":"a","created_time":"2026-09-28T10:20:00Z","has_lifecycle":true},
+			{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"successor","cluster":"a","created_time":"2026-09-28T10:10:00Z","has_lifecycle":true}]`, nil
+		},
+	}
+	got, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1})
+	if err != nil || len(got.Runs) != 1 || got.Runs[0].RunID != "successor" ||
+		!strings.Contains(strings.Join(got.Warnings, " "), "ambiguous run identities") {
+		t.Fatalf("want unambiguous successor and a coverage warning, got %+v, %v", got, err)
+	}
+}
+
+func TestKustoCatalogRangeCannotMaskMissingSamplesAcrossSourceStores(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	var recovered bool
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","first_metric_at":"2026-09-28T10:05:00Z","latest_metric_at":"2026-09-28T10:25:00Z","has_metrics":true}]`, nil
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				if recovered {
+					return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","metric_name":"loss","sample_count":4,"finite_count":4,"latest_step":20,"max_step":20,"latest_value":0.1,"first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:25:00Z","store_bounds":"[{\"source_store_id\":\"healthy\",\"first_activity_at\":\"2026-09-28T10:05:00Z\",\"latest_activity_at\":\"2026-09-28T10:25:00Z\"},{\"source_store_id\":\"missing\",\"first_activity_at\":\"2026-09-28T10:10:00Z\",\"latest_activity_at\":\"2026-09-28T10:20:00Z\"}]"}]`, nil
+				}
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","metric_name":"loss","sample_count":2,"finite_count":2,"latest_value":0.1,"first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:25:00Z","store_bounds":"[{\"source_store_id\":\"healthy\",\"first_activity_at\":\"2026-09-28T10:05:00Z\",\"latest_activity_at\":\"2026-09-28T10:25:00Z\"}]"}]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+				return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_id":"shared","metric_name":"loss","source_store_id":"missing","first_activity_at":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T10:20:00Z"}]`, nil
+			default:
+				return "", fmt.Errorf("unexpected query: %s", query)
+			}
+		},
+	}
+	opts := expstore.RunSearchOptions{Start: start, End: start.Add(time.Hour)}
+	got, err := source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(got.Runs) != 1 || len(got.Runs[0].Metrics) != 0 ||
+		!strings.Contains(strings.Join(got.Warnings, " "), "coverage is incomplete") {
+		t.Fatalf("want admitted run without unverified cross-store metrics, got %+v, %v", got, err)
+	}
+	opts.MetricFilters = []expstore.MetricFilter{{MetricName: "loss", Field: "latest", Op: "<", Value: 0.2}}
+	got, err = source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(got.Runs) != 0 || len(got.Warnings) == 0 {
+		t.Fatalf("incomplete stores must not match an exact window filter: %+v, %v", got, err)
+	}
+	recovered = true
+	got, err = source.SearchCatalogRuns(t.Context(), opts)
+	if err != nil || len(got.Warnings) != 0 || len(got.Runs) != 1 || len(got.Runs[0].Metrics) != 1 ||
+		got.Runs[0].Metrics[0].LatestValue != 0.1 || got.Runs[0].Metrics[0].Count != 4 {
+		t.Fatalf("verified stores should expose only their combined statistic: %+v, %v", got, err)
 	}
 }
 

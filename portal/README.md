@@ -170,7 +170,9 @@ retained success evidence still uses the series catalog. If catalog evidence
 shows that original observations are missing from the selected window, the
 Portal reports partial coverage and does not use that run's partial statistics
 for exact filtering. If the same run identity is present in more than one
-cluster, the date search omits the ambiguous run and reports it as partial.
+cluster in the authorized catalog, the date search omits the ambiguous run
+and reports it as partial. Coverage is checked per source store, so another
+store's samples cannot mask a known missing observation.
 The legacy live ADX endpoints, including `source=auto` backed by a live remote,
 reject exact window metric filters rather than falling back to a different source.
 Unscoped Kusto experiment discovery also honors the configured discovery
@@ -191,8 +193,10 @@ remains. Review any warnings, then retry without `--after-file` to recheck files
 that could not be indexed. Historical searches flag incomplete coverage until
 the local index is ready, and omit window statistics for runs with unindexed
 files. The command builds the observation-time and value indexes and restores
-missing retained summaries used for lifecycle classification. It does not
-change the original metrics.
+missing retained summaries used for lifecycle classification. A file whose
+physical row count differs from the registered count is skipped with a warning
+by both index backfill and retained summary recovery. Neither changes the
+original metrics.
 
 The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
 to 30 days or both `start` and `end` aligned to whole UTC hours. It returns

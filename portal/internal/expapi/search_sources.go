@@ -71,7 +71,12 @@ func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.Ru
 		return withRunSource(result, "local"), err
 	}
 	kustoSearch := func() (runSearchResponse, error) {
-		result, err := s.baseKustoSource().SearchRuns(ctx, opts)
+		kusto := s.baseKustoSource()
+		search := kusto.SearchRuns
+		if source == "auto" {
+			search = kusto.SearchRunsForMerge
+		}
+		result, err := search(ctx, opts)
 		return withRunSource(result, "kusto"), err
 	}
 	switch source {

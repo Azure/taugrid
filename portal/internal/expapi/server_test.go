@@ -825,11 +825,12 @@ func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertRuns := func(t *testing.T, want map[string]int) {
+	const bounds = "&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"
+	assertRuns := func(t *testing.T, dateQuery string, want map[string]int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
-			"/api/stellar/runs?project=project-a&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z", nil))
+			"/api/stellar/runs?project=project-a"+dateQuery, nil))
 		var result runSearchResponse
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
 			t.Fatalf("run search returned %d: %s", rec.Code, rec.Body.String())
@@ -843,7 +844,9 @@ func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
 		}
 	}
 	t.Run("empty local store", func(t *testing.T) {
-		assertRuns(t, map[string]int{"kusto/g1/one": 1, "kusto/g2/two": 1})
+		want := map[string]int{"kusto/g1/one": 1, "kusto/g2/two": 1}
+		assertRuns(t, bounds, want)
+		assertRuns(t, "", want)
 	})
 	t.Run("prefer local only for a complete duplicate", func(t *testing.T) {
 		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{
@@ -856,7 +859,9 @@ func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		assertRuns(t, map[string]int{"local/g1/": 1, "kusto/g2/two": 1})
+		want := map[string]int{"local/g1/": 1, "kusto/g2/two": 1}
+		assertRuns(t, bounds, want)
+		assertRuns(t, "", want)
 	})
 	t.Run("workspace is part of the key", func(t *testing.T) {
 		run := func(workspace, source string) sourcedRun {

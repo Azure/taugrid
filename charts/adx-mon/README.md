@@ -284,7 +284,9 @@ updating Portal. It filters the requested workspace, project, complete run
 identity and observation window before selecting the latest revision per
 `event_id`. This relies on typed writers preserving those identity fields
 across revisions, and on the original event table covering the requested
-history. It creates no new table or materialized view. Existing `since`
+history. Keep the rendered function at the same revision as Portal: window
+coverage uses `source_store_id` to check the original events against each
+retained series. It creates no new table or materialized view. Existing `since`
 and exact reads continue to use their existing functions.
 
 The opt-in v1 experiment catalog creates three physical materialized views in

@@ -17,6 +17,6 @@ spec:
       | where workspace_id in (scope_workspaces) and ['project'] in (scope_projects) and wall_time >= lo and wall_time < hi
       | where tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (selected)
       | where isnotempty(event_id)
-      | summarize arg_max(exported_at, workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, step, wall_time, value, cluster) by event_id
+      | summarize arg_max(exported_at, workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, step, wall_time, value, cluster, source_store_id) by event_id
     }
 {{- end }}

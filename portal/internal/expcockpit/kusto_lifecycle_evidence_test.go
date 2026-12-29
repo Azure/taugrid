@@ -140,9 +140,18 @@ func TestKustoCatalogHistoryUsesRetainedSuccessEvidence(t *testing.T) {
 							return rowsJSON([]KustoMetricRow{good, low, otherGroup, outside})
 						}
 						if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") {
-							return rowsJSON(append(slices.Clone(display[:2]),
+							listed := append(slices.Clone(display[:2]),
 								sample(good, expkusto.RunStatusMetricName, terminalAt, 0, 1),
-								sample(low, expkusto.RunStatusMetricName, terminalAt, 0, 1)))
+								sample(low, expkusto.RunStatusMetricName, terminalAt, 0, 1))
+							for i := range listed {
+								row := &listed[i]
+								bounds, err := json.Marshal([]catalogStoreBounds{{First: row.FirstActivityAt, Last: row.LatestActivityAt}})
+								if err != nil {
+									return "", err
+								}
+								row.StoreBounds = string(bounds)
+							}
+							return rowsJSON(listed)
 						}
 						if !strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
 							return "", fmt.Errorf("unexpected catalog query: %s", query)

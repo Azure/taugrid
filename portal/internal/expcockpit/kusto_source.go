@@ -51,10 +51,13 @@ func KustoIngestionOrDefault(ingestion string) string {
 }
 
 type KustoMetricRow struct {
-	CatalogVersion      string   `json:"catalog_version,omitempty"`
-	WorkspaceID         string   `json:"workspace_id,omitempty"`
-	Cluster             string   `json:"cluster,omitempty"`
-	SourceStoreID       string   `json:"source_store_id"`
+	CatalogVersion      string `json:"catalog_version,omitempty"`
+	WorkspaceID         string `json:"workspace_id,omitempty"`
+	Cluster             string `json:"cluster,omitempty"`
+	AmbiguousCluster    bool   `json:"ambiguous_cluster,omitempty"`
+	SourceStoreID       string `json:"source_store_id"`
+	StoreBounds         string `json:"store_bounds,omitempty"`
+	parsedStoreBounds   []catalogStoreBounds
 	Project             string   `json:"project"`
 	ExperimentID        string   `json:"experiment_id"`
 	RunGroupID          string   `json:"run_group_id"`
@@ -662,10 +665,15 @@ func (s KustoSource) searchExperiments(ctx context.Context, opts expstore.Experi
 }
 
 func (s KustoSource) SearchRuns(ctx context.Context, opts expstore.RunSearchOptions) (expstore.RunSearchResult, error) {
-	return s.searchRuns(ctx, opts, false)
+	return s.searchRuns(ctx, opts, false, false)
 }
 
-func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOptions, canonical bool) (expstore.RunSearchResult, error) {
+// SearchRunsForMerge preserves full run identity for a subsequent local/remote merge.
+func (s KustoSource) SearchRunsForMerge(ctx context.Context, opts expstore.RunSearchOptions) (expstore.RunSearchResult, error) {
+	return s.searchRuns(ctx, opts, false, true)
+}
+
+func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOptions, canonical, preserveIdentity bool) (expstore.RunSearchResult, error) {
 	opts = normalizeKustoRunSearchOptions(opts)
 	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
 		return expstore.RunSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
@@ -714,7 +722,7 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 			successRows = fileCatalogSuccessRows(rows, candidates)
 		}
 	}
-	ranked := kustoRunSearchRuns(rows, evidence, successRows, opts, canonical || !opts.Start.IsZero(), s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
+	ranked := kustoRunSearchRuns(rows, evidence, successRows, opts, preserveIdentity || canonical || !opts.Start.IsZero(), s.sourcePath(), s.effectiveNow(), s.effectiveStaleAfter())
 	sort.SliceStable(ranked, func(i, j int) bool {
 		left, right := ranked[i], ranked[j]
 		if canonical {
@@ -1024,7 +1032,7 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	}
 	if !s.hasRemoteQuery() {
 		if strings.TrimSpace(s.MetricsFile) != "" {
-			return s.searchRuns(ctx, opts, true)
+			return s.searchRuns(ctx, opts, true, true)
 		}
 		return expstore.RunSearchResult{}, fmt.Errorf("typed run catalog requires a live Kusto query transport or Kusto metrics file")
 	}
@@ -1166,6 +1174,12 @@ type catalogMetricRows struct {
 	retained map[kustoSearchRunIdentity][]expstore.MetricSummaryRecord
 }
 
+type catalogStoreBounds struct {
+	StoreID string `json:"source_store_id"`
+	First   string `json:"first_activity_at"`
+	Last    string `json:"latest_activity_at"`
+}
+
 const (
 	catalogWindowCoverageWarning = "ADX window metric coverage is incomplete for one or more runs; catalog activity is present but original samples are missing."
 	catalogWindowClusterWarning  = "ADX window search omitted ambiguous run identities that span more than one cluster."
@@ -1179,6 +1193,7 @@ func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRo
 	type seriesKey struct {
 		run    kustoSearchRunIdentity
 		metric string
+		store  string
 	}
 	extend := func(bounds sampleBounds, row KustoMetricRow) sampleBounds {
 		if at := catalogTime(row.FirstActivityAt); !at.IsZero() && (bounds.first.IsZero() || at.Before(bounds.first)) {
@@ -1202,13 +1217,18 @@ func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRo
 			} else {
 				clusters[key] = cluster
 			}
+			if row.AmbiguousCluster {
+				ambiguous[key] = true
+			}
 		}
 	}
 	for _, row := range samples {
 		key := kustoSearchRunKey(row, true)
 		observed[key] = extend(observed[key], row)
-		metric := seriesKey{run: key, metric: row.MetricName}
-		series[metric] = extend(series[metric], row)
+		for _, bounds := range row.parsedStoreBounds {
+			metric := seriesKey{run: key, metric: row.MetricName, store: bounds.StoreID}
+			series[metric] = extend(series[metric], KustoMetricRow{FirstActivityAt: bounds.First, LatestActivityAt: bounds.Last})
+		}
 	}
 	inWindow := func(raw string) bool {
 		at := catalogTime(raw)
@@ -1222,7 +1242,9 @@ func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRo
 	}
 	for _, row := range evidence {
 		key := kustoSearchRunKey(row, true)
-		if !ambiguous[key] && missingEndpoint(series[seriesKey{run: key, metric: row.MetricName}], row.FirstActivityAt, row.LatestActivityAt) {
+		if !ambiguous[key] && missingEndpoint(series[seriesKey{
+			run: key, metric: row.MetricName, store: row.SourceStoreID,
+		}], row.FirstActivityAt, row.LatestActivityAt) {
 			incomplete[key] = true
 		}
 	}
@@ -1363,6 +1385,11 @@ func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, o
 		}
 		for _, row := range rows {
 			if strings.TrimSpace(row.ExperimentID) != "" && selected[kustoSearchRunKey(row, true)] {
+				if row.StoreBounds != "" {
+					if err := json.Unmarshal([]byte(row.StoreBounds), &row.parsedStoreBounds); err != nil {
+						return nil, fmt.Errorf("decode window source-store coverage: %w", err)
+					}
+				}
 				out = append(out, row)
 			}
 		}
