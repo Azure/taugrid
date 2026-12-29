@@ -122,7 +122,7 @@ func (s *Store) BackfillMeasurements(ctx context.Context, after string, limit in
 
 func (s *Store) pendingMeasurementFiles(ctx context.Context, after string, limit int) ([]MetricFileRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT f.file_id, f.path, f.format, f.run_id, r.project, r.run_group_id, f.created_at
+SELECT f.file_id, f.path, f.format, f.run_id, r.project, r.run_group_id, f.created_at, f.row_count
 FROM metric_files f JOIN runs r ON r.run_id = f.run_id
 WHERE f.file_id > ? AND (NOT EXISTS (SELECT 1 FROM metric_measurement_files ix WHERE ix.file_id = f.file_id)
   OR NOT EXISTS (SELECT 1 FROM metric_window_files w WHERE w.file_id = f.file_id)
@@ -135,7 +135,7 @@ ORDER BY f.file_id LIMIT ?`, after, limit)
 	var files []MetricFileRecord
 	for rows.Next() {
 		var file MetricFileRecord
-		if err := rows.Scan(&file.FileID, &file.Path, &file.Format, &file.RunID, &file.Project, &file.RunGroupID, &file.CreatedAt); err != nil {
+		if err := rows.Scan(&file.FileID, &file.Path, &file.Format, &file.RunID, &file.Project, &file.RunGroupID, &file.CreatedAt, &file.RowCount); err != nil {
 			return nil, err
 		}
 		files = append(files, file)
@@ -162,6 +162,9 @@ func (s *Store) backfillMeasurementFile(ctx context.Context, root *os.Root, file
 	data, err := parquet.OpenFile(input, stat.Size())
 	if err != nil {
 		return err
+	}
+	if data.NumRows() != file.RowCount {
+		return fmt.Errorf("Parquet row count %d does not match registered row count %d", data.NumRows(), file.RowCount)
 	}
 	column := data.Root().Column("wall_time")
 	if column == nil || !column.Leaf() || column.Type().String() != parquet.Timestamp(parquet.Microsecond).Type().String() {
@@ -193,12 +196,15 @@ func (s *Store) backfillMeasurementFile(ctx context.Context, root *os.Root, file
 			if err := readMetricWindowGroup(ctx, parquet.ConvertRowGroup(group, conv), buf, func(row windowMetricRow) error {
 				if !summarized {
 					builders.add(file, MetricRow{MetricName: row.MetricName, Step: row.Step, WallTime: row.WallTime, Value: row.Value}, ordinal)
-					ordinal++
 				}
+				ordinal++
 				return add(row)
 			}); err != nil {
 				return err
 			}
+		}
+		if ordinal != file.RowCount {
+			return fmt.Errorf("decoded row count %d does not match registered row count %d", ordinal, file.RowCount)
 		}
 		return nil
 	}); err != nil {

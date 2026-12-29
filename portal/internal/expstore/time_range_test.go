@@ -133,6 +133,80 @@ func TestHistoricalExperimentMatchesOneChildButSummarizesAll(t *testing.T) {
 	}
 }
 
+func TestBackfillMeasurementsRequiresRegisteredRowCount(t *testing.T) {
+	start := time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC)
+	wall := start.UnixMicro()
+	samples := []MetricRow{
+		{RunID: "run", MetricName: "loss", WallTime: &wall, Value: 0.1},
+		{RunID: "run", MetricName: "loss", WallTime: &wall, Value: 0.2},
+		{RunID: "run", MetricName: "loss", Value: 0.3},
+	}
+	for _, tt := range []struct {
+		name string
+		rows []MetricRow
+	}{
+		{"fewer rows", samples[:1]},
+		{"extra rows", samples},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			store, _, err := Init(ctx, dir, InitOptions{Name: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			const path = "old.parquet"
+			file := filepath.Join(dir, path)
+			if err := parquet.WriteFile(file, tt.rows); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
+				Run: RunRecord{RunID: "run", CreatedAt: start.Format(time.RFC3339)},
+				MetricFiles: []MetricFileRecord{{
+					FileID: "old", RunID: "run", Path: path, Format: "parquet",
+					SchemaVersion: MetricSchemaVersion, RowCount: 2, CreatedAt: start.Format(time.RFC3339),
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			read := func() RunSearchResult {
+				t.Helper()
+				out, err := store.SearchRuns(ctx, RunSearchOptions{Start: start, End: start.Add(time.Hour),
+					MetricFilters: []MetricFilter{{MetricName: "loss", Field: "count", Op: ">=", Value: 1}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			backfill, err := store.BackfillMeasurements(ctx, "", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := read()
+			if backfill.Indexed != 0 || !out.MeasurementIndexIncomplete || len(out.Runs) != 0 ||
+				len(backfill.Warnings) != 1 || !strings.Contains(backfill.Warnings[0], "row count") {
+				t.Fatalf("mismatched file: indexed=%d, coverage incomplete=%t, matches=%d, warnings=%v",
+					backfill.Indexed, out.MeasurementIndexIncomplete, len(out.Runs), backfill.Warnings)
+			}
+			if err := parquet.WriteFile(file, samples[1:]); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []int{1, 0} {
+				got, err := store.BackfillMeasurements(ctx, "", 1)
+				if err != nil || got.Indexed != want || len(got.Warnings) != 0 {
+					t.Fatalf("retry indexed %d, want %d without warnings: %+v, %v", got.Indexed, want, got, err)
+				}
+			}
+			out = read()
+			if out.MeasurementIndexIncomplete || len(out.Runs) != 1 || len(out.Runs[0].Metrics) != 1 ||
+				out.Runs[0].Metrics[0].Count != 1 || out.Runs[0].Metrics[0].LatestValue != 0.2 {
+				t.Fatalf("intact retry did not index exactly the timed sample: %+v", out)
+			}
+		})
+	}
+}
+
 func TestBackfillMeasurementsRestoresRetainedSuccessEvidence(t *testing.T) {
 	ctx := t.Context()
 	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "window"), InitOptions{Name: "fixture"})
