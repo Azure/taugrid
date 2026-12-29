@@ -5,6 +5,7 @@ package expstore
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/encoding/thrift"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 func TestHistoricalRunFiltersAndListsOnlyWindowMetrics(t *testing.T) {
@@ -142,11 +145,13 @@ func TestBackfillMeasurementsRequiresRegisteredRowCount(t *testing.T) {
 		{RunID: "run", MetricName: "loss", Value: 0.3},
 	}
 	for _, tt := range []struct {
-		name string
-		rows []MetricRow
+		name        string
+		rows        []MetricRow
+		wrongFooter bool
 	}{
-		{"fewer rows", samples[:1]},
-		{"extra rows", samples},
+		{"fewer rows", samples[:1], false},
+		{"extra rows", samples, false},
+		{"footer reports only registered rows", samples, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -160,6 +165,9 @@ func TestBackfillMeasurementsRequiresRegisteredRowCount(t *testing.T) {
 			file := filepath.Join(dir, path)
 			if err := parquet.WriteFile(file, tt.rows); err != nil {
 				t.Fatal(err)
+			}
+			if tt.wrongFooter {
+				rewriteParquetFooterRowCount(t, file, 2)
 			}
 			if _, err := store.RecordRunData(ctx, RecordRunDataOptions{
 				Run: RunRecord{RunID: "run", CreatedAt: start.Format(time.RFC3339)},
@@ -189,6 +197,14 @@ func TestBackfillMeasurementsRequiresRegisteredRowCount(t *testing.T) {
 				t.Fatalf("mismatched file: indexed=%d, coverage incomplete=%t, matches=%d, warnings=%v",
 					backfill.Indexed, out.MeasurementIndexIncomplete, len(out.Runs), backfill.Warnings)
 			}
+			retained, err := store.SearchRuns(ctx, RunSearchOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(retained.Runs) != 1 || len(retained.Runs[0].Metrics) != 0 ||
+				len(retained.Warnings) != 1 || !strings.Contains(retained.Warnings[0], "row count") {
+				t.Fatalf("no-range read trusted mismatched file: %+v", retained)
+			}
 			if err := parquet.WriteFile(file, samples[1:]); err != nil {
 				t.Fatal(err)
 			}
@@ -203,7 +219,37 @@ func TestBackfillMeasurementsRequiresRegisteredRowCount(t *testing.T) {
 				out.Runs[0].Metrics[0].Count != 1 || out.Runs[0].Metrics[0].LatestValue != 0.2 {
 				t.Fatalf("intact retry did not index exactly the timed sample: %+v", out)
 			}
+			retained, err = store.SearchRuns(ctx, RunSearchOptions{})
+			if err != nil || len(retained.Runs) != 1 || len(retained.Runs[0].Metrics) != 1 ||
+				retained.Runs[0].Metrics[0].Count != 2 || retained.Runs[0].Metrics[0].MinValue != 0.2 {
+				t.Fatalf("intact retry did not restore retained summary: %+v, %v", retained, err)
+			}
 		})
+	}
+}
+
+func rewriteParquetFooterRowCount(t *testing.T, path string, count int64) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := len(raw) - 8
+	start := end - int(binary.LittleEndian.Uint32(raw[end:]))
+	var metadata format.FileMetaData
+	if err := thrift.Unmarshal(&thrift.CompactProtocol{}, raw[start:end], &metadata); err != nil {
+		t.Fatal(err)
+	}
+	metadata.NumRows = count
+	footer, err := thrift.Marshal(&thrift.CompactProtocol{}, &metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := append(raw[:start], footer...)
+	file = binary.LittleEndian.AppendUint32(file, uint32(len(footer)))
+	file = append(file, "PAR1"...)
+	if err := os.WriteFile(path, file, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

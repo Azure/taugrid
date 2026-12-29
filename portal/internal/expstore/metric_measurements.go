@@ -152,19 +152,9 @@ func (s *Store) backfillMeasurementFile(ctx context.Context, root *os.Root, file
 		return err
 	}
 	defer input.Close()
-	stat, err := input.Stat()
+	data, err := openRegisteredMetricParquet(input, file.RowCount)
 	if err != nil {
 		return err
-	}
-	if !stat.Mode().IsRegular() {
-		return fmt.Errorf("metric file is not a regular file")
-	}
-	data, err := parquet.OpenFile(input, stat.Size())
-	if err != nil {
-		return err
-	}
-	if data.NumRows() != file.RowCount {
-		return fmt.Errorf("Parquet row count %d does not match registered row count %d", data.NumRows(), file.RowCount)
 	}
 	column := data.Root().Column("wall_time")
 	if column == nil || !column.Leaf() || column.Type().String() != parquet.Timestamp(parquet.Microsecond).Type().String() {
@@ -189,24 +179,13 @@ func (s *Store) backfillMeasurementFile(ctx context.Context, root *os.Root, file
 		return err
 	}
 	builders := metricSummaryBuilders{}
-	var ordinal int64
 	if err := indexMetricMeasurements(ctx, tx, file, func(add func(windowMetricRow) error) error {
-		buf := make([]windowMetricRow, 1024)
-		for _, group := range data.RowGroups() {
-			if err := readMetricWindowGroup(ctx, parquet.ConvertRowGroup(group, conv), buf, func(row windowMetricRow) error {
-				if !summarized {
-					builders.add(file, MetricRow{MetricName: row.MetricName, Step: row.Step, WallTime: row.WallTime, Value: row.Value}, ordinal)
-				}
-				ordinal++
-				return add(row)
-			}); err != nil {
-				return err
+		return readRegisteredMetricRows(ctx, data, conv, file.RowCount, func(row windowMetricRow, ordinal int64) error {
+			if !summarized {
+				builders.add(file, MetricRow{MetricName: row.MetricName, Step: row.Step, WallTime: row.WallTime, Value: row.Value}, ordinal)
 			}
-		}
-		if ordinal != file.RowCount {
-			return fmt.Errorf("decoded row count %d does not match registered row count %d", ordinal, file.RowCount)
-		}
-		return nil
+			return add(row)
+		})
 	}); err != nil {
 		return err
 	}
@@ -223,8 +202,49 @@ INSERT OR IGNORE INTO metric_summary_files(file_id, run_id, summarized_at) VALUE
 	return tx.Commit()
 }
 
-func readMetricWindowGroup(ctx context.Context, group parquet.RowGroup, buf []windowMetricRow, add func(windowMetricRow) error) (err error) {
-	reader := parquet.NewGenericRowGroupReader[windowMetricRow](group)
+func openRegisteredMetricParquet(input *os.File, rowCount int64) (*parquet.File, error) {
+	stat, err := input.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("metric file is not a regular file")
+	}
+	data, err := parquet.OpenFile(input, stat.Size())
+	if err != nil {
+		return nil, err
+	}
+	if data.NumRows() != rowCount {
+		return nil, fmt.Errorf("Parquet row count %d does not match registered row count %d", data.NumRows(), rowCount)
+	}
+	return data, nil
+}
+
+func readRegisteredMetricRows[T any](ctx context.Context, data *parquet.File, conv parquet.Conversion, rowCount int64, add func(T, int64) error) error {
+	buf := make([]T, 1024)
+	var ordinal int64
+	for _, group := range data.RowGroups() {
+		if err := readMetricGroup(ctx, parquet.ConvertRowGroup(group, conv), buf, func(row T) error {
+			if ordinal >= rowCount {
+				return fmt.Errorf("decoded row count exceeds registered row count %d", rowCount)
+			}
+			if err := add(row, ordinal); err != nil {
+				return err
+			}
+			ordinal++
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if ordinal != rowCount {
+		return fmt.Errorf("decoded row count %d does not match registered row count %d", ordinal, rowCount)
+	}
+	return ctx.Err()
+}
+
+func readMetricGroup[T any](ctx context.Context, group parquet.RowGroup, buf []T, add func(T) error) (err error) {
+	reader := parquet.NewGenericRowGroupReader[T](group)
 	defer func() { err = errors.Join(err, reader.Close()) }()
 	for {
 		if err := ctx.Err(); err != nil {

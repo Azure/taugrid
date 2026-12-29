@@ -126,16 +126,14 @@ func (s *Store) EnsureMetricSummaries(ctx context.Context) (MetricSummaryBackfil
 			continue
 		}
 		path := filepath.Join(s.Root, filepath.FromSlash(file.Path))
-		if _, err := os.Stat(path); err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("metric summary backfill skipped unreadable metric file %s: %v", file.Path, err))
-			continue
-		}
-		rows, err := parquet.ReadFile[MetricRow](path)
+		summaries, err := summarizeRegisteredMetricFile(ctx, path, file)
 		if err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("metric summary backfill skipped unparsable metric file %s: %v", file.Path, err))
+			if ctx.Err() != nil {
+				return result, ctx.Err()
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("metric summary backfill skipped metric file %s: %v", file.Path, err))
 			continue
 		}
-		summaries := SummarizeMetricRows(file, rows)
 		created, err := s.ensureMetricSummaryRecords(ctx, summaries, []MetricFileRecord{file})
 		if err != nil {
 			return result, err
@@ -144,6 +142,30 @@ func (s *Store) EnsureMetricSummaries(ctx context.Context) (MetricSummaryBackfil
 		result.Summaries += created
 	}
 	return result, nil
+}
+
+func summarizeRegisteredMetricFile(ctx context.Context, path string, file MetricFileRecord) (_ []MetricSummaryRecord, err error) {
+	input, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, input.Close()) }()
+	data, err := openRegisteredMetricParquet(input, file.RowCount)
+	if err != nil {
+		return nil, err
+	}
+	conversion, err := parquet.Convert(parquet.SchemaOf(new(MetricRow)), data.Schema())
+	if err != nil {
+		return nil, fmt.Errorf("project metric columns: %w", err)
+	}
+	builders := metricSummaryBuilders{}
+	if err := readRegisteredMetricRows(ctx, data, conversion, file.RowCount, func(row MetricRow, ordinal int64) error {
+		builders.add(file, row, ordinal)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return builders.summaries(), nil
 }
 
 func (s *Store) metricFilesMissingSummaries(ctx context.Context) ([]MetricFileRecord, error) {
