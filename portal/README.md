@@ -200,6 +200,10 @@ physical row count differs from the registered count is skipped with a warning
 by both index backfill and retained summary recovery. Neither changes the
 original metrics.
 
+A bookmarked RayJob detail URL without a time range reads the retained
+timeline for that resource UID, subject to the existing result limit. Explicit
+timeline ranges still apply and are preserved when returning to the Ray list.
+
 The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
 to 30 days or both `start` and `end` aligned to whole UTC hours. It returns
 HTTP 400 for an invalid window instead of substituting the default; values

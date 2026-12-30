@@ -39,33 +39,35 @@ function parseLocalDateTime(value: string) {
 }
 
 export function HistoryRangeControl({
-  value, onApply, defaultWindow = '24h', utcHourAligned = false,
+  value, onApply, defaultWindow = '24h', utcHourAligned = false, allowUnfiltered = false,
 }: {
   value: HistoryRangeValue;
   onApply: (range: HistoryRangeValue) => void;
   defaultWindow?: string;
   utcHourAligned?: boolean;
+  allowUnfiltered?: boolean;
 }) {
+  const fallbackWindow = allowUnfiltered ? 'all' : defaultWindow;
   const { since, start: appliedStart, end: appliedEnd, window: appliedWindow } = value;
   const [mode, setMode] = useState(rangeMode(value));
-  const [window, setWindow] = useState(appliedWindow ?? defaultWindow);
+  const [window, setWindow] = useState(appliedWindow ?? fallbackWindow);
   const [start, setStart] = useState(localDateTime(appliedStart));
   const [end, setEnd] = useState(localDateTime(appliedEnd));
   const [error, setError] = useState('');
 
   useEffect(() => {
     setMode(rangeMode({ since, start: appliedStart, end: appliedEnd }));
-    setWindow(appliedWindow ?? defaultWindow);
+    setWindow(appliedWindow ?? fallbackWindow);
     setStart(localDateTime(appliedStart));
     setEnd(localDateTime(appliedEnd));
     setError('');
-  }, [defaultWindow, since, appliedStart, appliedEnd, appliedWindow]);
+  }, [fallbackWindow, since, appliedStart, appliedEnd, appliedWindow]);
 
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
     if (mode === 'window') {
-      onApply({ window });
+      onApply(allowUnfiltered && window === 'all' ? {} : { window });
       return;
     }
     if (mode === 'legacy') {
@@ -103,7 +105,8 @@ export function HistoryRangeControl({
           setWindow(event.target.value);
         }
       }}>
-        {!presets.some(([duration]) => duration === window) && mode === 'window' && <option value={window}>{window || 'Invalid window'}</option>}
+        {allowUnfiltered && <option value="all">No time filter</option>}
+        {!(allowUnfiltered && window === 'all') && !presets.some(([duration]) => duration === window) && mode === 'window' && <option value={window}>{window || 'Invalid window'}</option>}
         {presets.map(([duration, label]) => <option key={duration} value={duration}>{label}</option>)}
         <option value="custom">Custom range</option>
         {mode === 'legacy' && <option value="legacy">Legacy range: {value.since}</option>}
@@ -148,13 +151,13 @@ export function useIncomingHistoryRange() {
   return (path: string) => historyRangeURL(path, range);
 }
 
-export function useHistoryRange(defaultWindow: string) {
+export function useHistoryRange(defaultWindow?: string) {
   const location = useLocation();
   const navigate = useNavigate();
   const current = new URLSearchParams(location.search);
   const hasRange = rangeKeys.some(name => current.has(name));
   const params = withRangeParams(new URLSearchParams(), current);
-  if (!hasRange) params.set('window', defaultWindow);
+  if (!hasRange && defaultWindow) params.set('window', defaultWindow);
   const value: HistoryRangeValue = current.has('since')
     ? { since: current.get('since') ?? '' }
     : current.has('start') || current.has('end')
@@ -162,7 +165,7 @@ export function useHistoryRange(defaultWindow: string) {
       : { window: params.get('window') ?? defaultWindow };
 
   useEffect(() => {
-    if (hasRange) return;
+    if (hasRange || !defaultWindow) return;
     const params = new URLSearchParams(location.search);
     params.set('window', defaultWindow);
     params.delete('cursor');
@@ -177,7 +180,8 @@ export function useHistoryRange(defaultWindow: string) {
     }
     const params = withRangeParams(new URLSearchParams(location.search), selection);
     params.delete('cursor');
-    navigate(location.pathname + `?${params}` + location.hash);
+    const query = params.toString();
+    navigate(location.pathname + (query ? `?${query}` : '') + location.hash);
   }
 
   return {

@@ -274,6 +274,15 @@ describe('Workload detail lifecycle', () => {
       expect(requests.every(url => !/[?&](window|start|end|since)=/.test(url))).toBe(true);
     });
 
+    it('opens a bookmarked Ray timeline without imposing a window', async () => {
+      const requests = renderRayHistory('/portal/ray/history/uid-1?workspace=flex');
+      await screen.findByText('ray-run');
+      expectRange(new URL(requests[0], 'https://portal.example'), {});
+      expectRange(currentURL(), {});
+      expectRange(linkURL('← Ray'), {});
+      expect(screen.getByLabelText('History window')).toHaveDisplayValue('No time filter');
+    });
+
     it('filters the durable Ray timeline and preserves its range on the back link', async () => {
       const requests = renderRayHistory('/portal/ray/history/uid-1?workspace=flex&window=24h&cursor=stale');
       const user = userEvent.setup();
@@ -292,6 +301,11 @@ describe('Workload detail lifecycle', () => {
       const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
       await waitFor(() => expect(requests.some(url => url.includes('/api/portal/ray/history/uid-1') &&
         url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+
+      await user.selectOptions(screen.getByLabelText('History window'), 'all');
+      await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+      await waitFor(() => expectRange(new URL(requests.at(-1)!, 'https://portal.example'), {}));
+      expectRange(linkURL('← Ray'), {});
     });
   });
 

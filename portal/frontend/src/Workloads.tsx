@@ -202,10 +202,10 @@ export function RayBoard() {
 }
 export function RayHistoryBoard() {
   const { resourceUID = '' } = useParams();
-  const historyRange = useHistoryRange('24h');
+  const historyRange = useHistoryRange();
   const query = useBoard<RayHistory>(historyRange.path('/api/portal/ray/history/' + encodeURIComponent(resourceUID)), !!resourceUID);
   return <><ScopedLink to={historyRangeURL('/portal/ray', historyRange.params)} className="back">← Ray</ScopedLink><PageTitle title="RayJob history">Durable lifecycle from ADX. This page does not read Kubernetes, so it remains available after RayCluster cleanup.</PageTitle>
-    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="24h"/>
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} allowUnfiltered/>
     <BoardResult query={query} label="Durable RayJob history">{snap => {
       const last = snap.events?.at(-1);
       return !last ? <Empty>No durable lifecycle observations found.</Empty> : <><h2>Durable run metadata</h2><KV rows={[
