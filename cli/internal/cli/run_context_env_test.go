@@ -91,7 +91,7 @@ func TestLifecycleConnectionHonoursEnvContext(t *testing.T) {
 	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
 		Workspace: "cached", ContextName: "cached-cluster", KubeconfigPath: "/tmp/cached-kubeconfig",
 	}}
-	resolvedContext, _, restore, err := resolveRunLifecycleConnectionWithEnsurer(
+	route, restore, err := resolveRunLifecycleConnectionWithEnsurer(
 		cmd,
 		kubeContext,
 		namespace,
@@ -110,8 +110,8 @@ func TestLifecycleConnectionHonoursEnvContext(t *testing.T) {
 		t.Fatalf("$%s named the cluster, so the connection cache must not be consulted; got %d calls",
 			tauContextEnv, ensurer.calls)
 	}
-	if resolvedContext != "named-by-env" {
-		t.Fatalf("resolved context = %q, want the value from $%s", resolvedContext, tauContextEnv)
+	if route.KubeContext != "named-by-env" {
+		t.Fatalf("resolved context = %q, want the value from $%s", route.KubeContext, tauContextEnv)
 	}
 }
 
@@ -138,7 +138,7 @@ func TestLifecycleVerbsReportDescriptorContextConflict(t *testing.T) {
 		t.Fatalf("parse flags: %v", err)
 	}
 
-	_, _, _, err = resolveRunLifecycleConnectionWithEnsurer(
+	_, _, err = resolveRunLifecycleConnectionWithEnsurer(
 		cmd,
 		flags.kubeContext,
 		flags.namespace,
@@ -175,7 +175,7 @@ func TestLifecycleVerbsAcceptTypedContextOverDescriptor(t *testing.T) {
 		t.Fatalf("parse flags: %v", err)
 	}
 
-	resolvedContext, _, restore, err := resolveRunLifecycleConnectionWithEnsurer(
+	route, restore, err := resolveRunLifecycleConnectionWithEnsurer(
 		cmd,
 		flags.kubeContext,
 		flags.namespace,
@@ -189,8 +189,8 @@ func TestLifecycleVerbsAcceptTypedContextOverDescriptor(t *testing.T) {
 		t.Fatalf("a typed --context must settle the conflict: %v", err)
 	}
 	defer restore()
-	if resolvedContext != "chosen-by-flag" {
-		t.Fatalf("resolved context = %q, want the typed flag value", resolvedContext)
+	if route.KubeContext != "chosen-by-flag" {
+		t.Fatalf("resolved context = %q, want the typed flag value", route.KubeContext)
 	}
 }
 

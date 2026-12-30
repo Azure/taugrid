@@ -25,7 +25,7 @@ var newServeRunner = func(kubeContext string) kubeRawRunner {
 }
 
 var newServeConnectionEnsurer = defaultServeConnectionEnsurer
-var fetchServeWorkspace = fetchWorkspace
+var fetchServeWorkspace runLifecycleWorkspaceFetcher
 
 func defaultServeConnectionEnsurer(cmd *cobra.Command) runConnectionEnsurer {
 	manager := defaultRunConnectionManager(cmd)

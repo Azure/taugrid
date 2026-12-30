@@ -321,16 +321,16 @@ func probeRunLogsRoute(ctx context.Context, hooks runLogsDiscoveryHooks, route r
 func defaultRunLogsDiscoveryHooks(cmd *cobra.Command, connection *runLifecycleConnectionFlags) runLogsDiscoveryHooks {
 	return runLogsDiscoveryHooks{
 		connected: func() (runLogsRoute, error) {
-			resolvedContext, namespace, restore, err := connection.resolve(cmd)
+			resolved, restore, err := connection.resolve(cmd)
 			if err != nil {
 				return runLogsRoute{}, err
 			}
 			route := runLogsRoute{
 				Workspace:       connection.workspace,
-				SystemNamespace: connection.systemNamespace,
-				KubeContext:     resolvedContext,
+				SystemNamespace: resolved.SystemNamespace,
+				KubeContext:     resolved.KubeContext,
 				Kubeconfig:      activeKubeconfigPath(),
-				Namespace:       namespace,
+				Namespace:       resolved.Namespace,
 			}
 			restore()
 			return route, nil

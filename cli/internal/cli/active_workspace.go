@@ -142,14 +142,21 @@ func (r activeWorkspaceResolver) Resolve(cmd *cobra.Command, request activeWorks
 		}
 		resolution.restore = restore
 	}
-	if r.fetchWorkspace == nil {
-		resolution.Restore()
-		return activeWorkspaceResolution{}, fmt.Errorf("TauWorkspace fetcher is required")
-	}
-	workspaceStatus, err := r.fetchWorkspace(
+	systemNamespaceTarget, err := resolveSystemNamespaceForSource(
 		cmd,
 		kubeContext,
-		systemNamespaceForConnection(cmd, connection),
+		connection,
+		request.Source,
+	)
+	if err != nil {
+		resolution.Restore()
+		return activeWorkspaceResolution{}, err
+	}
+	workspaceStatus, err := fetchWorkspaceWithOverride(
+		r.fetchWorkspace,
+		cmd,
+		kubeContext,
+		systemNamespaceTarget,
 		workspaceName,
 	)
 	if err != nil {

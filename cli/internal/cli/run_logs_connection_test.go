@@ -259,13 +259,13 @@ func TestRunLifecyclePreservesVerifiedSystemNamespace(t *testing.T) {
 	ensurer := &fakeRunConnectionEnsurer{connection: workspaceconnection.ActiveConnection{
 		ContextName: "worker", Namespace: "research", SystemNamespace: "verified-system",
 	}}
-	kubeContext, namespace, restore, err := flags.resolveWithEnsurer(cmd, ensurer)
+	route, restore, err := flags.resolveWithEnsurer(cmd, ensurer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer restore()
-	if kubeContext != "worker" || namespace != "research" || flags.systemNamespace != "verified-system" || ensurer.calls != 1 {
-		t.Fatalf("route = %s/%s, system namespace = %s, calls = %d", kubeContext, namespace, flags.systemNamespace, ensurer.calls)
+	if route.KubeContext != "worker" || route.Namespace != "research" || route.SystemNamespace != "verified-system" || ensurer.calls != 1 {
+		t.Fatalf("route = %#v, calls = %d", route, ensurer.calls)
 	}
 }
 

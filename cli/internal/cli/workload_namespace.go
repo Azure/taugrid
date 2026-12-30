@@ -44,8 +44,13 @@ type workspaceDiscoverer func(*cobra.Command, string) (tauworkspace.Workspace, e
 var workloadNamespaceDiscoverer workspaceDiscoverer
 
 func resolveWorkloadNamespace(cmd *cobra.Command, kubeContext, namespace string) (string, error) {
+	ns, _, err := resolveWorkloadNamespaceWithSystemNamespace(cmd, kubeContext, namespace)
+	return ns, err
+}
+
+func resolveWorkloadNamespaceWithSystemNamespace(cmd *cobra.Command, kubeContext, namespace string) (string, string, error) {
 	if ns := strings.TrimSpace(namespace); ns != "" {
-		return ns, nil
+		return ns, "", nil
 	}
 	discoverer := workloadNamespaceDiscoverer
 	if discoverer == nil {
@@ -53,12 +58,17 @@ func resolveWorkloadNamespace(cmd *cobra.Command, kubeContext, namespace string)
 	}
 	discovered, err := discoverer(cmd, kubeContext)
 	if err != nil {
-		return requireWorkloadNamespace(namespace)
+		ns, reqErr := requireWorkloadNamespace(namespace)
+		return ns, "", reqErr
 	}
 	ns := strings.TrimSpace(firstNonEmpty(
 		discovered.Status.Target.ResolvedNamespace,
 		discovered.Spec.Target.Namespace,
 		discovered.Metadata.Name,
 	))
-	return requireWorkloadNamespace(ns)
+	resolved, err := requireWorkloadNamespace(ns)
+	if err != nil {
+		return "", "", err
+	}
+	return resolved, strings.TrimSpace(discovered.Metadata.Namespace), nil
 }
