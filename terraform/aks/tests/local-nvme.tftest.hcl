@@ -64,6 +64,14 @@ run "enabled" {
   }
 
   assert {
+    condition = (
+      yamldecode(local_file.local_csi_driver_values[0].content).resources.driver.limits.memory == "2Gi" &&
+      yamldecode(local_file.local_csi_driver_values[0].content).scalability.csiProvisioner.workerThreads == 10
+    )
+    error_message = "The provisioner must cap concurrent volume calls at 10 and the driver must have a 2Gi memory limit, so a burst of deletes can't OOM-loop the driver."
+  }
+
+  assert {
     condition     = contains(terraform_data.install_local_csi_driver[0].triggers_replace, "0.4.1")
     error_message = "Changing the pinned chart version must reinstall the driver."
   }

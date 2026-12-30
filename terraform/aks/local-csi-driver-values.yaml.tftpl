@@ -11,3 +11,10 @@ daemonset:
               operator: NotIn
               values:
                 - FlexNodes
+resources:
+  driver:
+    limits:
+      memory: 2Gi
+scalability:
+  csiProvisioner:
+    workerThreads: 10
