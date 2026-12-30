@@ -957,3 +957,21 @@ tests:
       - matchRegex:
           path: spec.template.spec.volumes[?(@.name=="custom-config")].secret.secretName
           pattern: '^gpu-monitoring-gpu-[a-f0-9]{10}$'
+
+  - it: omits imagePullSecrets by default
+    documentSelector:
+      path: metadata.name
+      value: gpu-monitoring-a100
+    asserts:
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: renders imagePullSecrets on every enabled SKU DaemonSet when configured
+    set:
+      imagePullSecrets:
+        - name: registry-creds
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: registry-creds

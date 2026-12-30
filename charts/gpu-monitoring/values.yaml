@@ -3,6 +3,8 @@ image:
   tag: v0.8.19
   pullPolicy: IfNotPresent
 
+imagePullSecrets: []
+
 nameOverride: ""
 fullnameOverride: ""
 
