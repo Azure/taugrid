@@ -702,22 +702,23 @@ func newRunCancelCmd() *cobra.Command {
 		Long: `Delete the named Job or RayJob, then wait until the compute is actually
 released.
 
-Deleting a RayJob does not free the node. KubeRay's RayJob deletion path only
-stops the Ray job and removes its finalizer; the RayCluster goes away through
-Kubernetes owner-reference garbage collection, and its pods then drain through
-a 600s termination grace period. "kubectl delete rayjob" returns seconds before
-any of that completes.
+Deleting a Job or RayJob does not immediately free the node. For batch/v1 Jobs,
+Kubernetes garbage-collects the Job's pods asynchronously while they drain
+through their termination grace period (600s by default, or longer with metrics
+offload). For RayJobs, KubeRay's deletion path only stops the Ray job and
+removes its finalizer; the RayCluster goes away through Kubernetes
+owner-reference garbage collection before its pods drain through the same
+termination grace period. "kubectl delete" returns before any of that completes.
 
-That matters because those still-running pods are no longer attached to a
+That matters because those still-terminating pods are no longer attached to a
 tracked Kueue Workload, so quota looks free while the node is not. Resubmitting
-immediately gets admitted, lands on an occupied node, and Ray's autoscaler
-wedges with "No available node types can fulfill cluster constraint" with no
-error and no timeout. So cancel waits by default, and reports what it is
-waiting on. Pass --wait=false to skip the wait; tau will then say explicitly
-that teardown is incomplete.
+immediately gets admitted against freed quota and lands on an occupied node
+(Unschedulable for Jobs, or a wedged Ray autoscaler for RayJobs). So cancel
+waits by default, and reports what it is waiting on. Pass --wait=false to skip
+the wait; tau will then say explicitly that teardown is incomplete.
 
-If the RayCluster outlives its owner, nothing in KubeRay will collect it, so
-the wait times out with a non-zero exit and the command to remove it by hand.
+If pods or a RayCluster do not drain before --teardown-timeout, the wait times
+out with a non-zero exit and the kubectl command to inspect or remove them.
 
 Kueue's Job-integration controller observes the deletion and cleans up the
 associated Workload object automatically; we don't need to delete the Workload
@@ -751,17 +752,31 @@ clusters directly during cancel.`,
 	}
 	connection.add(cmd)
 	cmd.Flags().DurationVar(&timeout, "timeout", defaultManagerCleanupTimeout, "maximum time to wait for MultiKueue manager Workloads to disappear after delete")
-	cmd.Flags().DurationVar(&interval, "interval", defaultManagerCleanupInterval, "poll interval while waiting for MultiKueue cleanup and for the RayCluster and its pods to be released")
-	cmd.Flags().BoolVar(&wait, "wait", true, "wait until the RayCluster and its pods are gone before reporting success")
-	cmd.Flags().DurationVar(&teardownTimeout, "teardown-timeout", defaultComputeReleaseTimeout, "maximum time to wait for the RayCluster and its pods to be released (covers the 600s pod termination grace period)")
+	cmd.Flags().DurationVar(&interval, "interval", defaultManagerCleanupInterval, "poll interval while waiting for MultiKueue cleanup and for Job pods or the RayCluster and its pods to be released")
+	cmd.Flags().BoolVar(&wait, "wait", true, "wait until Job pods or the RayCluster and its pods are gone before reporting success")
+	cmd.Flags().DurationVar(&teardownTimeout, "teardown-timeout", defaultComputeReleaseTimeout, "maximum time to wait for Job pods or the RayCluster and its pods to be released (covers the 600s pod termination grace period)")
 	return cmd
 }
 
+type deletedWorkloads struct {
+	RayJob bool
+	Job    bool
+}
+
 func deleteWorkload(ctx context.Context, r kubeRawRunner, name, ns string, w io.Writer) error {
+	_, err := deleteWorkloadWithResult(ctx, r, name, ns, w)
+	return err
+}
+
+func deleteWorkloadWithResult(ctx context.Context, r kubeRawRunner, name, ns string, w io.Writer) (deletedWorkloads, error) {
+	var deleted deletedWorkloads
 	out, rayErr := r.Raw(ctx,
 		[]string{"-n", ns, "delete", "rayjob.ray.io", name, "--ignore-not-found"}, nil)
 	if out != "" {
 		fmt.Fprint(w, out)
+	}
+	if rayErr == nil && strings.TrimSpace(out) != "" {
+		deleted.RayJob = true
 	}
 	if rayErr != nil && isUnknownResourceError(rayErr) {
 		rayErr = nil
@@ -775,6 +790,9 @@ func deleteWorkload(ctx context.Context, r kubeRawRunner, name, ns string, w io.
 	if out != "" {
 		fmt.Fprint(w, out)
 	}
+	if jobErr == nil && strings.TrimSpace(out) != "" {
+		deleted.Job = true
+	}
 	if jobErr != nil && isExactObjectNotFound(jobErr, name, "job.batch", "jobs.batch") {
 		jobErr = nil
 	}
@@ -787,9 +805,9 @@ func deleteWorkload(ctx context.Context, r kubeRawRunner, name, ns string, w io.
 	}
 
 	if rayErr != nil {
-		return rayErr
+		return deleted, rayErr
 	}
-	return jobErr
+	return deleted, jobErr
 }
 
 func cancelWorkload(ctx context.Context, r kubeRawRunner, name, ns string, w io.Writer, opts cancelWorkloadOptions, hooks cancelWorkloadHooks) error {

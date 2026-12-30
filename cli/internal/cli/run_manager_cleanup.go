@@ -62,13 +62,20 @@ func deleteWorkloadAndWaitForManagerCleanup(ctx context.Context, r kubeRawRunner
 	if capturedCluster == "" {
 		capturedCluster = before.RayClusterName
 	}
-	if err := deleteWorkload(ctx, r, name, ns, w); err != nil {
+	deleted, err := deleteWorkloadWithResult(ctx, r, name, ns, w)
+	if err != nil {
 		return err
 	}
 	if err := waitForManagerCleanup(ctx, r, name, ns, before, beforeErr, opts, hooks); err != nil {
 		return err
 	}
-	return waitForComputeRelease(ctx, r, ns, name, capturedCluster, w, opts.Release, computeReleaseHooks{
+	checkJobPods := before.JobFound || deleted.Job
+	checkRay := before.RayJob.Found || capturedCluster != "" || deleted.RayJob || !checkJobPods
+	return waitForComputeReleaseTarget(ctx, r, ns, name, computeReleaseTarget{
+		RayClusterName: capturedCluster,
+		CheckRay:       checkRay,
+		CheckJobPods:   checkJobPods,
+	}, w, opts.Release, computeReleaseHooks{
 		wait: hooks.wait,
 		now:  hooks.now,
 	})
