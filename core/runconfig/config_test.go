@@ -403,6 +403,476 @@ run:
 	}
 }
 
+func TestParseAcceptsSourceDirForDirectJob(t *testing.T) {
+	cfg, err := parse([]byte(`name: source-dir-default
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: ./src
+    image: example.azurecr.io/rl-src:dev
+`), "tau.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Run.Source == nil || cfg.Run.Source.Dir != "./src" || cfg.Run.Source.Image != "example.azurecr.io/rl-src:dev" || cfg.Run.Source.Path != DefaultSourcePath {
+		t.Fatalf("source = %+v", cfg.Run.Source)
+	}
+	if err := cfg.ValidateExecution("job"); err != nil {
+		t.Fatalf("validate job execution: %v", err)
+	}
+	pinned, err := cfg.Run.Source.PinDigest("sha256:" + strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("PinDigest: %v", err)
+	}
+	if pinned != "example.azurecr.io/rl-src@sha256:"+strings.Repeat("a", 64) {
+		t.Fatalf("pinned = %q", pinned)
+	}
+	if _, err := cfg.Run.Source.PinDigest("sha256:short"); err == nil {
+		t.Fatal("expected invalid digest rejection")
+	}
+
+	explicit, err := parse([]byte(`name: source-dir-explicit
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: src
+    image: example.azurecr.io/rl-src
+    path: /opt/rl
+`), "tau.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit.Run.Source.Path != "/opt/rl" {
+		t.Fatalf("explicit path = %q, want /opt/rl", explicit.Run.Source.Path)
+	}
+}
+
+func TestSourceDirFailsClosed(t *testing.T) {
+	digest := strings.Repeat("f", 64)
+	tests := []struct {
+		name string
+		src  Source
+		want string
+	}{
+		{
+			name: "digest pinned image with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src@sha256:" + digest},
+			want: "must not include an @sha256 digest",
+		},
+		{
+			name: "tagged and digested image with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev@sha256:" + digest},
+			want: "must not include an @sha256 digest",
+		},
+		{
+			name: "missing image with dir",
+			src:  Source{Dir: "./src"},
+			want: "valid OCI image reference without an @sha256 digest",
+		},
+		{
+			name: "implicit registry with dir",
+			src:  Source{Dir: "./src", Image: "rl-src:dev"},
+			want: "valid OCI image reference without an @sha256 digest",
+		},
+		{
+			name: "whitespace only dir",
+			src:  Source{Dir: "   ", Image: "example.azurecr.io/rl-src:dev"},
+			want: "run.source.dir",
+		},
+		{
+			name: "surrounding whitespace dir",
+			src:  Source{Dir: " ./src ", Image: "example.azurecr.io/rl-src:dev"},
+			want: "run.source.dir",
+		},
+		{
+			name: "relative source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "workspace"},
+			want: "clean absolute path",
+		},
+		{
+			name: "hidden staging path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/tau-source/app"},
+			want: "hidden by Tau's staging volume",
+		},
+		{
+			name: "whitespace in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/workspace\nRUN id"},
+			want: "whitespace",
+		},
+		{
+			name: "space in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/my project"},
+			want: "whitespace",
+		},
+		{
+			name: "variable expansion in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/$PROJECT/src"},
+			want: "variable expansion",
+		},
+		{
+			name: "braced variable expansion in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/${PROJECT}/src"},
+			want: "variable expansion",
+		},
+		{
+			name: "double quote in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: `/opt/"proj"/src`},
+			want: "quotes",
+		},
+		{
+			name: "single quote in source path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/opt/'proj'/src"},
+			want: "quotes",
+		},
+		{
+			name: "bin system path with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/bin"},
+			want: "system path /bin",
+		},
+		{
+			name: "bin subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/bin/app"},
+			want: "system path /bin",
+		},
+		{
+			name: "usr subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/usr/local/src"},
+			want: "system path /usr",
+		},
+		{
+			name: "etc subdirectory with dir",
+			src:  Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: "/etc/app"},
+			want: "system path /etc",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Entrypoint: "train.py", Run: Run{Source: &tt.src}}
+			err := cfg.ValidateDirect()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("ValidateDirect error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPrebuiltSourcePreservesLiteralPathWithSpaces(t *testing.T) {
+	digest := strings.Repeat("d", 64)
+	for _, literalPath := range []string{"/opt/my project", "/opt/$PROJECT/src"} {
+		t.Run(literalPath, func(t *testing.T) {
+			cfg, err := parse([]byte(fmt.Sprintf(`name: prebuilt-literal-path
+engine: job
+entrypoint: train.py
+run:
+  source:
+    image: example.azurecr.io/research-source@sha256:%s
+    path: %q
+`, digest, literalPath)), "tau.yaml")
+			if err != nil {
+				t.Fatalf("prebuilt source with literal path %q should remain valid: %v", literalPath, err)
+			}
+			if cfg.Run.Source == nil || cfg.Run.Source.Path != literalPath {
+				t.Fatalf("source = %+v, want path %q", cfg.Run.Source, literalPath)
+			}
+			if err := cfg.ValidateExecution("job"); err != nil {
+				t.Fatalf("ValidateExecution(job): %v", err)
+			}
+		})
+	}
+}
+
+func TestSourceDirRejectsWorkingDirExcludes(t *testing.T) {
+	_, err := parse([]byte(`name: source-dir-excludes
+engine: job
+entrypoint: train.py
+run:
+  source:
+    dir: ./src
+    image: example.azurecr.io/rl-src:dev
+  working_dir_excludes:
+    - ".venv"
+    - "data/**"
+`), "tau.yaml")
+	if err == nil || !strings.Contains(err.Error(), ".dockerignore") {
+		t.Fatalf("parse error = %v, want .dockerignore guidance", err)
+	}
+
+	cfg := Config{
+		Entrypoint: "train.py",
+		Run: Run{
+			Source:             &Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: DefaultSourcePath},
+			WorkingDirExcludes: []string{"checkpoints"},
+		},
+	}
+	if err := cfg.ValidateExecution("job"); err == nil || !strings.Contains(err.Error(), ".dockerignore") {
+		t.Fatalf("ValidateExecution error = %v, want .dockerignore guidance", err)
+	}
+}
+
+func TestSourceDirRejectsRuntimeImageCollision(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	tests := []struct {
+		name         string
+		sourceImage  string
+		runtimeImage string
+		wantErr      bool
+	}{
+		{
+			name:         "exact tag match",
+			sourceImage:  "example.azurecr.io/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "implicit latest on source matches explicit latest on runtime",
+			sourceImage:  "example.azurecr.io/rl-app",
+			runtimeImage: "example.azurecr.io/rl-app:latest",
+			wantErr:      true,
+		},
+		{
+			name:         "explicit latest on source matches implicit latest on runtime",
+			sourceImage:  "example.azurecr.io/rl-app:latest",
+			runtimeImage: "example.azurecr.io/rl-app",
+			wantErr:      true,
+		},
+		{
+			name:         "implicit latest on both",
+			sourceImage:  "example.azurecr.io/rl-app",
+			runtimeImage: "example.azurecr.io/rl-app",
+			wantErr:      true,
+		},
+		{
+			name:         "docker hub canonical library match",
+			sourceImage:  "docker.io/library/python:latest",
+			runtimeImage: "python",
+			wantErr:      true,
+		},
+		{
+			name:         "tagged and digested runtime shares mutable tag",
+			sourceImage:  "example.azurecr.io/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev@sha256:" + digest,
+			wantErr:      true,
+		},
+		{
+			name:         "explicit 443 on source matches omitted port on runtime",
+			sourceImage:  "example.azurecr.io:443/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "omitted port on source matches explicit 443 on runtime",
+			sourceImage:  "example.azurecr.io/rl-app:dev",
+			runtimeImage: "example.azurecr.io:443/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "explicit 443 implicit latest matches omitted port explicit latest",
+			sourceImage:  "example.azurecr.io:443/rl-app",
+			runtimeImage: "example.azurecr.io/rl-app:latest",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 explicit 443 matches omitted port",
+			sourceImage:  "[2001:db8::1]:443/rl-app:dev",
+			runtimeImage: "[2001:db8::1]/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 explicit 443 matches expanded ipv6 omitted port",
+			sourceImage:  "[2001:db8::1]:443/rl-app:dev",
+			runtimeImage: "[2001:db8:0:0:0:0:0:1]/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 expanded matches compressed on same non-default port",
+			sourceImage:  "[2001:db8:0:0:0:0:0:1]:5000/rl-app:dev",
+			runtimeImage: "[2001:db8::1]:5000/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv6 non-default port stays distinct from expanded ipv6 omitted port",
+			sourceImage:  "[2001:db8::1]:5000/rl-app:dev",
+			runtimeImage: "[2001:db8:0:0:0:0:0:1]/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "ipv6 distinct addresses stay distinct",
+			sourceImage:  "[2001:db8::1]/rl-app:dev",
+			runtimeImage: "[2001:db8::2]/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "ipv4-mapped ipv6 explicit 443 matches ipv4 omitted port",
+			sourceImage:  "[::ffff:c000:0201]:443/rl-app:dev",
+			runtimeImage: "192.0.2.1/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "ipv4-mapped ipv6 expanded form matches ipv4 explicit 443",
+			sourceImage:  "[0:0:0:0:0:ffff:c000:0201]/rl-app:dev",
+			runtimeImage: "192.0.2.1:443/rl-app:dev",
+			wantErr:      true,
+		},
+		{
+			name:         "non-default port stays distinct from omitted port",
+			sourceImage:  "example.azurecr.io:5000/rl-app:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "non-default port stays distinct from explicit 443",
+			sourceImage:  "example.azurecr.io:5000/rl-app:dev",
+			runtimeImage: "example.azurecr.io:443/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "explicit 443 with distinct repository allowed",
+			sourceImage:  "example.azurecr.io:443/rl-src:dev",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "explicit 443 with distinct tag allowed",
+			sourceImage:  "example.azurecr.io:443/rl-app:source",
+			runtimeImage: "example.azurecr.io/rl-app:dev",
+			wantErr:      false,
+		},
+		{
+			name:         "distinct tags in same repository allowed",
+			sourceImage:  "example.azurecr.io/rl-app:source",
+			runtimeImage: "example.azurecr.io/rl-app:train",
+			wantErr:      false,
+		},
+		{
+			name:         "digest-only runtime image in same repository allowed",
+			sourceImage:  "example.azurecr.io/rl-app:source",
+			runtimeImage: "example.azurecr.io/rl-app@sha256:" + digest,
+			wantErr:      false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Entrypoint: "train.py",
+				Runtime:    Runtime{Image: tt.runtimeImage},
+				Run: Run{
+					Source: &Source{Dir: "./src", Image: tt.sourceImage, Path: DefaultSourcePath},
+				},
+			}
+			err := cfg.ValidateDirect()
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "same image tag")) {
+				t.Fatalf("ValidateDirect error = %v, want image tag collision error", err)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("ValidateDirect unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestSourceDirRejectsMetricsCollectorImageCollision(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	tests := []struct {
+		name           string
+		enabled        bool
+		sourceImage    string
+		collectorImage string
+		wantErr        bool
+	}{
+		{
+			name:           "exact tag match when enabled",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "implicit latest matches explicit latest when enabled",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector",
+			collectorImage: "example.azurecr.io/collector:latest",
+			wantErr:        true,
+		},
+		{
+			name:           "explicit 443 on source matches omitted port on collector",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io:443/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "omitted port on source matches explicit 443 on collector",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:v1",
+			collectorImage: "example.azurecr.io:443/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "ipv6 explicit 443 on source matches expanded ipv6 on collector",
+			enabled:        true,
+			sourceImage:    "[2001:db8::1]:443/collector:v1",
+			collectorImage: "[2001:db8:0:0:0:0:0:1]/collector:v1",
+			wantErr:        true,
+		},
+		{
+			name:           "non-default port on source stays distinct from collector",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io:5000/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        false,
+		},
+		{
+			name:           "same tag allowed when metrics offload disabled",
+			enabled:        false,
+			sourceImage:    "example.azurecr.io/collector:v1",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        false,
+		},
+		{
+			name:           "distinct tag allowed",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:source",
+			collectorImage: "example.azurecr.io/collector:v1",
+			wantErr:        false,
+		},
+		{
+			name:           "digest-only collector image allowed",
+			enabled:        true,
+			sourceImage:    "example.azurecr.io/collector:source",
+			collectorImage: "example.azurecr.io/collector@sha256:" + digest,
+			wantErr:        false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Entrypoint: "train.py",
+				Experiment: Experiment{Project: "pretraining", Name: "rl-exp"},
+				Runtime:    Runtime{Image: "example.azurecr.io/trainer:v1"},
+				Metrics: Metrics{
+					History: []string{"metrics.jsonl"},
+					Offload: MetricsOffload{
+						Enabled: tt.enabled,
+						Image:   tt.collectorImage,
+					},
+				},
+				Run: Run{
+					Source: &Source{Dir: "./src", Image: tt.sourceImage, Path: DefaultSourcePath},
+				},
+			}
+			err := cfg.ValidateDirect()
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "metrics collector image")) {
+				t.Fatalf("ValidateDirect error = %v, want metrics collector image collision error", err)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("ValidateDirect unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func TestSourceFailsClosed(t *testing.T) {
 	digest := strings.Repeat("e", 64)
 	validSource := &Source{
@@ -1110,6 +1580,7 @@ func TestConfigFieldPathsIncludeStructSliceChildren(t *testing.T) {
 		paths[path] = true
 	}
 	for _, want := range []string{
+		"run.source.dir",
 		"run.source.image",
 		"run.source.path",
 		"storage.image_assets.name",
@@ -1424,11 +1895,12 @@ func TestConfigHashCoversBehaviorFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variants := []Config{base, base, base, base}
+	variants := []Config{base, base, base, base, base}
 	variants[0].Compute.CPURequest = "2"
 	variants[1].Runtime.Env = map[string]string{"EPOCHS": "2"}
 	variants[2].Storage.Output = "/data/other"
-	variants[3].Runtime.ShmSize = "64Gi"
+	variants[3].Run.Source = &Source{Dir: "./src", Image: "example.azurecr.io/rl-src:dev", Path: DefaultSourcePath}
+	variants[4].Runtime.ShmSize = "64Gi"
 	for i, variant := range variants {
 		hash, err := variant.Hash()
 		if err != nil {
