@@ -1,4 +1,17 @@
 {{- $rules := concat (.Values.tauCluster.nodeLabelRules | default list) (.Values.tauCluster.extraNodeLabelRules | default list) -}}
+{{- $wsDefaults := default dict .Values.tauCluster.workspaceDefaults -}}
+{{- $defaultQueue := default "jobqueue" $wsDefaults.defaultQueue -}}
+{{- $offload := default dict $wsDefaults.metricsOffload -}}
+{{- $globalADX := default dict (get (default dict .Values.global) "adx") -}}
+{{- $globalQuery := default dict (get $globalADX "queryConnection") -}}
+{{- $offloadEnabled := default false $offload.enabled -}}
+{{- $offloadURI := default (default "" $globalQuery.endpoint) $offload.adxClusterURI -}}
+{{- $offloadDB := default (default "" $globalQuery.database) $offload.adxDatabase -}}
+{{- $offloadImage := $offload.image -}}
+{{- if and $offloadEnabled (not $offloadImage) -}}
+  {{- $offloadImage = printf "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:%s" .Chart.AppVersion -}}
+{{- end -}}
+{{- $renderOffload := or $offloadEnabled (ne (default "" $offload.image) "") (ne (default "" $offload.adxClusterURI) "") (ne (default "" $offload.adxDatabase) "") (ne (default "" $offload.adxTable) "") (ne (default "" $offload.adxMapping) "") (ne (default "" $offload.out) "") -}}
 apiVersion: tau.azure.com/v1alpha1
 kind: TauCluster
 metadata:
@@ -14,5 +27,29 @@ spec:
     labelRules: {{- if $rules }}{{ toYaml $rules | nindent 6 }}{{- else }} []{{- end }}
   queues:
 {{- toYaml .Values.tauCluster.queues | nindent 4 }}
+  workspaceDefaults:
+    defaultQueue: {{ $defaultQueue }}
+    {{- if $renderOffload }}
+    metricsOffload:
+      enabled: {{ $offloadEnabled }}
+      {{- with $offloadImage }}
+      image: {{ . | quote }}
+      {{- end }}
+      {{- with $offloadURI }}
+      adxClusterURI: {{ . | quote }}
+      {{- end }}
+      {{- with $offloadDB }}
+      adxDatabase: {{ . | quote }}
+      {{- end }}
+      {{- with $offload.adxTable }}
+      adxTable: {{ . | quote }}
+      {{- end }}
+      {{- with $offload.adxMapping }}
+      adxMapping: {{ . | quote }}
+      {{- end }}
+      {{- with $offload.out }}
+      out: {{ . | quote }}
+      {{- end }}
+    {{- end }}
   workloadProfiles:
 {{- tpl (toYaml .Values.tauCluster.workloadProfiles) . | nindent 4 }}

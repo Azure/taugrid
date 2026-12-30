@@ -59,6 +59,43 @@
         "queues": {
           "$ref": "#/definitions/ownership"
         },
+        "workspaceDefaults": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "defaultQueue": {
+              "type": "string",
+              "minLength": 1
+            },
+            "metricsOffload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "image": {
+                  "type": "string"
+                },
+                "adxClusterURI": {
+                  "type": "string"
+                },
+                "adxDatabase": {
+                  "type": "string"
+                },
+                "adxTable": {
+                  "type": "string"
+                },
+                "adxMapping": {
+                  "type": "string"
+                },
+                "out": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
         "defaultWorkloadProfileNamespace": {
           "type": "string",
           "minLength": 1

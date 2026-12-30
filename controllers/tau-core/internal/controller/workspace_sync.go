@@ -94,6 +94,11 @@ func (r *TauWorkspaceReconciler) syncWorkspace(ctx context.Context, workspace *t
 			workloadIdentityStatus = metav1.ConditionTrue
 			workloadIdentityReason = "ServiceAccountReady"
 		}
+	} else if !workspaceMetricsOffloadDisabled(workspace) {
+		if offloadEnabled, err := clusterMetricsOffloadEnabled(ctx, r.apiReader()); err == nil && offloadEnabled {
+			workloadIdentityReason = "MetricsOffloadRequiresWorkloadIdentity"
+			workloadIdentityMessage = "cluster metricsOffload defaults are enabled but workspace does not configure workloadIdentity; configure spec.workloadIdentity or set spec.defaults.metricsOffload.enabled=false"
+		}
 	}
 	conditions = append(conditions, condition(tauv1alpha1.ConditionWorkloadIdentityReady, workloadIdentityStatus, workloadIdentityReason, workloadIdentityMessage, workspace.Generation))
 
