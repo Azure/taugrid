@@ -404,3 +404,167 @@ func TestHydrateWorkloads_FinishedWorkloadKeepsTerminalReason(t *testing.T) {
 		t.Errorf("Message = %q, want empty for a finished workload", got[0].Message)
 	}
 }
+
+func TestHydrateWorkloads_ExtractsResourceFlavorsAndReservedGPUs(t *testing.T) {
+	data := []byte(`{"items":[
+		{
+			"metadata":{"name":"wl-single"},
+			"spec":{"queueName":"jobqueue"},
+			"status":{
+				"conditions":[{"type":"Admitted","status":"True"}],
+				"admission":{
+					"clusterQueue":"jobqueue",
+					"podSetAssignments":[
+						{
+							"name":"main",
+							"flavors":{"cpu":"nd-h200-v5-tas","memory":"nd-h200-v5-tas","nvidia.com/gpu":"nd-h200-v5-tas"},
+							"resourceUsage":{"cpu":"16","memory":"128Gi","nvidia.com/gpu":"8"}
+						}
+					]
+				}
+			}
+		},
+		{
+			"metadata":{"name":"wl-multi"},
+			"spec":{"queueName":"jobqueue"},
+			"status":{
+				"conditions":[{"type":"Admitted","status":"True"}],
+				"admission":{
+					"clusterQueue":"jobqueue",
+					"podSetAssignments":[
+						{
+							"name":"worker-a",
+							"flavors":{"cpu":"ndm-a100-v4-tas","gpu.nvidia.com":"ndm-a100-v4-tas"},
+							"resourceUsage":{"cpu":"8","gpu.nvidia.com":"4","rdma/ib":"1","nvidia.com/gpumem":"80Gi"}
+						},
+						{
+							"name":"head",
+							"flavors":{"cpu":"default-cpu","memory":"default-cpu"},
+							"resourceUsage":{"cpu":"2","memory":"8Gi"}
+						},
+						{
+							"name":"worker-b",
+							"flavors":{"nvidia.com/mig-1g.18gb":"nd-h200-v5-tas","custom.gpu":"  nd-h200-v5-tas  "},
+							"resourceUsage":{"nvidia.com/mig-1g.18gb":"2","custom.gpu":"1"}
+						}
+					]
+				}
+			}
+		},
+		{
+			"metadata":{"name":"wl-pending"},
+			"spec":{"queueName":"jobqueue"},
+			"status":{"conditions":[{"type":"QuotaReserved","status":"False","reason":"Pending"}]}
+		}
+	]}`)
+
+	got := hydrateWorkloads(data)
+	if len(got) != 3 {
+		t.Fatalf("hydrateWorkloads returned %d workloads, want 3", len(got))
+	}
+
+	if want := []string{"nd-h200-v5-tas"}; !reflect.DeepEqual(got[0].ResourceFlavors, want) {
+		t.Errorf("wl-single ResourceFlavors = %v, want %v", got[0].ResourceFlavors, want)
+	}
+	if got[0].ReservedGPUs != 8 {
+		t.Errorf("wl-single ReservedGPUs = %d, want 8", got[0].ReservedGPUs)
+	}
+
+	if want := []string{"default-cpu", "nd-h200-v5-tas", "ndm-a100-v4-tas"}; !reflect.DeepEqual(got[1].ResourceFlavors, want) {
+		t.Errorf("wl-multi ResourceFlavors = %v, want %v", got[1].ResourceFlavors, want)
+	}
+	if got[1].ReservedGPUs != 7 {
+		t.Errorf("wl-multi ReservedGPUs = %d, want 7", got[1].ReservedGPUs)
+	}
+
+	if len(got[2].ResourceFlavors) != 0 || got[2].ReservedGPUs != 0 {
+		t.Errorf("wl-pending unexpected placement: flavors=%v gpus=%d", got[2].ResourceFlavors, got[2].ReservedGPUs)
+	}
+}
+
+func TestHydratePods_ExtractsNodeNameAndGPURequests(t *testing.T) {
+	data := []byte(`{"items":[
+		{
+			"metadata":{"name":"pod-req-and-lim"},
+			"spec":{
+				"nodeName":"flex-h200-eastus2euap-c8r87-r1",
+				"containers":[
+					{"resources":{"requests":{"cpu":"16","nvidia.com/gpu":"8"},"limits":{"nvidia.com/gpu":"8"}}},
+					{"resources":{"limits":{"amd.com/gpu":"2"}}}
+				]
+			},
+			"status":{"phase":"Running"}
+		},
+		{
+			"metadata":{"name":"pod-cpu-only"},
+			"spec":{
+				"nodeName":"cpu-node-1",
+				"containers":[{"resources":{"requests":{"cpu":"4","memory":"8Gi"}}}]
+			},
+			"status":{"phase":"Running"}
+		}
+	]}`)
+
+	pods := hydratePods(data)
+	if len(pods) != 2 {
+		t.Fatalf("hydratePods returned %d pods, want 2", len(pods))
+	}
+	if pods[0].Node != "flex-h200-eastus2euap-c8r87-r1" || pods[0].GPUs != 10 {
+		t.Errorf("pod 0 = %+v, want node flex-h200-eastus2euap-c8r87-r1 and gpus 10", pods[0])
+	}
+	if pods[1].Node != "cpu-node-1" || pods[1].GPUs != 0 {
+		t.Errorf("pod 1 = %+v, want node cpu-node-1 and gpus 0", pods[1])
+	}
+}
+
+func TestSnapshotPlacement_PrefersWorkloadReservationAndFallsBackToPods(t *testing.T) {
+	withWorkloadUsage := Snapshot{
+		Workloads: []Workload{{
+			Name:            "w1",
+			Admitted:        true,
+			ResourceFlavors: []string{"ndm-a100-v4-tas", "nd-h200-v5-tas"},
+			ReservedGPUs:    16,
+		}},
+		Pods: []Pod{
+			{Name: "p2", Phase: "Running", Node: "node-b", GPUs: 8},
+			{Name: "p1", Phase: "Running", Node: "node-a", GPUs: 8},
+			{Name: "p3", Phase: "Running", Node: "node-a", GPUs: 0},
+		},
+	}
+	got := withWorkloadUsage.Placement()
+	if !reflect.DeepEqual(got.ResourceFlavors, []string{"nd-h200-v5-tas", "ndm-a100-v4-tas"}) {
+		t.Errorf("ResourceFlavors = %v", got.ResourceFlavors)
+	}
+	if got.GPUs != 16 {
+		t.Errorf("GPUs = %d, want 16", got.GPUs)
+	}
+	if !reflect.DeepEqual(got.Nodes, []string{"node-a", "node-b"}) {
+		t.Errorf("Nodes = %v", got.Nodes)
+	}
+
+	fallbackWithRetry := Snapshot{
+		Workloads: []Workload{{Name: "w1", Admitted: true}},
+		Pods: []Pod{
+			{Name: "p-failed", Phase: "Failed", Node: "node-old", GPUs: 8},
+			{Name: "p-running", Phase: "Running", Node: "node-new", GPUs: 8},
+		},
+	}
+	gotFallback := fallbackWithRetry.Placement()
+	if gotFallback.GPUs != 8 {
+		t.Errorf("fallback GPUs with failed retry = %d, want 8", gotFallback.GPUs)
+	}
+	if !reflect.DeepEqual(gotFallback.Nodes, []string{"node-new", "node-old"}) {
+		t.Errorf("fallback Nodes = %v", gotFallback.Nodes)
+	}
+
+	allFailedPods := Snapshot{
+		Pods: []Pod{{Name: "p-failed", Phase: "Failed", Node: "node-1", GPUs: 4}},
+	}
+	if gotAllFailed := allFailedPods.Placement(); gotAllFailed.GPUs != 4 {
+		t.Errorf("all-failed fallback GPUs = %d, want 4", gotAllFailed.GPUs)
+	}
+
+	if !(Snapshot{}).Placement().Empty() {
+		t.Fatal("empty snapshot placement must report Empty() == true")
+	}
+}

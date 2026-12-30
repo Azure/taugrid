@@ -200,7 +200,7 @@ func TestWriteRunStatusHumanUsesDecisionOrientedSections(t *testing.T) {
 		"[x]  Submitted",
 		"Resources",
 		"Kueue: 1/1 workloads admitted (queue research)",
-		"Pods: 1/1 ready, 0 restarts, 1 nodes",
+		"Pods: 1/1 ready, 0 restarts, 1 nodes (gpu-01)",
 		"GPU telemetry: observed (1/1 nodes), 92% average utilization (1/1 GPUs observed)",
 		"Attention",
 		"No current issues.",
@@ -521,6 +521,201 @@ func TestRunStatusProfileHasHumanJSONParity(t *testing.T) {
 	for _, field := range decoded.Profile {
 		if !strings.Contains(human.String(), field.Name) || !strings.Contains(human.String(), field.Value) {
 			t.Fatalf("human profile missing JSON field %+v:\n%s", field, human.String())
+		}
+	}
+}
+
+func TestWriteRunStatusHumanSurfacesPlacementDetails(t *testing.T) {
+	tests := []struct {
+		name string
+		snap status.Snapshot
+		want []string
+	}{
+		{
+			name: "single flavor reserved gpus and single node",
+			snap: status.Snapshot{
+				Name:      "train-h200",
+				Namespace: "ray",
+				JobFound:  true,
+				JobActive: 1,
+				Workloads: []status.Workload{{
+					Name:            "train-h200-wl",
+					Queue:           "jobqueue",
+					Admitted:        true,
+					Phase:           "Admitted",
+					ResourceFlavors: []string{"nd-h200-v5-tas"},
+					ReservedGPUs:    8,
+				}},
+				Pods: []status.Pod{{
+					Name:  "train-h200-0",
+					Phase: "Running",
+					Ready: "1/1",
+					Node:  "flex-h200-eastus2euap-c8r87-r1",
+					GPUs:  8,
+				}},
+			},
+			want: []string{
+				"Kueue: 1/1 workloads admitted (queue jobqueue, flavor nd-h200-v5-tas, 8 GPUs)",
+				"Pods: 1/1 ready, 0 restarts, 1 nodes (flex-h200-eastus2euap-c8r87-r1)",
+			},
+		},
+		{
+			name: "multi flavor singular gpu and truncated node list",
+			snap: status.Snapshot{
+				Name:      "ray-spill",
+				Namespace: "ray",
+				RayJob: status.RayJob{
+					Found:               true,
+					Name:                "ray-spill",
+					RayClusterName:      "ray-spill-cluster",
+					JobDeploymentStatus: "Running",
+				},
+				Workloads: []status.Workload{{
+					Name:            "ray-spill-wl",
+					Queue:           "jobqueue",
+					Admitted:        true,
+					Phase:           "Admitted",
+					ResourceFlavors: []string{"ndm-a100-v4-tas", "default-cpu"},
+					ReservedGPUs:    1,
+				}},
+				Pods: []status.Pod{
+					{Name: "p1", Phase: "Running", Ready: "1/1", Node: "node-5"},
+					{Name: "p2", Phase: "Running", Ready: "1/1", Node: "node-2"},
+					{Name: "p3", Phase: "Running", Ready: "1/1", Node: "node-1"},
+					{Name: "p4", Phase: "Running", Ready: "1/1", Node: "node-4"},
+					{Name: "p5", Phase: "Running", Ready: "1/1", Node: "node-3"},
+				},
+			},
+			want: []string{
+				"Kueue: 1/1 workloads admitted (queue jobqueue, flavors default-cpu, ndm-a100-v4-tas, 1 GPU)",
+				"Pods: 5/5 ready, 0 restarts, 5 nodes (node-1, node-2, node-3 +2 more)",
+			},
+		},
+		{
+			name: "three nodes shown without truncation and pod gpu fallback",
+			snap: status.Snapshot{
+				Name:      "train-fallback",
+				Namespace: "ray",
+				JobFound:  true,
+				JobActive: 3,
+				Workloads: []status.Workload{{
+					Name:     "train-fallback-wl",
+					Queue:    "jobqueue",
+					Admitted: true,
+					Phase:    "Admitted",
+				}},
+				Pods: []status.Pod{
+					{Name: "p1", Phase: "Running", Ready: "1/1", Node: "node-1", GPUs: 2},
+					{Name: "p2", Phase: "Running", Ready: "1/1", Node: "node-2", GPUs: 2},
+					{Name: "p3", Phase: "Running", Ready: "1/1", Node: "node-3", GPUs: 2},
+				},
+			},
+			want: []string{
+				"Kueue: 1/1 workloads admitted (queue jobqueue, 6 GPUs)",
+				"Pods: 3/3 ready, 0 restarts, 3 nodes (node-1, node-2, node-3)",
+			},
+		},
+		{
+			name: "pods without kueue workload surface nodes and gpus",
+			snap: status.Snapshot{
+				Name:      "standalone",
+				Namespace: "ray",
+				JobFound:  true,
+				JobActive: 1,
+				Pods: []status.Pod{{
+					Name:  "standalone-0",
+					Phase: "Running",
+					Ready: "1/1",
+					Node:  "gpu-node-9",
+					GPUs:  4,
+				}},
+			},
+			want: []string{
+				"Pods: 1/1 ready, 0 restarts, 1 nodes (gpu-node-9), 4 GPUs",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := newRunStatusDocument(tt.snap, false, "", "")
+			var out bytes.Buffer
+			if err := writeRunStatusHuman(&out, doc); err != nil {
+				t.Fatal(err)
+			}
+			got := out.String()
+			for _, want := range tt.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("human status missing %q:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestWriteRunStatusJSONSurfacesAndOmitsPlacementFields(t *testing.T) {
+	var out bytes.Buffer
+	snap := status.Snapshot{
+		Name:      "train-h200",
+		Namespace: "ray",
+		JobFound:  true,
+		JobActive: 1,
+		Workloads: []status.Workload{{
+			Name:            "train-h200-wl",
+			Queue:           "jobqueue",
+			Admitted:        true,
+			Phase:           "Admitted",
+			ResourceFlavors: []string{"nd-h200-v5-tas"},
+			ReservedGPUs:    8,
+		}},
+		Pods: []status.Pod{{
+			Name:  "train-h200-0",
+			Phase: "Running",
+			Ready: "1/1",
+			Node:  "flex-h200-eastus2euap-c8r87-r1",
+			GPUs:  8,
+		}},
+	}
+	if err := writeRunStatusJSON(&out, snap, false, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	var got runStatusDocument
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode JSON: %v\n%s", err, out.String())
+	}
+	if got.Placement == nil {
+		t.Fatalf("expected placement summary in JSON:\n%s", out.String())
+	}
+	if strings.Join(got.Placement.ResourceFlavors, ",") != "nd-h200-v5-tas" ||
+		got.Placement.GPUs != 8 ||
+		strings.Join(got.Placement.Nodes, ",") != "flex-h200-eastus2euap-c8r87-r1" {
+		t.Fatalf("unexpected placement summary: %+v", got.Placement)
+	}
+	if len(got.Workloads) != 1 ||
+		strings.Join(got.Workloads[0].ResourceFlavors, ",") != "nd-h200-v5-tas" ||
+		got.Workloads[0].ReservedGPUs != 8 {
+		t.Fatalf("unexpected workload placement: %+v", got.Workloads)
+	}
+	if len(got.Pods) != 1 || got.Pods[0].GPUs != 8 {
+		t.Fatalf("unexpected pod placement: %+v", got.Pods)
+	}
+
+	var emptyOut bytes.Buffer
+	pendingSnap := status.Snapshot{
+		Name:         "pending-job",
+		Namespace:    "ray",
+		JobFound:     true,
+		JobSuspended: true,
+		Workloads:    []status.Workload{{Name: "pending-wl", Queue: "jobqueue", Phase: "Pending"}},
+		Pods:         []status.Pod{{Name: "pending-pod", Phase: "Pending", Ready: "0/1"}},
+	}
+	if err := writeRunStatusJSON(&emptyOut, pendingSnap, false, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	raw := emptyOut.String()
+	for _, omitted := range []string{`"placement"`, `"resourceFlavors"`, `"reservedGpus"`, `"gpus"`} {
+		if strings.Contains(raw, omitted) {
+			t.Fatalf("expected %s to be omitted when empty:\n%s", omitted, raw)
 		}
 	}
 }

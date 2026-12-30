@@ -22,6 +22,12 @@ type wlList struct {
 			QueueName string `json:"queueName"`
 		} `json:"spec"`
 		Status struct {
+			Admission *struct {
+				PodSetAssignments []struct {
+					Flavors       map[string]string            `json:"flavors"`
+					ResourceUsage map[string]kueueapi.Quantity `json:"resourceUsage"`
+				} `json:"podSetAssignments"`
+			} `json:"admission"`
 			Conditions            []kueueapi.Condition `json:"conditions"`
 			ClusterName           string               `json:"clusterName"`
 			NominatedClusterNames []string             `json:"nominatedClusterNames"`
@@ -81,6 +87,25 @@ func hydrateWorkloads(data []byte) []Workload {
 		}
 		if w.waiting() {
 			w.Reason, w.Message = kueueapi.PendingCause(it.Status.Conditions)
+		}
+		if it.Status.Admission != nil {
+			var flavors []string
+			var reservedGPUs int64
+			for _, assignment := range it.Status.Admission.PodSetAssignments {
+				for _, flavor := range assignment.Flavors {
+					flavors = append(flavors, flavor)
+				}
+				for resourceName, qty := range assignment.ResourceUsage {
+					if !isGPUResourceName(resourceName) {
+						continue
+					}
+					if value := qty.Int64(); value > 0 {
+						reservedGPUs += value
+					}
+				}
+			}
+			w.ResourceFlavors = sortedUniqueStrings(flavors)
+			w.ReservedGPUs = reservedGPUs
 		}
 		w.ClusterName = it.Status.ClusterName
 		w.NominatedClusterNames = sortedUniqueStrings(it.Status.NominatedClusterNames)
@@ -178,6 +203,7 @@ func sortedUniqueStrings(values []string) []string {
 	seen := make(map[string]bool, len(values))
 	out := make([]string, 0, len(values))
 	for _, v := range values {
+		v = strings.TrimSpace(v)
 		if v == "" || seen[v] {
 			continue
 		}
@@ -189,4 +215,19 @@ func sortedUniqueStrings(values []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func isGPUResourceName(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	if normalized == "" {
+		return false
+	}
+	if normalized == kueueapi.GPUResource ||
+		normalized == kueueapi.GPUResourceDevicePlugin ||
+		normalized == "gpu" {
+		return true
+	}
+	return strings.HasPrefix(normalized, "nvidia.com/mig-") ||
+		strings.HasSuffix(normalized, "/gpu") ||
+		strings.HasSuffix(normalized, ".gpu")
 }
