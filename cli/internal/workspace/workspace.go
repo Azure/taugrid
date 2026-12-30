@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	APIGroup              = "tau.azure.com"
-	APIVersion            = APIGroup + "/v1alpha1"
-	KindWorkspace         = "TauWorkspace"
-	KindQuotaRequest      = "TauQuotaRequest"
-	SystemNamespace       = "tau-system"
-	LegacySystemNamespace = "tau-platform"
+	APIGroup                       = "tau.azure.com"
+	APIVersion                     = APIGroup + "/v1alpha1"
+	KindCluster                    = "TauCluster"
+	KindWorkspace                  = "TauWorkspace"
+	KindQuotaRequest               = "TauQuotaRequest"
+	SystemNamespace                = "tau-system"
+	LegacySystemNamespace          = "tau-platform"
+	ConditionWorkloadIdentityReady = "WorkloadIdentityReady"
 
 	AuthorizationModeWorkspaceRBAC = "workspace-rbac"
 	AuthorizationModeClusterWide   = "cluster-wide"
@@ -54,11 +56,48 @@ type WorkspaceTarget struct {
 	CreateNamespace bool   `json:"createNamespace,omitempty" yaml:"createNamespace,omitempty"`
 }
 
+type WorkspaceMetricsOffloadOverride struct {
+	Enabled       *bool  `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Image         string `json:"image,omitempty" yaml:"image,omitempty"`
+	ADXClusterURI string `json:"adxClusterURI,omitempty" yaml:"adxClusterURI,omitempty"`
+	ADXDatabase   string `json:"adxDatabase,omitempty" yaml:"adxDatabase,omitempty"`
+	ADXTable      string `json:"adxTable,omitempty" yaml:"adxTable,omitempty"`
+	ADXMapping    string `json:"adxMapping,omitempty" yaml:"adxMapping,omitempty"`
+	ADXClientID   string `json:"adxClientID,omitempty" yaml:"adxClientID,omitempty"`
+	Out           string `json:"out,omitempty" yaml:"out,omitempty"`
+}
+
+type TauMetricsOffloadDefaults struct {
+	Enabled       bool   `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	Image         string `json:"image,omitempty" yaml:"image,omitempty"`
+	ADXClusterURI string `json:"adxClusterURI,omitempty" yaml:"adxClusterURI,omitempty"`
+	ADXDatabase   string `json:"adxDatabase,omitempty" yaml:"adxDatabase,omitempty"`
+	ADXTable      string `json:"adxTable,omitempty" yaml:"adxTable,omitempty"`
+	ADXMapping    string `json:"adxMapping,omitempty" yaml:"adxMapping,omitempty"`
+	Out           string `json:"out,omitempty" yaml:"out,omitempty"`
+}
+
+type TauClusterWorkspaceDefaults struct {
+	MetricsOffload *TauMetricsOffloadDefaults `json:"metricsOffload,omitempty" yaml:"metricsOffload,omitempty"`
+}
+
+type TauClusterSpec struct {
+	WorkspaceDefaults TauClusterWorkspaceDefaults `json:"workspaceDefaults,omitempty" yaml:"workspaceDefaults,omitempty"`
+}
+
+type TauCluster struct {
+	APIVersion string         `json:"apiVersion,omitempty" yaml:"apiVersion,omitempty"`
+	Kind       string         `json:"kind,omitempty" yaml:"kind,omitempty"`
+	Metadata   ObjectMeta     `json:"metadata,omitempty" yaml:"metadata,omitempty"`
+	Spec       TauClusterSpec `json:"spec,omitempty" yaml:"spec,omitempty"`
+}
+
 type WorkspaceDefaults struct {
-	OutputRoot              string `json:"outputRoot,omitempty" yaml:"outputRoot,omitempty"`
-	ScratchMount            string `json:"scratchMount,omitempty" yaml:"scratchMount,omitempty"`
-	Priority                string `json:"priority,omitempty" yaml:"priority,omitempty"`
-	TTLSecondsAfterFinished *int64 `json:"ttlSecondsAfterFinished,omitempty" yaml:"ttlSecondsAfterFinished,omitempty"`
+	OutputRoot              string                           `json:"outputRoot,omitempty" yaml:"outputRoot,omitempty"`
+	ScratchMount            string                           `json:"scratchMount,omitempty" yaml:"scratchMount,omitempty"`
+	Priority                string                           `json:"priority,omitempty" yaml:"priority,omitempty"`
+	TTLSecondsAfterFinished *int64                           `json:"ttlSecondsAfterFinished,omitempty" yaml:"ttlSecondsAfterFinished,omitempty"`
+	MetricsOffload          *WorkspaceMetricsOffloadOverride `json:"metricsOffload,omitempty" yaml:"metricsOffload,omitempty"`
 }
 
 const MinTTLSecondsAfterFinished int64 = 600
@@ -176,6 +215,26 @@ func ParseList(data []byte) (WorkspaceList, error) {
 		return WorkspaceList{}, fmt.Errorf("parse TauWorkspaceList: %w", err)
 	}
 	return out, nil
+}
+
+func ParseCluster(data []byte) (TauCluster, error) {
+	var out TauCluster
+	if err := json.Unmarshal(data, &out); err != nil {
+		return TauCluster{}, fmt.Errorf("parse TauCluster: %w", err)
+	}
+	if out.Kind != "" && out.Kind != KindCluster {
+		return TauCluster{}, fmt.Errorf("expected kind %s, got %s", KindCluster, out.Kind)
+	}
+	return out, nil
+}
+
+func FindCondition(w Workspace, conditionType string) (Condition, bool) {
+	for _, c := range w.Status.Conditions {
+		if c.Type == conditionType {
+			return c, true
+		}
+	}
+	return Condition{}, false
 }
 
 func RenderStatus(w Workspace) string {

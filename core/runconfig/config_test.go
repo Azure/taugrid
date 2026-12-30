@@ -740,12 +740,99 @@ experiment:
 		t.Fatalf("parse should accept direct Job metrics offload: %v", err)
 	}
 
-	if !cfg.Metrics.Offload.Enabled ||
+	if !cfg.Metrics.Offload.IsEnabled() ||
+		!cfg.Metrics.Offload.IsExplicitlyEnabled() ||
+		cfg.Metrics.Offload.IsExplicitlyDisabled() ||
+		cfg.Metrics.Offload.IsAuto() ||
 		cfg.Metrics.Offload.Runtime != "" ||
 		cfg.Metrics.Offload.Image != "mcr.microsoft.com/aks/ai-runtime/taugrid-metrics-collector:0.1.0" ||
 		cfg.Metrics.Offload.Out != "/var/run/tau/metrics-offload" ||
 		len(cfg.Metrics.History) != 2 {
 		t.Fatalf("unexpected metrics config: %+v", cfg.Metrics)
+	}
+}
+
+func TestParseMetricsOffloadEnabledTriState(t *testing.T) {
+	omitted, err := parse([]byte(`name: auto-job
+engine: job
+entrypoint: train.sh
+metrics:
+  history: [metrics.jsonl]
+`), "tau.yaml")
+	if err != nil {
+		t.Fatalf("parse omitted enabled: %v", err)
+	}
+	if omitted.Metrics.Offload.Enabled != nil ||
+		omitted.Metrics.Offload.IsEnabled() ||
+		omitted.Metrics.Offload.IsExplicitlyEnabled() ||
+		omitted.Metrics.Offload.IsExplicitlyDisabled() ||
+		!omitted.Metrics.Offload.IsAuto() {
+		t.Fatalf("omitted enabled state = %+v", omitted.Metrics.Offload)
+	}
+
+	disabled, err := parse([]byte(`name: opt-out-job
+engine: job
+entrypoint: train.sh
+metrics:
+  history: [metrics.jsonl]
+  offload:
+    enabled: false
+`), "tau.yaml")
+	if err != nil {
+		t.Fatalf("parse explicit false enabled: %v", err)
+	}
+	if disabled.Metrics.Offload.Enabled == nil ||
+		*disabled.Metrics.Offload.Enabled ||
+		disabled.Metrics.Offload.IsEnabled() ||
+		disabled.Metrics.Offload.IsExplicitlyEnabled() ||
+		!disabled.Metrics.Offload.IsExplicitlyDisabled() ||
+		disabled.Metrics.Offload.IsAuto() {
+		t.Fatalf("explicit false enabled state = %+v", disabled.Metrics.Offload)
+	}
+
+	enabled, err := parse([]byte(`name: opt-in-job
+engine: job
+entrypoint: train.sh
+metrics:
+  history: [metrics.jsonl]
+  offload:
+    enabled: true
+experiment:
+  project: pretraining
+  name: modernbert
+`), "tau.yaml")
+	if err != nil {
+		t.Fatalf("parse explicit true enabled: %v", err)
+	}
+	if enabled.Metrics.Offload.Enabled == nil ||
+		!*enabled.Metrics.Offload.Enabled ||
+		!enabled.Metrics.Offload.IsEnabled() ||
+		!enabled.Metrics.Offload.IsExplicitlyEnabled() ||
+		enabled.Metrics.Offload.IsExplicitlyDisabled() ||
+		enabled.Metrics.Offload.IsAuto() {
+		t.Fatalf("explicit true enabled state = %+v", enabled.Metrics.Offload)
+	}
+
+	omittedJSON, err := json.Marshal(omitted.Metrics.Offload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(omittedJSON), `"enabled"`) {
+		t.Fatalf("omitted enabled marshaled unexpectedly: %s", omittedJSON)
+	}
+	disabledJSON, err := json.Marshal(disabled.Metrics.Offload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(disabledJSON), `"enabled":false`) {
+		t.Fatalf("explicit false enabled marshaled unexpectedly: %s", disabledJSON)
+	}
+	enabledJSON, err := json.Marshal(enabled.Metrics.Offload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(enabledJSON), `"enabled":true`) {
+		t.Fatalf("explicit true enabled marshaled unexpectedly: %s", enabledJSON)
 	}
 }
 
@@ -913,7 +1000,7 @@ experiment:
 	if err != nil {
 		t.Fatalf("parse should accept Ray metrics and staged output: %v", err)
 	}
-	if cfg.Storage.Publish != "staged" || !cfg.Metrics.Offload.Enabled {
+	if cfg.Storage.Publish != "staged" || !cfg.Metrics.Offload.IsEnabled() {
 		t.Fatalf("unexpected RayJob config: storage=%+v metrics=%+v", cfg.Storage, cfg.Metrics)
 	}
 }

@@ -359,7 +359,8 @@ func configToDispatch(c runconfig.Config, configPath string) (unresolvedRunOptio
 	o.experiment = runConfigExperimentMetadata(c.Experiment)
 	if !c.LooksLikeManagedWorkflow() {
 		o.metricsHistory = append([]string{}, c.Metrics.History...)
-		o.metricsOffloadEnabled = c.Metrics.Offload.Enabled
+		o.metricsOffloadEnabled = c.Metrics.Offload.IsEnabled()
+		o.metricsOffloadEnabledExplicit = cloneBoolPtr(c.Metrics.Offload.Enabled)
 		o.metricsOffloadRuntime = strings.TrimSpace(c.Metrics.Offload.Runtime)
 		o.metricsOffloadImage = strings.TrimSpace(c.Metrics.Offload.Image)
 		o.metricsOffloadOut = strings.TrimSpace(c.Metrics.Offload.Out)

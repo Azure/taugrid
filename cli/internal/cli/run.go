@@ -217,6 +217,11 @@ See: tau run explain-config`,
 					return err
 				}
 			}
+			var metricsOffloadWarning string
+			targetOptions, metricsOffloadWarning = resolveMetricsOffloadInheritance(targetOptions, name)
+			if metricsOffloadWarning != "" {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", metricsOffloadWarning)
+			}
 			if targetOptions.dryRun == "client" && strings.TrimSpace(targetOptions.serviceAccountName) == "" {
 				targetOptions.serviceAccountName = clientDryRunServiceAccountPlaceholder
 				fmt.Fprintln(

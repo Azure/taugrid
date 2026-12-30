@@ -6,6 +6,7 @@ package cli
 import (
 	"time"
 
+	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
 	"github.com/Azure/taugrid/core/runconfig"
 )
@@ -194,6 +195,7 @@ type runDirectMetrics struct {
 	metricsHistory                      []string
 	metricsSessionID                    string
 	metricsOffloadEnabled               bool
+	metricsOffloadEnabledExplicit       *bool
 	metricsOffloadRuntime               string
 	metricsOffloadImage                 string
 	metricsOffloadOut                   string
@@ -206,6 +208,9 @@ type runDirectMetrics struct {
 	metricsOffloadADXMaxAttempts        int
 	metricsOffloadADXRetryBackoff       string
 	metricsOffloadADXFinalStatusTimeout string
+	workspaceMetricsOffload             *tauworkspace.WorkspaceMetricsOffloadOverride
+	workspaceWorkloadIdentity           *tauworkspace.WorkspaceWorkloadIdentity
+	clusterMetricsOffload               *tauworkspace.TauMetricsOffloadDefaults
 	checkpointPath                      string
 	experiment                          runExperimentMetadata
 }
