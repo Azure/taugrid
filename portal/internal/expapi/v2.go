@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -659,11 +658,7 @@ func v2Limit(r *http.Request) (int, error) {
 }
 
 func decodeV2PathID(raw string) (string, error) {
-	value, err := url.PathUnescape(raw)
-	if err != nil {
-		return "", fmt.Errorf("path identifier is invalid")
-	}
-	value = strings.TrimSpace(value)
+	value := strings.TrimSpace(raw)
 	if value == "" || value == "." || value == ".." || strings.ContainsAny(value, "/\\\x00") || len(value) > 512 {
 		return "", fmt.Errorf("path identifier is invalid")
 	}
