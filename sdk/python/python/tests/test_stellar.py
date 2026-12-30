@@ -93,6 +93,87 @@ def test_stellar_preserves_same_media_key_at_multiple_steps(tmp_path):
     assert (run.artifacts_dir / "examples-predictions-step-1.png").read_bytes() == b"one"
     assert (run.artifacts_dir / "examples-predictions-step-2.png").read_bytes() == b"two"
 
+def test_stellar_rejects_artifact_path_collision_before_overwriting(tmp_path):
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    dest = run.log_artifact("model/a", first)
+    manifest = run.manifest_path.read_bytes()
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("model a", second)
+
+    assert dest.read_bytes() == b"first"
+    assert run.manifest_path.read_bytes() == manifest
+
+def test_stellar_rejects_different_paths_to_same_file(tmp_path):
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    dest = run.log_artifact("model/a", first)
+    alias = run.artifacts_dir / "model-b.bin"
+    try:
+        alias.symlink_to(dest)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks are unavailable")
+    manifest = run.manifest_path.read_bytes()
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("model b", second)
+
+    assert dest.read_bytes() == b"first"
+    assert run.manifest_path.read_bytes() == manifest
+
+def test_stellar_allows_distinct_paths_and_relogging_same_artifact(tmp_path):
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    other_extension = tmp_path / "other.txt"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    other_extension.write_bytes(b"text")
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    dest = run.log_artifact("model/a", first, step=1)
+    run.log_artifact("model a", other_extension, step=1)
+    run.log_artifact("model/a", second, step=1)
+    run.log_artifact("model a", second, step=2)
+
+    assert dest.read_bytes() == b"second"
+    assert len(json.loads(run.manifest_path.read_text())["artifacts"]) == 3
+
+def test_stellar_rejects_html_and_table_path_collisions(tmp_path):
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+    html = run.log_artifact("report/a", stellar.Html("first"))
+    table = run.log_artifact("table/a", stellar.Table([{"value": "first"}]))
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("report a", stellar.Html("second"))
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("table a", stellar.Table([{"value": "second"}]))
+
+    assert html.read_text() == "first"
+    assert json.loads(table.read_text())["rows"] == [{"value": "first"}]
+    assert len(json.loads(run.manifest_path.read_text())["artifacts"]) == 2
+
+def test_stellar_rejects_table_collision_logged_during_row_iteration(tmp_path):
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs")
+
+    def rows():
+        run.log_artifact("eval report", stellar.Table([{"value": "inner"}]), step=4)
+        yield {"value": "outer"}
+
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.log_artifact("eval/report", stellar.Table(rows()), step=4)
+
+    dest = run.artifacts_dir / "eval-report-step-4.json"
+    assert json.loads(dest.read_text())["rows"] == [{"value": "inner"}]
+    assert [artifact["key"] for artifact in json.loads(run.manifest_path.read_text())["artifacts"]] == ["eval report"]
+
 def test_stellar_finish_sync_invokes_tau_contract(tmp_path):
     recorder = tmp_path / "argv.jsonl"
     fake = tmp_path / "tau"
@@ -264,6 +345,28 @@ VALUES ('artifact-run-a-best', 'run-a', 'checkpoint', 'artifacts/run-a/model.ckp
     assert spec["direction"] == "input"
     assert spec["source_artifact_id"] == "artifact-run-a-best"
     assert spec["source_run_id"] == "run-a"
+
+def test_stellar_use_artifact_rejects_different_source_at_same_path(tmp_path, monkeypatch):
+    store = tmp_path / "store"
+    store.mkdir()
+    first = store / "first.bin"
+    second = store / "second.bin"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    records = {
+        "first": {"uri": "first.bin", "name": "model/a", "type": "artifact", "artifact_id": "first", "run_id": "source"},
+        "second": {"uri": "second.bin", "name": "model a", "type": "artifact", "artifact_id": "second", "run_id": "source"},
+    }
+    monkeypatch.setattr(stellar, "_resolve_store_artifact", lambda _store, ref: records[ref])
+    run = stellar.init(project="p", run="r", dir=tmp_path / "runs", store=store)
+
+    dest = run.use_artifact("first")
+    manifest = run.manifest_path.read_bytes()
+    with pytest.raises(ValueError, match="would overwrite"):
+        run.use_artifact("second")
+
+    assert dest.read_bytes() == b"first"
+    assert run.manifest_path.read_bytes() == manifest
 
 def test_stellar_run_context_manager_finishes(tmp_path):
     with stellar.init(project="p", run="ctx", dir=tmp_path) as run:
