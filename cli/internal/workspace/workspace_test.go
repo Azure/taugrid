@@ -104,3 +104,94 @@ func TestNewQuotaRequestDefaultsNamespaceAndMode(t *testing.T) {
 		t.Fatalf("mutation mode = %q, want ReportOnly", req.Spec.MutationMode)
 	}
 }
+
+func TestClassifyQueueRoute(t *testing.T) {
+	team := &ClusterObjectReference{Name: "research"}
+	for _, tc := range []struct {
+		name      string
+		workspace Workspace
+		want      QueueRouteClassification
+		wantAlias bool
+	}{
+		{
+			name: "non-team explicit queue",
+			workspace: Workspace{
+				Metadata: ObjectMeta{Name: "sample"},
+				Spec:     WorkspaceSpec{Queue: "jobqueue"},
+				Status:   WorkspaceStatus{Queue: WorkspaceQueueStatus{LocalQueue: "jobqueue"}},
+			},
+			want: QueueRouteClassification{
+				LocalQueue: "jobqueue",
+				SpecQueue:  "jobqueue",
+				Explicit:   true,
+			},
+			wantAlias: false,
+		},
+		{
+			name: "team explicit queue",
+			workspace: Workspace{
+				Metadata: ObjectMeta{Name: "sample"},
+				Spec:     WorkspaceSpec{TeamRef: team, Queue: "jobqueue"},
+				Status:   WorkspaceStatus{Queue: WorkspaceQueueStatus{LocalQueue: "jobqueue"}},
+			},
+			want: QueueRouteClassification{
+				LocalQueue: "jobqueue",
+				SpecQueue:  "jobqueue",
+				TeamBacked: true,
+				Explicit:   true,
+			},
+			wantAlias: false,
+		},
+		{
+			name: "team managed queue with legacy spec queue",
+			workspace: Workspace{
+				Metadata: ObjectMeta{Name: "sample"},
+				Spec:     WorkspaceSpec{TeamRef: team, Queue: "jobqueue"},
+				Status:   WorkspaceStatus{Queue: WorkspaceQueueStatus{LocalQueue: "tau-ws-sample"}},
+			},
+			want: QueueRouteClassification{
+				LocalQueue: "tau-ws-sample",
+				SpecQueue:  "jobqueue",
+				TeamBacked: true,
+			},
+			wantAlias: true,
+		},
+		{
+			name: "team managed queue without spec queue",
+			workspace: Workspace{
+				Metadata: ObjectMeta{Name: "sample"},
+				Spec:     WorkspaceSpec{TeamRef: team},
+				Status:   WorkspaceStatus{Queue: WorkspaceQueueStatus{LocalQueue: "tau-ws-sample"}},
+			},
+			want: QueueRouteClassification{
+				LocalQueue: "tau-ws-sample",
+				TeamBacked: true,
+			},
+			wantAlias: true,
+		},
+		{
+			name: "team defaulted non-managed queue",
+			workspace: Workspace{
+				Metadata: ObjectMeta{Name: "sample"},
+				Spec:     WorkspaceSpec{TeamRef: team},
+				Status:   WorkspaceStatus{Queue: WorkspaceQueueStatus{LocalQueue: "default-b"}},
+			},
+			want: QueueRouteClassification{
+				LocalQueue: "default-b",
+				TeamBacked: true,
+				Defaulted:  true,
+			},
+			wantAlias: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyQueueRoute(tc.workspace)
+			if got != tc.want {
+				t.Fatalf("ClassifyQueueRoute() = %+v, want %+v", got, tc.want)
+			}
+			if got.AllowsCompatibleAlias() != tc.wantAlias {
+				t.Fatalf("AllowsCompatibleAlias() = %t, want %t", got.AllowsCompatibleAlias(), tc.wantAlias)
+			}
+		})
+	}
+}

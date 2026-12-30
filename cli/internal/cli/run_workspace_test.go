@@ -199,6 +199,78 @@ func TestResolveWorkspacePlacementRejectsUnverifiedTeamQueueAlias(t *testing.T) 
 	}
 }
 
+func TestResolveWorkspacePlacementRejectsCachedQueueAfterTeamWorkspaceSwitchesQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		specQueue    string
+		statusQueue  string
+		statusCQ     string
+		wantConflict string
+	}{
+		{
+			name:         "explicit queue switch",
+			specQueue:    "queue-b",
+			statusQueue:  "queue-b",
+			statusCQ:     "cq-b",
+			wantConflict: `active connection LocalQueue "queue-a" conflicts with TauWorkspace "sample" LocalQueue "queue-b"`,
+		},
+		{
+			name:         "defaulted non-managed queue",
+			specQueue:    "",
+			statusQueue:  "default-b",
+			statusCQ:     "default-b-cq",
+			wantConflict: `active connection LocalQueue "queue-a" conflicts with TauWorkspace "sample" LocalQueue "default-b"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := readyWorkspace()
+			workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "vision"}
+			workspace.Spec.Queue = tc.specQueue
+			workspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+				LocalQueue:   tc.statusQueue,
+				ClusterQueue: tc.statusCQ,
+			}
+			connection := workspaceconnection.ActiveConnection{
+				Workspace:     workspace.Metadata.Name,
+				Namespace:     workspace.Status.Target.ResolvedNamespace,
+				Queue:         "queue-a",
+				ClusterQueue:  "cq-a",
+				QueueVerified: true,
+			}
+
+			_, err := resolveWorkspacePlacement(workspace, connection)
+			if err == nil || !strings.Contains(err.Error(), tc.wantConflict) {
+				t.Fatalf("resolveWorkspacePlacement() error = %v, want %q", err, tc.wantConflict)
+			}
+		})
+	}
+
+	t.Run("prefers live workspace ClusterQueue when cached LocalQueue matches", func(t *testing.T) {
+		workspace := readyWorkspace()
+		workspace.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "vision"}
+		workspace.Spec.Queue = "queue-a"
+		workspace.Status.Queue = tauworkspace.WorkspaceQueueStatus{
+			LocalQueue:   "queue-a",
+			ClusterQueue: "cq-new",
+		}
+		connection := workspaceconnection.ActiveConnection{
+			Workspace:     workspace.Metadata.Name,
+			Namespace:     workspace.Status.Target.ResolvedNamespace,
+			Queue:         "queue-a",
+			ClusterQueue:  "cq-old",
+			QueueVerified: true,
+		}
+
+		placement, err := resolveWorkspacePlacement(workspace, connection)
+		if err != nil {
+			t.Fatalf("resolveWorkspacePlacement() error = %v", err)
+		}
+		if placement.LocalQueue != "queue-a" || placement.ClusterQueue != "cq-new" {
+			t.Fatalf("placement = %+v, want queue-a / cq-new", placement)
+		}
+	})
+}
+
 func TestResolveWorkspacePlacementRejectsStaleConnectionIdentity(t *testing.T) {
 	workspace := readyWorkspace()
 	workspace.Metadata.UID = "current-uid"
@@ -511,6 +583,57 @@ func TestApplyWorkspaceDefaultsRejectsRoutingOutsideWorkspace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestApplyWorkspaceDefaultsInheritsAndValidatesTeamRef(t *testing.T) {
+	t.Run("inherits workspace team when policy.team is empty", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		got, err := applyWorkspaceDefaults(defaultRunDispatchOptions(), w, "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.workspaceTeam != "research" || got.team != "research" {
+			t.Fatalf("team inheritance = workspaceTeam=%q team=%q, want research", got.workspaceTeam, got.team)
+		}
+	})
+
+	t.Run("accepts matching explicit policy.team", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		o := defaultRunDispatchOptions()
+		o.team = "research"
+		got, err := applyWorkspaceDefaults(o, w, "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.team != "research" {
+			t.Fatalf("team = %q, want research", got.team)
+		}
+	})
+
+	t.Run("rejects conflicting explicit policy.team", func(t *testing.T) {
+		w := readyWorkspace()
+		w.Spec.TeamRef = &tauworkspace.ClusterObjectReference{Name: "research"}
+		o := defaultRunDispatchOptions()
+		o.team = "other"
+		_, err := applyWorkspaceDefaults(o, w, "smoke")
+		if err == nil || !strings.Contains(err.Error(), `policy.team "other" conflicts with TauWorkspace team "research"`) {
+			t.Fatalf("applyWorkspaceDefaults() error = %v, want team conflict", err)
+		}
+	})
+
+	t.Run("preserves explicit policy.team when workspace has no teamRef", func(t *testing.T) {
+		o := defaultRunDispatchOptions()
+		o.team = "manual"
+		got, err := applyWorkspaceDefaults(o, readyWorkspace(), "smoke")
+		if err != nil {
+			t.Fatalf("applyWorkspaceDefaults: %v", err)
+		}
+		if got.team != "manual" || got.workspaceTeam != "" {
+			t.Fatalf("team=%q workspaceTeam=%q, want manual and empty", got.team, got.workspaceTeam)
+		}
+	})
 }
 
 func TestWorkspaceRunDispatchStampsJobAndRayJobAdmissionMetadata(t *testing.T) {

@@ -66,6 +66,9 @@ func resolveSnapshotRunWorkloadProfile(ctx context.Context, o unresolvedRunOptio
 }
 
 func resolveClusterRunWorkloadProfile(ctx context.Context, o unresolvedRunOptions) (unresolvedRunOptions, error) {
+	if err := applyWorkspaceTeam(&o); err != nil {
+		return o, err
+	}
 	kubeContext := firstNonEmpty(o.kubeContext, defaultKubeContext())
 	client, err := newClusterProfileClient(kubeContext)
 	if err != nil {
@@ -148,7 +151,39 @@ func selectRunWorkloadProfile(
 	if !o.profileNameExplicit && (o.explicitPolicyFields != nil || o.selectedWorkloadProfile != nil) {
 		profileName = ""
 	}
-	selection, err := provider.Select(ctx, profile.SelectionRequest{
+	restoreRequestedQueue(&o)
+	set, err := provider.ProfileSet(ctx)
+	if err != nil {
+		return o, err
+	}
+	team := strings.TrimSpace(o.team)
+	if o.teamInferred {
+		team = ""
+	}
+	lane := strings.TrimSpace(o.lane)
+	if o.laneInferred {
+		lane = ""
+	}
+	o.team = team
+	o.lane = lane
+	o.teamInferred = false
+	o.laneInferred = false
+	if name := profile.NormalizeWorkloadProfile(profile.WorkloadProfile{Name: profileName}).Name; set.Source == profile.ProfileSourceCluster && name != "" {
+		for _, candidate := range set.Profiles {
+			if candidate.Name == name {
+				if o.team == "" && len(candidate.Applicability.Teams) == 1 {
+					o.team = candidate.Applicability.Teams[0]
+					o.teamInferred = true
+				}
+				if o.lane == "" && len(candidate.Applicability.Lanes) == 1 {
+					o.lane = candidate.Applicability.Lanes[0]
+					o.laneInferred = true
+				}
+				break
+			}
+		}
+	}
+	selection, err := set.Select(profile.SelectionRequest{
 		Name:          profileName,
 		Namespace:     o.namespace,
 		Team:          o.team,
@@ -222,7 +257,7 @@ func applySelectedWorkloadProfile(
 		}
 		workspaceClusterQueue := strings.TrimSpace(o.workspaceClusterQueue)
 		managedWorkspaceClusterQueue := managedWorkspaceClusterQueueName(o.workspace)
-		if workspaceQueue == profileQueue && workspaceClusterQueue != managedWorkspaceClusterQueue {
+		if workspaceQueue == profileQueue && workspaceClusterQueue == "" {
 			workspaceClusterQueue = strings.TrimSpace(profileClusterQueue)
 		}
 		if workspaceClusterQueue == "" {
@@ -234,7 +269,9 @@ func applySelectedWorkloadProfile(
 			)
 		}
 		if workspaceClusterQueue != strings.TrimSpace(profileClusterQueue) &&
-			(workspaceQueue != profileQueue || workspaceClusterQueue != managedWorkspaceClusterQueue) {
+			(workspaceQueue != profileQueue ||
+				managedWorkspaceClusterQueue == "" ||
+				workspaceClusterQueue != managedWorkspaceClusterQueue) {
 			return o, fmt.Errorf(
 				"verified TauWorkspace LocalQueue %q resolves to ClusterQueue %q and cannot replace %s workload profile %q queue %q bound to ClusterQueue %q",
 				workspaceQueue,
@@ -256,6 +293,9 @@ func applySelectedWorkloadProfile(
 			"priority tier cannot be combined with explicit priority classes or disabled default priorities",
 		)
 	}
+	if !o.workspaceQueueResolved && isAutoQueue(o.queue) {
+		o.queueAuto = true
+	}
 	conflicts := []struct {
 		field    string
 		key      string
@@ -270,7 +310,7 @@ func applySelectedWorkloadProfile(
 	}
 	for _, conflict := range conflicts {
 		explicit := strings.TrimSpace(conflict.explicit)
-		if conflict.key == "queue" && !o.workspaceQueueResolved && strings.EqualFold(explicit, "auto") {
+		if conflict.key == "queue" && !o.workspaceQueueResolved && (o.queueAuto || isAutoQueue(explicit)) {
 			continue
 		}
 		wasExplicit := policyFieldWasExplicit(o, conflict.key, explicit != "")
@@ -374,8 +414,6 @@ func applySelectedWorkloadProfile(
 	clusterQueue := ""
 	if o.workspaceQueueResolved && strings.TrimSpace(o.workspaceClusterQueue) != "" {
 		clusterQueue = o.workspaceClusterQueue
-	} else if o.selectedWorkloadProfile != nil {
-		clusterQueue = o.selectedWorkloadProfile.ClusterQueue
 	}
 	if clusterQueue == "" {
 		resolvedClusterQueue, err := selection.Profile.ClusterQueueFor(o.namespace, renderProfile.Queue)
@@ -394,6 +432,17 @@ func applySelectedWorkloadProfile(
 		ClusterQueue: clusterQueue,
 	}
 	return o, nil
+}
+
+func isAutoQueue(queue string) bool {
+	return strings.EqualFold(strings.TrimSpace(queue), "auto")
+}
+
+func restoreRequestedQueue(o *unresolvedRunOptions) {
+	if !o.workspaceQueueResolved && (o.queueAuto || isAutoQueue(o.queue)) {
+		o.queue = "auto"
+		o.queueAuto = true
+	}
 }
 
 func policyFieldWasExplicit(o unresolvedRunOptions, field string, fallback bool) bool {

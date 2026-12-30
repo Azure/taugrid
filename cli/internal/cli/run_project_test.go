@@ -324,7 +324,7 @@ policy:
 		workspace.Spec.Queue = "jobqueue"
 		workspace.Status.Target.ResolvedNamespace = "default"
 		workspace.Status.Queue.LocalQueue = "jobqueue"
-		workspace.Status.Queue.ClusterQueue = "jobqueue"
+		workspace.Status.Queue.ClusterQueue = "tau-cq"
 		return workspace, nil
 	}
 	t.Cleanup(func() { fetchRunWorkspace = originalWorkspaceFetcher })

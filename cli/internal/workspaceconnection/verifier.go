@@ -60,7 +60,11 @@ func (v KubectlVerifier) Verify(ctx context.Context, descriptor Descriptor, kube
 	if namespace == "" {
 		return Verification{}, fmt.Errorf("TauWorkspace %q has no resolved target namespace", descriptor.Workspace)
 	}
-	queue := tauworkspace.ResolvedLocalQueue(workspace)
+	if strings.TrimSpace(workspace.Metadata.Name) == "" {
+		workspace.Metadata.Name = descriptor.Workspace
+	}
+	queueRoute := tauworkspace.ClassifyQueueRoute(workspace)
+	queue := queueRoute.LocalQueue
 	if queue == "" {
 		return Verification{}, fmt.Errorf("TauWorkspace %q has no resolved LocalQueue", descriptor.Workspace)
 	}
@@ -100,16 +104,11 @@ func (v KubectlVerifier) Verify(ctx context.Context, descriptor Descriptor, kube
 		return Verification{}, fmt.Errorf("read workspace LocalQueue %s/%s: %w", namespace, queue, err)
 	}
 	clusterQueue := strings.TrimSpace(workspace.Status.Queue.ClusterQueue)
-	specQueue := strings.TrimSpace(workspace.Spec.Queue)
-	queueExplicit := specQueue != "" && specQueue == queue
-	queueDefaulted := workspace.Spec.TeamRef != nil &&
-		specQueue == "" &&
-		queue != "tau-ws-"+descriptor.Workspace
 	var compatibleQueues []string
-	if workspace.Spec.TeamRef != nil {
-		if specQueue != "" && specQueue != queue {
-			if _, err := runner.Raw(ctx, []string{"-n", namespace, "get", "localqueue.kueue.x-k8s.io", specQueue, "-o", "name"}, nil); err == nil {
-				compatibleQueues = append(compatibleQueues, specQueue)
+	if queueRoute.TeamBacked {
+		if queueRoute.SpecQueue != "" && queueRoute.SpecQueue != queue {
+			if _, err := runner.Raw(ctx, []string{"-n", namespace, "get", "localqueue.kueue.x-k8s.io", queueRoute.SpecQueue, "-o", "name"}, nil); err == nil {
+				compatibleQueues = append(compatibleQueues, queueRoute.SpecQueue)
 			}
 		}
 	}
@@ -131,9 +130,9 @@ func (v KubectlVerifier) Verify(ctx context.Context, descriptor Descriptor, kube
 			ServiceAccount:   serviceAccount,
 			WorkspaceUID:     workspace.Metadata.UID,
 			WorkspacePhase:   workspace.Status.Phase,
-			TeamBacked:       workspace.Spec.TeamRef != nil,
-			QueueExplicit:    queueExplicit,
-			QueueDefaulted:   queueDefaulted,
+			TeamBacked:       queueRoute.TeamBacked,
+			QueueExplicit:    queueRoute.Explicit,
+			QueueDefaulted:   queueRoute.Defaulted,
 			CompatibleQueues: compatibleQueues,
 			QueueBackings:    map[string]string{queue: clusterQueue},
 		}, nil
@@ -191,9 +190,9 @@ func (v KubectlVerifier) Verify(ctx context.Context, descriptor Descriptor, kube
 		ServiceAccount:   serviceAccount,
 		WorkspaceUID:     workspace.Metadata.UID,
 		WorkspacePhase:   workspace.Status.Phase,
-		TeamBacked:       workspace.Spec.TeamRef != nil,
-		QueueExplicit:    queueExplicit,
-		QueueDefaulted:   queueDefaulted,
+		TeamBacked:       queueRoute.TeamBacked,
+		QueueExplicit:    queueRoute.Explicit,
+		QueueDefaulted:   queueRoute.Defaulted,
 		CompatibleQueues: compatibleQueues,
 		QueueBackings:    map[string]string{queue: clusterQueue},
 	}, nil

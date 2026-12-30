@@ -40,12 +40,16 @@ type runPlacement struct {
 	profileName               string
 	profileNameExplicit       bool
 	queue                     string
+	queueAuto                 bool
 	workloadProfileSnapshot   string
 	selectedWorkloadProfile   *selectedWorkloadProfile
 	deferHotVolumeCapacity    bool
 	directJobProfile          *profile.Profile
 	team                      string
+	teamInferred              bool
+	teamFromWorkspace         bool
 	lane                      string
+	laneInferred              bool
 	gpuClass                  string
 	mode                      string
 	topology                  string

@@ -211,6 +211,44 @@ func ResolvedNamespace(w Workspace) string {
 	return firstNonEmpty(w.Status.Target.ResolvedNamespace, w.Spec.Target.Namespace)
 }
 
+type QueueRouteClassification struct {
+	LocalQueue string
+	SpecQueue  string
+	TeamBacked bool
+	Explicit   bool
+	Defaulted  bool
+}
+
+func (c QueueRouteClassification) AllowsCompatibleAlias() bool {
+	return c.TeamBacked && !c.Explicit && !c.Defaulted
+}
+
+func ManagedQueueName(workspaceName string) string {
+	workspaceName = strings.TrimSpace(workspaceName)
+	if workspaceName == "" {
+		return ""
+	}
+	return "tau-ws-" + workspaceName
+}
+
+func ClassifyQueueRoute(w Workspace) QueueRouteClassification {
+	localQueue := strings.TrimSpace(ResolvedLocalQueue(w))
+	specQueue := strings.TrimSpace(w.Spec.Queue)
+	teamBacked := w.Spec.TeamRef != nil
+	explicit := specQueue != "" && specQueue == localQueue
+	defaulted := teamBacked &&
+		specQueue == "" &&
+		localQueue != "" &&
+		localQueue != ManagedQueueName(w.Metadata.Name)
+	return QueueRouteClassification{
+		LocalQueue: localQueue,
+		SpecQueue:  specQueue,
+		TeamBacked: teamBacked,
+		Explicit:   explicit,
+		Defaulted:  defaulted,
+	}
+}
+
 func ResolvedLocalQueue(w Workspace) string {
 	return firstNonEmpty(w.Status.Queue.LocalQueue, w.Spec.Queue)
 }

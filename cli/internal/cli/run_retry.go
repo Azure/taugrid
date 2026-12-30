@@ -14,22 +14,157 @@ import (
 
 	"github.com/Azure/taugrid/cli/internal/resume"
 	"github.com/Azure/taugrid/cli/internal/storage"
+	tauworkspace "github.com/Azure/taugrid/cli/internal/workspace"
+	"github.com/Azure/taugrid/cli/internal/workspaceconnection"
 	"github.com/Azure/taugrid/core/kube"
 	"github.com/Azure/taugrid/core/status"
 )
 
 type retryLoopOptions struct {
-	name           string
-	namespace      string
-	kubeContext    string
-	configPath     string
-	maxRetries     int
-	retryOn        []string
-	checkpointPath string
-	backoffInitial time.Duration
-	backoffMax     time.Duration
-	cleanup        managerCleanupOptions
-	dispatch       unresolvedRunOptions
+	name            string
+	namespace       string
+	kubeContext     string
+	systemNamespace string
+	connection      workspaceconnection.ActiveConnection
+	configPath      string
+	maxRetries      int
+	retryOn         []string
+	checkpointPath  string
+	backoffInitial  time.Duration
+	backoffMax      time.Duration
+	cleanup         managerCleanupOptions
+	dispatch        unresolvedRunOptions
+}
+
+type retryResolutionHooks struct {
+	fetchWorkspace        func(*cobra.Command, string, string, string) (tauworkspace.Workspace, error)
+	verifyCompatibleQueue compatibleQueueVerifyFunc
+	resolveProfile        func(context.Context, unresolvedRunOptions) (unresolvedRunOptions, error)
+}
+
+func (h retryResolutionHooks) workspace(
+	cmd *cobra.Command,
+	kubeContext, systemNamespace, name string,
+) (tauworkspace.Workspace, error) {
+	if h.fetchWorkspace != nil {
+		return h.fetchWorkspace(cmd, kubeContext, systemNamespace, name)
+	}
+	return fetchRunWorkspace(cmd, kubeContext, systemNamespace, name)
+}
+
+func (h retryResolutionHooks) verifyQueue(
+	ctx context.Context,
+	kubeContext, kubeconfigPath, namespace, queue string,
+) (string, error) {
+	if h.verifyCompatibleQueue != nil {
+		return h.verifyCompatibleQueue(ctx, kubeContext, kubeconfigPath, namespace, queue)
+	}
+	return verifyCompatibleQueueWithKubectl(ctx, kubeContext, kubeconfigPath, namespace, queue)
+}
+
+func (h retryResolutionHooks) profile(
+	ctx context.Context,
+	dispatch unresolvedRunOptions,
+) (unresolvedRunOptions, error) {
+	if h.resolveProfile != nil {
+		return h.resolveProfile(ctx, dispatch)
+	}
+	if strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
+		return resolveSnapshotRunWorkloadProfile(ctx, dispatch)
+	}
+	return resolveClusterRunWorkloadProfile(ctx, dispatch)
+}
+
+func restoreRequestedTeam(o *unresolvedRunOptions) {
+	if o.teamInferred || o.teamFromWorkspace {
+		o.team = ""
+		o.teamInferred = false
+		o.teamFromWorkspace = false
+	}
+}
+
+func refreshRetryWorkspacePlacement(
+	ctx context.Context,
+	cmd *cobra.Command,
+	opts retryLoopOptions,
+	dispatch unresolvedRunOptions,
+	hooks retryResolutionHooks,
+) (unresolvedRunOptions, error) {
+	restoreRequestedQueue(&dispatch)
+	workspaceName := strings.TrimSpace(dispatch.workspace)
+	if workspaceName == "" || strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
+		return dispatch, nil
+	}
+	kubeContext := firstNonEmpty(dispatch.kubeContext, opts.kubeContext)
+	systemNamespace := firstNonEmpty(opts.systemNamespace, systemNamespaceForConnection(cmd, opts.connection))
+	currentWorkspace, err := hooks.workspace(cmd, kubeContext, systemNamespace, workspaceName)
+	if err != nil {
+		return dispatch, fmt.Errorf("refreshing TauWorkspace %q before retry: %w", workspaceName, err)
+	}
+	connection := connectionForWorkspaceSelection(opts.connection, workspaceName)
+	connection, err = revalidateCachedWorkspaceQueueConnection(
+		ctx,
+		kubeContext,
+		firstNonEmpty(opts.namespace, dispatch.namespace),
+		currentWorkspace,
+		connection,
+		hooks.verifyQueue,
+	)
+	if err != nil {
+		return dispatch, fmt.Errorf("revalidating TauWorkspace %q queue routing before retry: %w", workspaceName, err)
+	}
+	placement, err := resolveWorkspacePlacement(currentWorkspace, connection)
+	if err != nil {
+		return dispatch, fmt.Errorf("applying current TauWorkspace routing before retry: %w", err)
+	}
+	if targetNamespace := firstNonEmpty(opts.namespace, dispatch.namespace); targetNamespace != "" && targetNamespace != placement.Namespace {
+		return dispatch, fmt.Errorf(
+			"failed workload is in namespace %q but TauWorkspace %q now targets namespace %q; refusing to delete it",
+			targetNamespace,
+			workspaceName,
+			placement.Namespace,
+		)
+	}
+	dispatch.workspace = placement.Workspace
+	dispatch.experiment.Workspace = placement.Workspace
+	dispatch.workspaceClusterQueue = placement.ClusterQueue
+	restoreRequestedTeam(&dispatch)
+	if currentWorkspace.Spec.TeamRef != nil {
+		dispatch.workspaceTeam = strings.TrimSpace(currentWorkspace.Spec.TeamRef.Name)
+	} else {
+		dispatch.workspaceTeam = ""
+	}
+	if err := applyWorkspaceTeam(&dispatch); err != nil {
+		return dispatch, fmt.Errorf("applying current TauWorkspace routing before retry: %w", err)
+	}
+	if dispatch.workspaceQueueResolved {
+		if policyFieldWasExplicit(dispatch, "queue", false) &&
+			strings.TrimSpace(dispatch.queue) != "" &&
+			strings.TrimSpace(dispatch.queue) != placement.LocalQueue {
+			return dispatch, fmt.Errorf(
+				"queue %q conflicts with TauWorkspace %q LocalQueue %q",
+				dispatch.queue,
+				placement.Workspace,
+				placement.LocalQueue,
+			)
+		}
+		dispatch.queue = placement.LocalQueue
+	}
+	return dispatch, nil
+}
+
+func resolveRetryDispatch(
+	ctx context.Context,
+	cmd *cobra.Command,
+	opts retryLoopOptions,
+	dispatch unresolvedRunOptions,
+	hooks retryResolutionHooks,
+) (unresolvedRunOptions, error) {
+	refreshed, err := refreshRetryWorkspacePlacement(ctx, cmd, opts, dispatch, hooks)
+	if err != nil {
+		return refreshed, err
+	}
+	return hooks.profile(ctx, refreshed)
 }
 
 type retryHooks struct {
@@ -55,11 +190,9 @@ func retryLoop(cmd *cobra.Command, opts retryLoopOptions) error {
 	var preparedExperiment runExperimentMetadata
 	var preparedInput unresolvedRunOptions
 	preparedDeferred := false
+	resolutionHooks := retryResolutionHooks{}
 	resolveProfile := func(ctx context.Context, dispatch unresolvedRunOptions) (unresolvedRunOptions, error) {
-		if strings.TrimSpace(dispatch.workloadProfileSnapshot) != "" {
-			return resolveSnapshotRunWorkloadProfile(ctx, dispatch)
-		}
-		return resolveClusterRunWorkloadProfile(ctx, dispatch)
+		return resolveRetryDispatch(ctx, cmd, opts, dispatch, resolutionHooks)
 	}
 
 	hooks := retryHooks{
