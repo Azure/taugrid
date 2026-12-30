@@ -115,7 +115,7 @@ class Run:
         self.store = Path(store).expanduser() if store else None
         self.owner = owner
         self.tau_binary = tau_binary
-        self.run_dir_name = _safe_name(self.name)
+        self.run_dir_name = _run_dir_name(self.name)
         base = Path(dir or os.environ.get("TAU_STELLAR_DIR", ".tau/stellar")).expanduser()
         self.dir = base / self.run_dir_name
         self.artifacts_dir = self.dir / "artifacts"
@@ -547,7 +547,35 @@ def _metric_value(key: str, value: Any) -> float:
     return metric
 
 def _safe_name(value: str) -> str:
+    """Sanitize a name for use in file paths.
+
+    This is a lossy transformation used for artifact names and experiment names.
+    For run directory names, use _run_dir_name instead to prevent collisions.
+    """
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
+
+def _run_dir_name(value: str) -> str:
+    """Generate a unique, stable run directory name from a run name.
+
+    Ensures injective mapping: different run names produce different directories,
+    preventing data collision and corruption. Reserves ``--`` as the hash
+    delimiter so a literal run name matching a previously hashed directory name
+    is itself hashed and cannot collide.
+
+    Example:
+        "trial/a" -> "trial-a--<hash>" (sanitized, hash ensures uniqueness)
+        "trial a" -> "trial-a--<hash>" (sanitized, different hash)
+        "trial-a--32f6d004" -> "trial-a--32f6d004--<hash>" (contains "--", hashed)
+        "my-safe-run" -> "my-safe-run" (already safe, no "--", no hash)
+    """
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "-", value.strip()).strip("-") or "artifact"
+    # Hash if sanitization changed the name, if it contains the reserved "--"
+    # delimiter (preventing literal-vs-hashed collisions), or if it is "." / "..".
+    if sanitized != value or "--" in value or sanitized in {".", ".."}:
+        prefix = "artifact" if sanitized in {".", ".."} else sanitized
+        hash_suffix = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8].lower()
+        return f"{prefix}--{hash_suffix}"
+    return sanitized
 
 def _artifact_kind(name: str, value: Any) -> str:
     if isinstance(value, Table):
