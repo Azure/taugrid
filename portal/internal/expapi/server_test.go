@@ -587,6 +587,7 @@ func TestV2ErrorsDistinguishClientDependencyConflictAndInternalFailures(t *testi
 		{name: "conflict", err: expstore.ErrConflict, wantStatus: http.StatusConflict, wantCode: "CONFLICT", classification: "client"},
 		{name: "unavailable", err: errors.New("Kusto endpoint is not configured"), wantStatus: http.StatusServiceUnavailable, wantCode: "SOURCE_UNAVAILABLE", classification: "dependency"},
 		{name: "upstream", err: errors.New("Kusto query response reported errors"), wantStatus: http.StatusBadGateway, wantCode: "UPSTREAM_FAILURE", classification: "dependency"},
+		{name: "timeout", path: "/api/v2/stellar/experiments/search?window=24h", err: context.DeadlineExceeded, wantStatus: http.StatusGatewayTimeout, wantCode: "UPSTREAM_TIMEOUT", classification: "dependency"},
 		{name: "internal", err: errors.New("sqlite scan failed"), wantStatus: http.StatusInternalServerError, wantCode: "INTERNAL", classification: "internal"},
 	}
 	for _, test := range tests {

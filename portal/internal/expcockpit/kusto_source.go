@@ -809,17 +809,14 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	warnings := []string{}
 	sourceExhausted := false
 	prefixVerified := false
-	var frontier catalogPageCursor
-	examinedRows := 0
-	budgetExhausted := false
 	catalogMetricNames := opts.MetricNames
 	if ranged {
 		catalogMetricNames = nil
 	}
-	for page := 0; !sourceExhausted && !prefixVerified; page++ {
-		if ranged && page == maxCatalogWindowPages {
-			budgetExhausted = true
-			break
+	var ranked []expstore.ExperimentSummary
+	for !sourceExhausted && !prefixVerified {
+		if err := ctx.Err(); err != nil {
+			return expstore.ExperimentSearchResult{}, err
 		}
 		query, err := expkusto.BuildExperimentCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: opts.Target,
@@ -830,6 +827,9 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			return expstore.ExperimentSearchResult{}, err
 		}
 		runRows, err := s.executeKustoQueryCommand(ctx, query)
+		if contextErr := ctx.Err(); contextErr != nil {
+			return expstore.ExperimentSearchResult{}, contextErr
+		}
 		if err != nil {
 			return expstore.ExperimentSearchResult{}, err
 		}
@@ -840,15 +840,7 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			sourceExhausted = true
 			break
 		}
-		if ranged {
-			examinedRows += len(runRows)
-			if examinedRows > maxCatalogWindowRows {
-				budgetExhausted = true
-				break
-			}
-		}
 		pageCursor, pageCount := catalogExperimentPageCursor(runRows)
-		frontier = pageCursor
 		if !opts.Start.IsZero() {
 			var rangeWarnings []string
 			runRows, rangeWarnings = filterKustoRowsTimeRange(runRows, opts.Start, opts.End)
@@ -859,6 +851,9 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			MetricNames: opts.MetricNames, Since: opts.Since, Limit: opts.Limit,
 			Start: opts.Start, End: opts.End,
 		}, runRows)
+		if contextErr := ctx.Err(); contextErr != nil {
+			return expstore.ExperimentSearchResult{}, contextErr
+		}
 		if err != nil {
 			return expstore.ExperimentSearchResult{}, err
 		}
@@ -898,16 +893,15 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			}
 			summariesByKey[catalogExperimentKey(summary.Project, summary.ExperimentID)] = summary
 		}
-		if ranged {
-			safe := 0
-			for _, summary := range summariesByKey {
-				if catalogExperimentPrecedesFrontier(summary, frontier) {
-					safe++
-				}
-			}
-			prefixVerified = safe > opts.Limit
-		} else {
+		if !ranged {
 			prefixVerified = len(summariesByKey) > opts.Limit
+		} else if len(summariesByKey) > opts.Limit {
+			ranked = rankCatalogExperiments(ranked, summariesByKey)
+			prefixVerified = catalogExperimentPrecedesFrontier(ranked[opts.Limit], pageCursor)
+			for _, summary := range ranked[opts.Limit+1:] {
+				delete(summariesByKey, catalogExperimentKey(summary.Project, summary.ExperimentID))
+			}
+			ranked = ranked[:opts.Limit+1]
 		}
 		if pageCount < sourceBatchSize {
 			sourceExhausted = true
@@ -917,26 +911,10 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			afterAt, afterProject, afterExperiment = pageCursor.At, pageCursor.Project, pageCursor.ID
 		}
 	}
-	summaries := make([]expstore.ExperimentSummary, 0, len(summariesByKey))
-	for _, summary := range summariesByKey {
-		if budgetExhausted && !catalogExperimentPrecedesFrontier(summary, frontier) {
-			continue
-		}
-		summaries = append(summaries, summary)
+	if err := ctx.Err(); err != nil {
+		return expstore.ExperimentSearchResult{}, err
 	}
-	if budgetExhausted {
-		warnings = append(warnings, catalogWindowBudgetWarning)
-	}
-	sort.SliceStable(summaries, func(i, j int) bool {
-		left, right := catalogTime(summaries[i].LatestRunAt), catalogTime(summaries[j].LatestRunAt)
-		if !left.Equal(right) {
-			return left.After(right)
-		}
-		if summaries[i].Project != summaries[j].Project {
-			return summaries[i].Project < summaries[j].Project
-		}
-		return summaries[i].ExperimentID < summaries[j].ExperimentID
-	})
+	summaries := rankCatalogExperiments(ranked, summariesByKey)
 	truncated := len(summaries) > opts.Limit || !sourceExhausted
 	if len(summaries) > opts.Limit {
 		summaries = summaries[:opts.Limit]
@@ -950,6 +928,23 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		Experiments:   summaries,
 		Warnings:      warnings,
 	}, nil
+}
+
+func rankCatalogExperiments(ranked []expstore.ExperimentSummary, byKey map[string]expstore.ExperimentSummary) []expstore.ExperimentSummary {
+	ranked = ranked[:0]
+	for _, summary := range byKey {
+		ranked = append(ranked, summary)
+	}
+	slices.SortFunc(ranked, func(left, right expstore.ExperimentSummary) int {
+		if order := catalogTime(right.LatestRunAt).Compare(catalogTime(left.LatestRunAt)); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(left.Project, right.Project); order != 0 {
+			return order
+		}
+		return cmp.Compare(left.ExperimentID, right.ExperimentID)
+	})
+	return ranked
 }
 
 func catalogExperimentSummaries(rows []KustoMetricRow, runs []expstore.RunSearchRun, source string) []expstore.ExperimentSummary {
@@ -1185,7 +1180,6 @@ const (
 	catalogWindowClusterWarning  = "ADX window search omitted ambiguous run identities that span more than one cluster."
 	catalogWindowBudgetWarning   = "ADX window search reached the candidate scan budget; narrow the workspace, experiment, or date window."
 	maxCatalogWindowPages        = 8
-	maxCatalogWindowRows         = 8000
 )
 
 func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRow, start, end time.Time) ([]KustoMetricRow, []KustoMetricRow, []string) {

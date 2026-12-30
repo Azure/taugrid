@@ -177,7 +177,9 @@ The legacy live ADX endpoints, including `source=auto` backed by a live remote,
 reject exact window metric filters rather than falling back to a different source.
 Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
-of the selected interval, not its age.
+of the selected interval, not its age. ADX experiment pagination verifies
+the order against the selected runs. If the request deadline is reached before
+the page can be verified, it returns a timeout instead of an incomplete last page.
 
 Local history uses recorded run activity and indexed measurement wall times, not
 metric import time. For a run first registered by a JSONL import, the timestamp

@@ -1261,35 +1261,79 @@ func TestKustoCatalogRangeExperimentCursorUsesVerifiedActivity(t *testing.T) {
 	}
 }
 
-func TestKustoCatalogRangeExperimentBudgetDoesNotReturnUnverifiedPrefix(t *testing.T) {
-	const raw = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-%04d","run_id":"child-%d","latest_activity_at":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","has_metrics":true}`
-	const verified = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-0000","run_id":"observed","created_time":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:05:00Z"}`
-	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
-	calls := 0
-	source := KustoSource{
-		WorkspaceID: "workspace-a",
-		NativeQuery: func(_ context.Context, query string) (string, error) {
-			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
-				strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
-				return `[]`, nil
-			}
-			batch := make([]string, maxCatalogWindowRows/2)
-			for i := range batch {
-				batch[i] = fmt.Sprintf(raw, calls*1000+i%1000, i/1000)
-			}
-			if calls == 0 {
-				batch = append(batch, verified)
-			}
-			calls++
-			if calls > 2 {
-				return "", fmt.Errorf("did not stop within the candidate budget")
-			}
-			return "[" + strings.Join(batch, ",") + "]", nil
-		},
+func TestKustoCatalogRangeExperimentPagesBeyondFormerScanBudget(t *testing.T) {
+	const raw = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-%05d","run_id":"child","latest_activity_at":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","has_metrics":true}`
+	const verified = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"%s","run_id":"observed","created_time":"2026-09-28T%sZ","latest_activity_at":"2026-09-28T%sZ"}`
+	var pages []string
+	for page := range 10 {
+		var batch []string
+		for i := range 1000 {
+			batch = append(batch, fmt.Sprintf(raw, page*1000+i))
+		}
+		if page == 0 {
+			batch = append(batch, fmt.Sprintf(verified, "exp-00000", "10:05:00", "10:05:00"))
+		}
+		pages = append(pages, "["+strings.Join(batch, ",")+"]")
 	}
-	got, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1})
-	if err != nil || len(got.Experiments) != 0 || !got.Truncated || !strings.Contains(strings.Join(got.Warnings, " "), "candidate scan budget") {
-		t.Fatalf("invalid budget result: %+v, %v", got, err)
+	pages = append(pages, "["+strings.Join([]string{
+		fmt.Sprintf(verified, "newer-b", "10:40:00", "10:40:00"),
+		fmt.Sprintf(verified, "newer-a", "10:40:00", "10:40:00"),
+		fmt.Sprintf(verified, "middle", "10:20:00", "10:20:00"),
+	}, ",")+"]")
+
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name      string
+		timeoutAt int
+		want      []string
+	}{
+		{name: "all pages", want: []string{"newer-a", "newer-b", "middle", "exp-00000"}},
+		{name: "timeout before verifying prefix", timeoutAt: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			page := 0
+			source := KustoSource{
+				WorkspaceID: "workspace-a",
+				NativeQuery: func(_ context.Context, query string) (string, error) {
+					if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+						return `[]`, nil
+					}
+					if page == 0 && strings.Contains(query, "experiment_cursor_at <") {
+						t.Fatal("public cursor was used as a raw source boundary")
+					}
+					if page > 0 && (!strings.Contains(query, "experiment_cursor_at < todatetime('2026-09-28T12:00:00Z')") ||
+						!strings.Contains(query, fmt.Sprintf("'exp-%05d'", page*1000-1))) {
+						t.Fatalf("wrong raw boundary on source page %d: %s", page+1, query)
+					}
+					if page >= len(pages) {
+						t.Fatal("source read after exhaustion")
+					}
+					page++
+					if page == test.timeoutAt {
+						return "", context.DeadlineExceeded
+					}
+					return pages[page-1], nil
+				},
+			}
+			opts := expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1}
+			if test.timeoutAt > 0 {
+				got, err := source.SearchCatalogExperiments(t.Context(), opts)
+				if !errors.Is(err, context.DeadlineExceeded) || len(got.Experiments) != 0 || page != test.timeoutAt {
+					t.Fatalf("expected timeout rather than an unverified page: got %+v, %v, calls=%d", got, err, page)
+				}
+			}
+			for i, want := range test.want {
+				page = 0
+				got, err := source.SearchCatalogExperiments(t.Context(), opts)
+				if err != nil || len(got.Experiments) != 1 || got.Experiments[0].ExperimentID != want ||
+					got.Truncated != (i < len(test.want)-1) || page != len(pages) {
+					t.Fatalf("page %d: want %q, got %+v, %v, source calls=%d", i+1, want, got, err, page)
+				}
+				opts.CursorAt = got.Experiments[0].LatestRunAt
+				opts.CursorID = "fixture\x00" + want
+			}
+		})
 	}
 }
 
