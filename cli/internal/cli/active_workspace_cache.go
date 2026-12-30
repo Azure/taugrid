@@ -6,6 +6,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -71,4 +72,24 @@ func persistActiveWorkspaceCache(
 		return fmt.Errorf("write active workspace cache %s: %w", path, err)
 	}
 	return nil
+}
+
+func loadActiveWorkspaceCache(configDir string) (activeWorkspaceCache, error) {
+	configDir = strings.TrimSpace(configDir)
+	if configDir == "" {
+		return activeWorkspaceCache{}, fmt.Errorf("Tau config directory is required")
+	}
+	path := filepath.Join(filepath.Clean(configDir), activeWorkspaceCacheFilename)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return activeWorkspaceCache{}, fmt.Errorf("read active workspace cache %s: %w", path, err)
+	}
+	var cache activeWorkspaceCache
+	if err := json.Unmarshal(raw, &cache); err != nil {
+		return activeWorkspaceCache{}, fmt.Errorf("parse active workspace cache %s: %w", path, err)
+	}
+	if cache.Schema != activeWorkspaceCacheSchema {
+		return activeWorkspaceCache{}, fmt.Errorf("active workspace cache %s uses unsupported schema %q", path, cache.Schema)
+	}
+	return cache, nil
 }

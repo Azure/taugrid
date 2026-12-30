@@ -163,7 +163,7 @@ func resolveRunLifecycleConnectionWithWorkspaceUsing(
 		return resolvedContext, resolvedNamespace, restore, nil
 	}
 
-	workspaceStatus, err := fetch(cmd, resolvedContext, systemNamespaceFromCommand(cmd), workspaceName)
+	workspaceStatus, err := fetch(cmd, resolvedContext, systemNamespaceFromCommandForContext(cmd, resolvedContext), workspaceName)
 	if err != nil {
 		restore()
 		return "", "", nil, err
@@ -719,7 +719,7 @@ func resolveRunLifecycleConnectionFromSource(
 			placement, err := fetchLifecycleWorkspacePlacement(
 				cmd,
 				kubeContext,
-				systemNamespaceFromCommand(cmd),
+				systemNamespaceFromCommandForContext(cmd, kubeContext),
 				workspaceName,
 				workspaceconnection.ActiveConnection{Workspace: workspaceName, ContextName: kubeContext},
 			)
