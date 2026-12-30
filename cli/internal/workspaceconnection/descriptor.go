@@ -420,17 +420,45 @@ func LoadFile(path, repositoryRoot string) (Discovery, error) {
 }
 
 func Discover(start string) (Discovery, error) {
+	return DiscoverForPath(start, "")
+}
+
+func DiscoverForPath(start, targetPath string) (Discovery, error) {
 	boundary, err := repository.Resolve(start)
 	if err != nil {
 		return Discovery{}, err
 	}
+	containmentTarget, err := resolveContainmentTarget(boundary, targetPath)
+	if err != nil {
+		return Discovery{}, err
+	}
+	checkContainment := !boundary.Git || strings.TrimSpace(targetPath) != ""
 	lexicalCurrent := boundary.LexicalStartDir
+search:
 	for {
 		path := filepath.Join(lexicalCurrent, filepath.FromSlash(DescriptorRelativePath))
 		_, readErr := os.Stat(path)
 		switch {
 		case readErr == nil:
-			return LoadFile(path, boundary.LexicalRoot)
+			discovery, loadErr := LoadFile(path, boundary.LexicalRoot)
+			if loadErr != nil {
+				return Discovery{}, loadErr
+			}
+			if checkContainment {
+				contained, containErr := repository.PathContains(discovery.RealRepositoryRoot, containmentTarget)
+				if containErr != nil {
+					return Discovery{}, fmt.Errorf(
+						"compare workspace connection root %s to %s: %w",
+						discovery.RealRepositoryRoot,
+						containmentTarget,
+						containErr,
+					)
+				}
+				if !contained {
+					break search
+				}
+			}
+			return discovery, nil
 		case !os.IsNotExist(readErr):
 			return Discovery{}, fmt.Errorf("inspect workspace connection descriptor %s: %w", path, readErr)
 		}
@@ -443,6 +471,18 @@ func Discover(start string) (Discovery, error) {
 		}
 		lexicalCurrent = lexicalParent
 	}
+	if lexicalParent, _, ok, parentErr := nonGitDescriptorDirParent(boundary, containmentTarget); parentErr != nil {
+		return Discovery{}, parentErr
+	} else if ok {
+		path := filepath.Join(lexicalParent, filepath.FromSlash(DescriptorRelativePath))
+		_, readErr := os.Stat(path)
+		switch {
+		case readErr == nil:
+			return LoadFile(path, lexicalParent)
+		case !os.IsNotExist(readErr):
+			return Discovery{}, fmt.Errorf("inspect workspace connection descriptor %s: %w", path, readErr)
+		}
+	}
 	return Discovery{}, fmt.Errorf(
 		"%w: expected %s between %s and repository boundary %s",
 		ErrDescriptorNotFound,
@@ -450,4 +490,44 @@ func Discover(start string) (Discovery, error) {
 		boundary.LexicalStartDir,
 		boundary.LexicalRoot,
 	)
+}
+
+func resolveContainmentTarget(boundary repository.Boundary, targetPath string) (string, error) {
+	if strings.TrimSpace(targetPath) == "" {
+		return boundary.StartDir, nil
+	}
+	_, realTarget, _, err := repository.ExistingPath(targetPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace connection target %s: %w", targetPath, err)
+	}
+	return realTarget, nil
+}
+
+func nonGitDescriptorDirParent(boundary repository.Boundary, containmentTarget string) (string, string, bool, error) {
+	if boundary.Git {
+		return "", "", false, nil
+	}
+	descriptorDir := filepath.Dir(filepath.FromSlash(DescriptorRelativePath))
+	if filepath.Base(boundary.LexicalStartDir) != descriptorDir {
+		return "", "", false, nil
+	}
+	lexicalParent := filepath.Dir(boundary.LexicalStartDir)
+	if lexicalParent == boundary.LexicalStartDir {
+		return "", "", false, nil
+	}
+	absoluteParent, realParent, parentInfo, err := repository.ExistingPath(lexicalParent)
+	if err != nil {
+		return "", "", false, fmt.Errorf("resolve Tau project parent directory %s: %w", lexicalParent, err)
+	}
+	if !parentInfo.IsDir() {
+		return "", "", false, nil
+	}
+	contained, err := repository.PathContains(realParent, containmentTarget)
+	if err != nil {
+		return "", "", false, fmt.Errorf("compare Tau project parent directory %s to %s: %w", realParent, containmentTarget, err)
+	}
+	if !contained {
+		return "", "", false, nil
+	}
+	return absoluteParent, realParent, true, nil
 }

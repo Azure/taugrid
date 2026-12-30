@@ -29,6 +29,10 @@ type exactRunConnectionEnsurer interface {
 	EnsureDiscovery(context.Context, workspaceconnection.Discovery) (workspaceconnection.ActiveConnection, error)
 }
 
+type targetedRunConnectionEnsurer interface {
+	EnsureForPath(context.Context, string, string) (workspaceconnection.ActiveConnection, error)
+}
+
 type runConnectionEnsurerFactory func(*cobra.Command) runConnectionEnsurer
 
 type runLifecycleConnectionFlags struct {
@@ -100,6 +104,14 @@ func (e *observedRunConnectionEnsurer) Ensure(ctx context.Context, startDir stri
 
 func (e *observedRunConnectionEnsurer) EnsureDiscovery(ctx context.Context, discovery workspaceconnection.Discovery) (workspaceconnection.ActiveConnection, error) {
 	connection, err := ensureRunConnection(ctx, e.underlying, runConnectionSource{Discovery: &discovery})
+	if err == nil {
+		e.connected(connection)
+	}
+	return connection, err
+}
+
+func (e *observedRunConnectionEnsurer) EnsureForPath(ctx context.Context, startDir, targetPath string) (workspaceconnection.ActiveConnection, error) {
+	connection, err := ensureRunConnection(ctx, e.underlying, runConnectionSource{StartDir: startDir, ConfigPath: targetPath})
 	if err == nil {
 		e.connected(connection)
 	}
@@ -391,7 +403,7 @@ func applyOfflineRunConnection(
 
 	discovery := source.Discovery
 	if discovery == nil && strings.TrimSpace(source.StartDir) != "" {
-		found, err := workspaceconnection.Discover(source.StartDir)
+		found, err := workspaceconnection.DiscoverForPath(source.StartDir, source.ConfigPath)
 		if err != nil {
 			if errors.Is(err, workspaceconnection.ErrDescriptorNotFound) {
 				return options, workspaceconnection.ActiveConnection{}, nil
@@ -489,7 +501,7 @@ func descriptorFor(source runConnectionSource) *workspaceconnection.Discovery {
 	if startDir == "" {
 		return nil
 	}
-	_, discovery, _, err := effectiveWorkspaceConnection(startDir, source.Project)
+	_, discovery, _, err := effectiveWorkspaceConnectionForPath(startDir, source.ConfigPath, source.Project)
 	if err != nil {
 		return nil
 	}
@@ -510,6 +522,11 @@ func ensureRunConnection(
 	source runConnectionSource,
 ) (workspaceconnection.ActiveConnection, error) {
 	if source.Discovery == nil {
+		if strings.TrimSpace(source.ConfigPath) != "" {
+			if targeted, ok := ensurer.(targetedRunConnectionEnsurer); ok {
+				return targeted.EnsureForPath(ctx, source.StartDir, source.ConfigPath)
+			}
+		}
 		return ensurer.Ensure(ctx, source.StartDir)
 	}
 	exact, ok := ensurer.(exactRunConnectionEnsurer)
