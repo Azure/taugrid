@@ -27,6 +27,9 @@ type runLogsRoute struct {
 	KubeContext     string
 	Kubeconfig      string
 	Namespace       string
+	ConfiguredAt    time.Time
+	VerifiedAt      time.Time
+	SkipRevalidate  bool
 }
 
 func (r runLogsRoute) label() string {
@@ -49,11 +52,45 @@ func (r runLogsRoute) key() string {
 	}, "\x00")
 }
 
+func (r runLogsRoute) targetKey() string {
+	return strings.Join([]string{
+		strings.TrimSpace(r.Workspace),
+		strings.TrimSpace(r.KubeContext),
+		strings.TrimSpace(r.Namespace),
+	}, "\x00")
+}
+
 func (r runLogsRoute) logicalKey() string {
 	if workspaceUID := strings.TrimSpace(r.WorkspaceUID); workspaceUID != "" {
 		return "uid\x00" + workspaceUID
 	}
-	return "route\x00" + r.key()
+	return "target\x00" + r.targetKey()
+}
+
+func (r runLogsRoute) matchesConnected(connected runLogsRoute) bool {
+	if r.key() == connected.key() {
+		return true
+	}
+	if uid := strings.TrimSpace(connected.WorkspaceUID); uid != "" && strings.TrimSpace(r.WorkspaceUID) == uid {
+		return true
+	}
+	if strings.TrimSpace(r.KubeContext) != strings.TrimSpace(connected.KubeContext) ||
+		strings.TrimSpace(r.Namespace) != strings.TrimSpace(connected.Namespace) {
+		return false
+	}
+	connectedWorkspace := strings.TrimSpace(connected.Workspace)
+	routeWorkspace := strings.TrimSpace(r.Workspace)
+	return connectedWorkspace == "" || routeWorkspace == "" || connectedWorkspace == routeWorkspace
+}
+
+func routeFresher(candidate, existing runLogsRoute) bool {
+	if !candidate.VerifiedAt.Equal(existing.VerifiedAt) {
+		return candidate.VerifiedAt.After(existing.VerifiedAt)
+	}
+	if !candidate.ConfiguredAt.Equal(existing.ConfiguredAt) {
+		return candidate.ConfiguredAt.After(existing.ConfiguredAt)
+	}
+	return false
 }
 
 type runLogsDiscoveryHooks struct {
@@ -65,8 +102,8 @@ type runLogsDiscoveryHooks struct {
 }
 
 const (
-	defaultRunLogsProbeTimeout = 15 * time.Second
-	defaultRunLogsProbeBudget  = 30 * time.Second
+	defaultRunLogsProbeTimeout = 5 * time.Second
+	defaultRunLogsProbeBudget  = 15 * time.Second
 	maxRunLogsProbeConcurrency = 8
 )
 
@@ -106,13 +143,14 @@ func cachedRunLogsWorkspaceRoute(
 			matches = append(matches, route)
 		}
 	}
+	matches = deduplicateCachedRunLogsRoutes(matches)
 	switch len(matches) {
 	case 0:
 		return runLogsRoute{}, false, nil
 	case 1:
 		return matches[0], true, nil
 	}
-	probed, _, probeErrors := probeCachedRunLogsRoutes(ctx, hooks, matches, map[string]struct{}{}, name)
+	probed, _, probeErrors := probeCachedRunLogsRoutes(ctx, hooks, matches, nil, name)
 	probed = deduplicateRunLogsRoutes(probed)
 	switch len(probed) {
 	case 0:
@@ -155,11 +193,11 @@ func runLogsWithDiscovery(
 
 	var diagnostics []string
 	var warnings []string
-	seen := map[string]struct{}{}
+	var connectedRoute *runLogsRoute
 	if connected, err := hooks.connected(); err != nil {
 		diagnostics = append(diagnostics, "connected workspace: "+err.Error())
 	} else {
-		seen[connected.key()] = struct{}{}
+		connectedRoute = &connected
 		found, probeErr := probeRunLogsRoute(ctx, hooks, connected, name)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -178,12 +216,8 @@ func runLogsWithDiscovery(
 	if err != nil {
 		return fmt.Errorf("discover configured Tau workspace connections: %w", err)
 	}
-	matches := make([]runLogsRoute, 0, 1)
-	searched := make([]string, 0, len(cached))
-	cachedMatches, cachedSearched, cachedErrors := probeCachedRunLogsRoutes(ctx, hooks, cached, seen, name)
-	matches = append(matches, cachedMatches...)
-	matches = deduplicateRunLogsRoutes(matches)
-	searched = append(searched, cachedSearched...)
+	cachedMatches, searched, cachedErrors := probeCachedRunLogsRoutes(ctx, hooks, cached, connectedRoute, name)
+	matches := deduplicateRunLogsRoutes(cachedMatches)
 	diagnostics = append(diagnostics, cachedErrors...)
 	warnings = append(warnings, cachedErrors...)
 	if err := ctx.Err(); err != nil {
@@ -222,15 +256,35 @@ func runLogsWithDiscovery(
 	}
 }
 
-func deduplicateRunLogsRoutes(routes []runLogsRoute) []runLogsRoute {
+func deduplicateCachedRunLogsRoutes(routes []runLogsRoute) []runLogsRoute {
 	unique := make([]runLogsRoute, 0, len(routes))
-	seen := make(map[string]struct{}, len(routes))
+	indexByKey := make(map[string]int, len(routes))
 	for _, route := range routes {
-		key := route.logicalKey()
-		if _, ok := seen[key]; ok {
+		key := route.targetKey()
+		if idx, ok := indexByKey[key]; ok {
+			if routeFresher(route, unique[idx]) {
+				unique[idx] = route
+			}
 			continue
 		}
-		seen[key] = struct{}{}
+		indexByKey[key] = len(unique)
+		unique = append(unique, route)
+	}
+	return unique
+}
+
+func deduplicateRunLogsRoutes(routes []runLogsRoute) []runLogsRoute {
+	unique := make([]runLogsRoute, 0, len(routes))
+	indexByKey := make(map[string]int, len(routes))
+	for _, route := range routes {
+		key := route.logicalKey()
+		if idx, ok := indexByKey[key]; ok {
+			if routeFresher(route, unique[idx]) {
+				unique[idx] = route
+			}
+			continue
+		}
+		indexByKey[key] = len(unique)
 		unique = append(unique, route)
 	}
 	return unique
@@ -240,17 +294,17 @@ func probeCachedRunLogsRoutes(
 	ctx context.Context,
 	hooks runLogsDiscoveryHooks,
 	routes []runLogsRoute,
-	seen map[string]struct{},
+	connected *runLogsRoute,
 	name string,
 ) ([]runLogsRoute, []string, []string) {
-	unique := make([]runLogsRoute, 0, len(routes))
+	filtered := make([]runLogsRoute, 0, len(routes))
 	for _, route := range routes {
-		if _, duplicate := seen[route.key()]; duplicate {
+		if connected != nil && route.matchesConnected(*connected) {
 			continue
 		}
-		seen[route.key()] = struct{}{}
-		unique = append(unique, route)
+		filtered = append(filtered, route)
 	}
+	unique := deduplicateCachedRunLogsRoutes(filtered)
 	if len(unique) == 0 {
 		return nil, nil, nil
 	}
@@ -290,13 +344,14 @@ func probeCachedRunLogsRoutes(
 	searched := make([]string, 0, len(unique))
 	probeErrors := make([]string, 0, len(unique))
 	for i, route := range unique {
-		searched = append(searched, route.label())
 		if results[i].found {
 			matches = append(matches, route)
 		}
 		if results[i].err != nil {
 			probeErrors = append(probeErrors, route.label()+": "+results[i].err.Error())
+			continue
 		}
+		searched = append(searched, route.label())
 	}
 	return matches, searched, probeErrors
 }
@@ -325,12 +380,24 @@ func defaultRunLogsDiscoveryHooks(cmd *cobra.Command, connection *runLifecycleCo
 			if err != nil {
 				return runLogsRoute{}, err
 			}
+			workspaceName := strings.TrimSpace(connection.workspace)
+			workspaceUID := ""
+			if workspaceName == "" {
+				workspaceName = connection.connectedWorkspace
+			}
+			if workspaceName != "" &&
+				workspaceName == connection.connectedWorkspace &&
+				strings.TrimSpace(namespace) == connection.connectedNamespace {
+				workspaceUID = connection.connectedWorkspaceUID
+			}
 			route := runLogsRoute{
-				Workspace:       connection.workspace,
+				Workspace:       workspaceName,
+				WorkspaceUID:    workspaceUID,
 				SystemNamespace: connection.systemNamespace,
 				KubeContext:     resolvedContext,
 				Kubeconfig:      activeKubeconfigPath(),
 				Namespace:       namespace,
+				SkipRevalidate:  true,
 			}
 			restore()
 			return route, nil
@@ -349,6 +416,8 @@ func defaultRunLogsDiscoveryHooks(cmd *cobra.Command, connection *runLifecycleCo
 					KubeContext:     connection.ContextName,
 					Kubeconfig:      connection.KubeconfigPath,
 					Namespace:       connection.Namespace,
+					ConfiguredAt:    connection.ConfiguredAt,
+					VerifiedAt:      connection.VerifiedAt,
 				})
 			}
 			return routes, nil
@@ -387,7 +456,7 @@ func defaultRunLogsDiscoveryHooks(cmd *cobra.Command, connection *runLifecycleCo
 }
 
 func validateCachedRunLogsRoute(ctx context.Context, runner kubeRawRunner, route runLogsRoute) error {
-	if route.WorkspaceUID == "" {
+	if route.SkipRevalidate || route.WorkspaceUID == "" {
 		return nil
 	}
 	raw, err := runner.Raw(ctx, []string{
