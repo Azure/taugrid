@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -174,6 +175,67 @@ func TestInsertAndQueryHealthChecks(t *testing.T) {
 			if hc.Status != "warning" {
 				t.Errorf("GPU 0 Memory: got %q, want warning", hc.Status)
 			}
+		}
+	}
+}
+
+func TestInsertHealthChecksKeepsWorstStatus(t *testing.T) {
+	healthy := HealthCheck{Timestamp: 100, GPU: 0, System: "Memory", Status: "healthy", Message: "ok"}
+	warning := HealthCheck{Timestamp: 100, GPU: 0, System: "Memory", Status: "warning", Message: "SBE detected"}
+	critical := HealthCheck{Timestamp: 100, GPU: 0, System: "Memory", Status: "critical", Message: "DBE detected"}
+
+	tests := []struct {
+		name   string
+		checks []HealthCheck
+		want   HealthCheck
+	}{
+		{name: "critical then warning", checks: []HealthCheck{critical, warning}, want: critical},
+		{name: "warning then critical", checks: []HealthCheck{warning, critical}, want: critical},
+		{name: "warning then healthy", checks: []HealthCheck{warning, healthy}, want: warning},
+		{name: "critical between others", checks: []HealthCheck{healthy, critical, warning}, want: critical},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := tempDB(t)
+			if err := db.InsertHealthChecks(tt.checks); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+
+			got, err := db.QueryLatestHealthChecks(context.Background())
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			if len(got) != 1 || got[0] != tt.want {
+				t.Errorf("got %v, want [%v]", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInsertHealthChecksKeepsKeysSeparate(t *testing.T) {
+	db := tempDB(t)
+
+	checks := []HealthCheck{
+		{Timestamp: 100, GPU: 0, System: "Memory", Status: "critical", Message: "DBE detected"},
+		{Timestamp: 100, GPU: 0, System: "PCIe", Status: "warning", Message: "replays"},
+		{Timestamp: 100, GPU: 1, System: "Memory", Status: "warning", Message: "SBE detected"},
+		// A later cycle is not held back by the earlier critical status.
+		{Timestamp: 200, GPU: 0, System: "Memory", Status: "healthy", Message: "ok"},
+	}
+	if err := db.InsertHealthChecks(checks); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	got, err := db.QueryLatestHealthChecks(context.Background())
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("expected 3 latest, got %d: %v", len(got), got)
+	}
+	for _, want := range checks[1:] {
+		if !slices.Contains(got, want) {
+			t.Errorf("missing %v in %v", want, got)
 		}
 	}
 }
