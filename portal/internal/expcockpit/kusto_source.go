@@ -807,6 +807,7 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	}
 	summariesByKey := map[string]expstore.ExperimentSummary{}
 	warnings := []string{}
+	windowCoverageIncomplete := false
 	sourceExhausted := false
 	prefixVerified := false
 	catalogMetricNames := opts.MetricNames
@@ -858,8 +859,10 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			return expstore.ExperimentSearchResult{}, err
 		}
 		if !opts.Start.IsZero() {
+			var coverageIncomplete bool
 			var coverageWarnings []string
-			runRows, metricRows.listed, coverageWarnings = verifyCatalogWindowMembership(runRows, metricRows.listed, metricRows.evidence, opts.Start, opts.End)
+			runRows, metricRows.listed, coverageIncomplete, coverageWarnings = verifyCatalogWindowMembership(runRows, metricRows.listed, metricRows.evidence, opts.Start, opts.End)
+			windowCoverageIncomplete = windowCoverageIncomplete || coverageIncomplete
 			warnings = append(warnings, coverageWarnings...)
 		}
 		runOpts := expstore.RunSearchOptions{
@@ -920,13 +923,14 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		summaries = summaries[:opts.Limit]
 	}
 	return expstore.ExperimentSearchResult{
-		SchemaVersion: expstore.ExperimentSearchSchemaVersion,
-		GeneratedAt:   s.effectiveNow().Format(time.RFC3339),
-		StorePath:     s.sourcePath(),
-		Total:         len(summaries),
-		Truncated:     truncated,
-		Experiments:   summaries,
-		Warnings:      warnings,
+		WindowCoverageIncomplete: windowCoverageIncomplete,
+		SchemaVersion:            expstore.ExperimentSearchSchemaVersion,
+		GeneratedAt:              s.effectiveNow().Format(time.RFC3339),
+		StorePath:                s.sourcePath(),
+		Total:                    len(summaries),
+		Truncated:                truncated,
+		Experiments:              summaries,
+		Warnings:                 warnings,
 	}, nil
 }
 
@@ -1058,15 +1062,16 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	afterGroup := opts.CursorRunGroupID
 	runsByKey := map[kustoSearchRunIdentity]expstore.RunSearchRun{}
 	warnings := []string{}
+	windowCoverageIncomplete := false
 	sourceExhausted := false
 	catalogMetricNames := opts.MetricNames
-	if !opts.Start.IsZero() {
+	ranged := !opts.Start.IsZero()
+	if ranged {
 		catalogMetricNames = nil
 	}
-	for page := 0; len(runsByKey) <= opts.Limit && !sourceExhausted; page++ {
-		if !opts.Start.IsZero() && page == maxCatalogWindowPages {
-			warnings = append(warnings, catalogWindowBudgetWarning)
-			break
+	for len(runsByKey) <= opts.Limit && !sourceExhausted {
+		if err := ctx.Err(); ranged && err != nil {
+			return expstore.RunSearchResult{}, err
 		}
 		query, err := expkusto.BuildRunCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: firstNonEmptyString(opts.ExactExperimentID, opts.Target),
@@ -1079,6 +1084,9 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 			return expstore.RunSearchResult{}, err
 		}
 		rows, err := s.executeKustoQueryCommand(ctx, query)
+		if contextErr := ctx.Err(); ranged && contextErr != nil {
+			return expstore.RunSearchResult{}, contextErr
+		}
 		if err != nil {
 			return expstore.RunSearchResult{}, err
 		}
@@ -1100,18 +1108,23 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 			}
 			rows = matches
 		}
-		if !opts.Start.IsZero() {
+		if ranged {
 			var rangeWarnings []string
 			rows, rangeWarnings = filterKustoRowsTimeRange(rows, opts.Start, opts.End)
 			warnings = append(warnings, rangeWarnings...)
 		}
 		metricRows, err := s.catalogMetricRowsForRuns(ctx, projects, opts, rows)
+		if contextErr := ctx.Err(); ranged && contextErr != nil {
+			return expstore.RunSearchResult{}, contextErr
+		}
 		if err != nil {
 			return expstore.RunSearchResult{}, err
 		}
-		if !opts.Start.IsZero() {
+		if ranged {
+			var coverageIncomplete bool
 			var coverageWarnings []string
-			rows, metricRows.listed, coverageWarnings = verifyCatalogWindowMembership(rows, metricRows.listed, metricRows.evidence, opts.Start, opts.End)
+			rows, metricRows.listed, coverageIncomplete, coverageWarnings = verifyCatalogWindowMembership(rows, metricRows.listed, metricRows.evidence, opts.Start, opts.End)
+			windowCoverageIncomplete = windowCoverageIncomplete || coverageIncomplete
 			warnings = append(warnings, coverageWarnings...)
 		}
 		for _, run := range catalogRunSearchRuns(rows, metricRows, opts) {
@@ -1151,15 +1164,19 @@ func (s KustoSource) SearchCatalogRuns(ctx context.Context, opts expstore.RunSea
 	if total > opts.Limit {
 		runs = runs[:opts.Limit]
 	}
+	if err := ctx.Err(); ranged && err != nil {
+		return expstore.RunSearchResult{}, err
+	}
 	return expstore.RunSearchResult{
-		SchemaVersion: expstore.RunSearchSchemaVersion,
-		GeneratedAt:   s.effectiveNow().Format(time.RFC3339),
-		StorePath:     s.sourcePath(),
-		Target:        strings.TrimSpace(opts.Target),
-		Total:         total,
-		Truncated:     truncated,
-		Runs:          runs,
-		Warnings:      warnings,
+		WindowCoverageIncomplete: windowCoverageIncomplete,
+		SchemaVersion:            expstore.RunSearchSchemaVersion,
+		GeneratedAt:              s.effectiveNow().Format(time.RFC3339),
+		StorePath:                s.sourcePath(),
+		Target:                   strings.TrimSpace(opts.Target),
+		Total:                    total,
+		Truncated:                truncated,
+		Runs:                     runs,
+		Warnings:                 warnings,
 	}, nil
 }
 
@@ -1178,11 +1195,9 @@ type catalogStoreBounds struct {
 const (
 	catalogWindowCoverageWarning = "ADX window metric coverage is incomplete for one or more runs; catalog activity is present but original samples are missing."
 	catalogWindowClusterWarning  = "ADX window search omitted ambiguous run identities that span more than one cluster."
-	catalogWindowBudgetWarning   = "ADX window search reached the candidate scan budget; narrow the workspace, experiment, or date window."
-	maxCatalogWindowPages        = 8
 )
 
-func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRow, start, end time.Time) ([]KustoMetricRow, []KustoMetricRow, []string) {
+func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRow, start, end time.Time) ([]KustoMetricRow, []KustoMetricRow, bool, []string) {
 	type sampleBounds struct{ first, last time.Time }
 	type seriesKey struct {
 		run    kustoSearchRunIdentity
@@ -1288,7 +1303,7 @@ func verifyCatalogWindowMembership(candidates, samples, evidence []KustoMetricRo
 	if len(ambiguous) != 0 {
 		warnings = append(warnings, catalogWindowClusterWarning)
 	}
-	return eligible, listed, warnings
+	return eligible, listed, len(incomplete) != 0 || len(ambiguous) != 0, warnings
 }
 
 func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow) (catalogMetricRows, error) {

@@ -1176,14 +1176,16 @@ func TestKustoCatalogExperimentSearchScansPastFilteredSourcePage(t *testing.T) {
 }
 
 func TestKustoCatalogRangeContinuesAfterWindowVerificationEmptiesPage(t *testing.T) {
-	firstPage := make([]map[string]string, 1000)
+	firstPage := make([]map[string]any, 1000)
 	for i := range firstPage {
-		firstPage[i] = map[string]string{
+		firstPage[i] = map[string]any{
 			"workspace_id": "workspace-a", "project": "fixture", "experiment_id": fmt.Sprintf("exp-%04d", i),
 			"run_id": fmt.Sprintf("run-%04d", i), "created_time": "2026-09-28T12:00:00Z",
 			"latest_activity_at": "2026-09-28T12:00:00Z",
 		}
 	}
+	firstPage[0]["first_activity_at"] = "2026-09-28T10:05:00Z"
+	firstPage[0]["ambiguous_cluster"] = true
 	firstRaw, err := json.Marshal(firstPage)
 	if err != nil {
 		t.Fatal(err)
@@ -1211,21 +1213,28 @@ func TestKustoCatalogRangeContinuesAfterWindowVerificationEmptiesPage(t *testing
 				},
 			}
 			var got int
+			var incomplete, truncated bool
+			var warnings []string
 			if resource == "runs" {
 				result, err := source.SearchCatalogRuns(t.Context(), expstore.RunSearchOptions{Start: start, End: end, Limit: 1})
 				if err != nil {
 					t.Fatal(err)
 				}
 				got = len(result.Runs)
+				incomplete, truncated, warnings = result.WindowCoverageIncomplete, result.Truncated, result.Warnings
 			} else {
 				result, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{Start: start, End: end, Limit: 1})
 				if err != nil {
 					t.Fatal(err)
 				}
 				got = len(result.Experiments)
+				incomplete, truncated, warnings = result.WindowCoverageIncomplete, result.Truncated, result.Warnings
 			}
 			if calls != 2 || got != 1 {
 				t.Fatalf("verified %d results in %d source pages, want 1 result after two pages", got, calls)
+			}
+			if !incomplete || truncated || !strings.Contains(strings.Join(warnings, " "), catalogWindowClusterWarning) {
+				t.Fatalf("earlier coverage loss was not preserved: incomplete=%t truncated=%t warnings=%v", incomplete, truncated, warnings)
 			}
 		})
 	}

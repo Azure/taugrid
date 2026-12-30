@@ -713,6 +713,169 @@ func TestV2LocalMeasurementCoverageIsPartial(t *testing.T) {
 	}
 }
 
+func TestV2ADXWindowCoverageIsIndependentOfPagination(t *testing.T) {
+	const complete = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"complete","has_lifecycle":true,"created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const missing = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"missing","has_metrics":true,"first_metric_at":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T10:10:00Z"}`
+	const ambiguous = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"ambiguous","cluster":"a","ambiguous_cluster":true,"created_time":"2026-09-28T10:40:00Z","latest_activity_at":"2026-09-28T10:40:00Z"}`
+	for _, test := range []struct {
+		name, extra, warning string
+		wantRuns             int
+	}{
+		{name: "complete", wantRuns: 1},
+		{name: "missing samples", extra: missing, warning: "window metric coverage is incomplete", wantRuns: 2},
+		{name: "ambiguous cluster", extra: ambiguous, warning: "omitted ambiguous run identities", wantRuns: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidates := complete
+			if test.extra != "" {
+				candidates += "," + test.extra
+			}
+			server, err := NewServer(Options{
+				Source: "kusto", Workspace: "workspace-a",
+				KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+					switch {
+					case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+						return "[" + candidates + "]", nil
+					case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("),
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+						return `[]`, nil
+					default:
+						return "", fmt.Errorf("unexpected catalog query: %s", query)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{
+				"/api/v2/stellar/experiments/search",
+				"/api/v2/stellar/experiments/exp-a/runs",
+			} {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+					path+"?project=project-a&start=2026-09-28T10:00:00Z&end=2026-09-28T11:00:00Z", nil))
+				var result struct {
+					Metadata    v2Metadata     `json:"metadata"`
+					NextCursor  string         `json:"next_cursor"`
+					Runs        []v2Run        `json:"runs"`
+					Experiments []v2Experiment `json:"experiments"`
+				}
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+					result.Metadata.Partial != (test.warning != "") || result.NextCursor != "" ||
+					(test.warning == "" && len(result.Metadata.Warnings) != 0) ||
+					(test.warning != "" && !strings.Contains(strings.Join(result.Metadata.Warnings, " "), test.warning)) {
+					t.Fatalf("%s: unexpected response %d %s", path, rec.Code, rec.Body.String())
+				}
+				if strings.HasSuffix(path, "/runs") {
+					if len(result.Runs) != test.wantRuns {
+						t.Fatalf("%s changed run membership: %s", path, rec.Body.String())
+					}
+				} else if len(result.Experiments) != 1 || result.Experiments[0].RunCount != test.wantRuns {
+					t.Fatalf("%s changed experiment membership: %s", path, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestV2ADXRunPaginationBeyondFormerScanBudget(t *testing.T) {
+	const candidate = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"candidate-%05d","run_group_id":"g0","created_time":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","latest_activity_at":"2026-09-28T12:00:00Z","has_metrics":true}`
+	const groupA = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"shared","run_group_id":"g1","created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const groupB = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"shared","run_group_id":"g2","created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const older = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"older","run_group_id":"g3","created_time":"2026-09-28T10:20:00Z","latest_activity_at":"2026-09-28T10:20:00Z"}`
+	sourcePages := make([]string, 10)
+	for page := range sourcePages {
+		batch := make([]string, 1000)
+		for i := range batch {
+			batch[i] = fmt.Sprintf(candidate, page*len(batch)+i)
+		}
+		sourcePages[page] = "[" + strings.Join(batch, ",") + "]"
+	}
+	lastPage := "[" + groupA + "," + groupB + "," + older + "]"
+
+	for _, test := range []struct {
+		name       string
+		timeoutAt  int
+		wantGroups []string
+	}{
+		{name: "all pages", wantGroups: []string{"g1", "g2", "g3"}},
+		{name: "timeout after sparse batches", timeoutAt: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			previousGroup := ""
+			server, err := NewServer(Options{
+				Source: "kusto", Workspace: "workspace-a",
+				KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+					switch {
+					case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("),
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+						return `[]`, nil
+					case !strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+						return "", fmt.Errorf("unexpected catalog query: %s", query)
+					}
+					calls++
+					if previousGroup != "" {
+						if calls != 1 || !strings.Contains(query, "cursor_sort_at < todatetime('2026-09-28T10:30:00Z')") ||
+							!strings.Contains(query, "run_id == 'shared'") || !strings.Contains(query, "'"+previousGroup+"'") {
+							t.Fatalf("next public page lost its group boundary: %s", query)
+						}
+						if previousGroup == "g1" {
+							return "[" + groupB + "," + older + "]", nil
+						}
+						return "[" + older + "]", nil
+					}
+					if calls > 1 && (!strings.Contains(query, "cursor_sort_at < todatetime('2026-09-28T12:00:00Z')") ||
+						!strings.Contains(query, fmt.Sprintf("'candidate-%05d'", (calls-1)*1000-1)) || !strings.Contains(query, "'g0'")) {
+						t.Fatalf("batch %d did not advance past the last raw candidate: %s", calls, query)
+					}
+					if calls == test.timeoutAt {
+						return "", context.DeadlineExceeded
+					}
+					if calls <= len(sourcePages) {
+						return sourcePages[calls-1], nil
+					}
+					if calls != len(sourcePages)+1 {
+						t.Fatal("queried past exhaustion")
+					}
+					return lastPage, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const path = "/api/v2/stellar/experiments/exp-a/runs?project=project-a&start=2026-09-28T10:00:00Z&end=2026-09-28T11:00:00Z&limit=1"
+			get := func(cursor string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(cursor), nil))
+				return rec
+			}
+			if test.timeoutAt != 0 {
+				rec := get("")
+				var result v2ErrorEnvelope
+				if calls != test.timeoutAt || rec.Code != http.StatusGatewayTimeout ||
+					json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Error.Code != "UPSTREAM_TIMEOUT" {
+					t.Fatalf("want a timeout, got %d %s after %d source batches", rec.Code, rec.Body.String(), calls)
+				}
+				return
+			}
+			cursor := ""
+			for i, wantGroup := range test.wantGroups {
+				calls = 0
+				rec := get(cursor)
+				var result v2RunListResponse
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+					len(result.Runs) != 1 || result.Runs[0].RunGroupID != wantGroup || result.Metadata.Partial ||
+					(result.NextCursor != "") != (i < len(test.wantGroups)-1) {
+					t.Fatalf("page %d: want group %q, got %d %s after %d source batches", i+1, wantGroup, rec.Code, rec.Body.String(), calls)
+				}
+				cursor = result.NextCursor
+				previousGroup = wantGroup
+			}
+		})
+	}
+}
+
 func TestV2DiscoveryRangeLimitReturnsClientError(t *testing.T) {
 	calls := 0
 	server, err := NewServer(Options{

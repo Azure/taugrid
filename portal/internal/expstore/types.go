@@ -371,6 +371,7 @@ type RunSearchRun struct {
 
 type RunSearchResult struct {
 	MeasurementIndexIncomplete bool           `json:"-"`
+	WindowCoverageIncomplete   bool           `json:"-"`
 	SchemaVersion              string         `json:"schema_version"`
 	GeneratedAt                string         `json:"generated_at"`
 	StorePath                  string         `json:"store_path"`
@@ -411,6 +412,7 @@ type ExperimentSummary struct {
 
 type ExperimentSearchResult struct {
 	MeasurementIndexIncomplete bool                `json:"-"`
+	WindowCoverageIncomplete   bool                `json:"-"`
 	SchemaVersion              string              `json:"schema_version"`
 	GeneratedAt                string              `json:"generated_at"`
 	StorePath                  string              `json:"store_path"`

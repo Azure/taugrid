@@ -316,7 +316,7 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 		})
 	}
 	writeJSON(w, http.StatusOK, v2ExperimentSearchResponse{
-		Metadata:    s.v2Metadata(source, catalogResult.ServedSources, result.Truncated || result.MeasurementIndexIncomplete, result.Warnings),
+		Metadata:    s.v2Metadata(source, catalogResult.ServedSources, result.Truncated || result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete, result.Warnings),
 		Experiments: items,
 		NextCursor:  nextCursor,
 	})
@@ -475,7 +475,7 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		items = append(items, v2RunFromSearch(run))
 	}
 	writeJSON(w, http.StatusOK, v2RunListResponse{
-		Metadata: s.v2Metadata(source, sourceListForRuns(source, filtered), result.Truncated || result.MeasurementIndexIncomplete, result.Warnings),
+		Metadata: s.v2Metadata(source, sourceListForRuns(source, filtered), result.Truncated || result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete, result.Warnings),
 		Target:   target, Runs: items, NextCursor: nextCursor,
 	})
 }

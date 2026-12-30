@@ -171,15 +171,16 @@ shows that original observations are missing from the selected window, the
 Portal reports partial coverage and does not use that run's partial statistics
 for exact filtering. If the same run identity is present in more than one
 cluster in the authorized catalog, the date search omits the ambiguous run
-and reports it as partial. Coverage is checked per source store, so another
-store's samples cannot mask a known missing observation.
+and reports it as partial. Both v2 lists set `metadata.partial` for these
+coverage gaps even when there is no `next_cursor`. Coverage is checked per
+source store, so another store's samples cannot mask a known missing observation.
 The legacy live ADX endpoints, including `source=auto` backed by a live remote,
 reject exact window metric filters rather than falling back to a different source.
 Unscoped Kusto experiment discovery also honors the configured discovery
 limit. For a preset or an absolute range, the limit applies to the length
-of the selected interval, not its age. ADX experiment pagination verifies
-the order against the selected runs. If the request deadline is reached before
-the page can be verified, it returns a timeout instead of an incomplete last page.
+of the selected interval, not its age. Historical ADX searches return a
+timeout instead of an incomplete last page if the request deadline is reached
+before the page can be verified.
 
 Local history uses recorded run activity and indexed measurement wall times, not
 metric import time. For a run first registered by a JSONL import, the timestamp
