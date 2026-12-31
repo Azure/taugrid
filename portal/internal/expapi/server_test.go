@@ -3542,3 +3542,34 @@ func containsWarning(warnings []string, want string) bool {
 	}
 	return false
 }
+
+func TestV2RoutesPreserveLiteralPercentEscapesInIDs(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	detail := httptest.NewRecorder()
+	server.Handler().ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/runs/trial%252F1", nil))
+	if detail.Code != http.StatusNotFound {
+		t.Fatalf("detail status = %d, body=%s", detail.Code, detail.Body.String())
+	}
+
+	catalog := httptest.NewRecorder()
+	server.Handler().ServeHTTP(catalog, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/runs/trial%252F1/metrics", nil))
+	if catalog.Code != http.StatusNotFound {
+		t.Fatalf("catalog status = %d, body=%s", catalog.Code, catalog.Body.String())
+	}
+
+	runs := httptest.NewRecorder()
+	server.Handler().ServeHTTP(runs, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/experiments/exp%252F1/runs", nil))
+	if runs.Code != http.StatusOK {
+		t.Fatalf("experiment runs status = %d, body=%s", runs.Code, runs.Body.String())
+	}
+
+	invalid := httptest.NewRecorder()
+	server.Handler().ServeHTTP(invalid, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/runs/%2E%2E", nil))
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("invalid path status = %d, body=%s", invalid.Code, invalid.Body.String())
+	}
+}
