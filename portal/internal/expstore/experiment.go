@@ -19,8 +19,10 @@ import (
 const ExperimentSearchSchemaVersion = "tau.exp.experiment_search.v0"
 
 const (
-	experimentTagID   = "tau.experiment.id"
-	experimentTagName = "tau.experiment.name"
+	experimentTagID             = "tau.experiment.id"
+	experimentTagName           = "tau.experiment.name"
+	experimentSummaryBatchSize  = 16
+	experimentRunQueryBatchSize = 500
 )
 
 type ExperimentIndexResult struct {
@@ -154,6 +156,9 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 	if opts.Limit < 0 {
 		return ExperimentSearchResult{}, fmt.Errorf("limit must be non-negative")
 	}
+	if opts.ScanBudget < 0 {
+		return ExperimentSearchResult{}, fmt.Errorf("scan budget must be non-negative")
+	}
 	if opts.Limit == 0 {
 		opts.Limit = 200
 	}
@@ -186,25 +191,35 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 		batchSize = 1000
 	}
 	summaries := make([]ExperimentSummary, 0, opts.Limit+1)
+	var scanned int
+	var continuationAt, continuationID string
 	for {
-		experiments, err := s.experimentCandidates(ctx, opts, batchSize)
+		pageSize := batchSize
+		if opts.ScanBudget > 0 {
+			pageSize = min(pageSize, opts.ScanBudget-scanned)
+		}
+		experiments, err := s.experimentCandidates(ctx, opts, pageSize)
 		if err != nil {
 			return ExperimentSearchResult{}, err
 		}
-		for _, experiment := range experiments {
-			summary, matches, err := s.experimentSummary(ctx, experiment, opts)
+		for offset := 0; offset < len(experiments) && len(summaries) <= opts.Limit; offset += experimentSummaryBatchSize {
+			batch := experiments[offset:min(offset+experimentSummaryBatchSize, len(experiments))]
+			results, err := s.experimentSummaries(ctx, batch, opts)
 			if err != nil {
 				return ExperimentSearchResult{}, err
 			}
-			if !matches || (!ranged && opts.Lifecycle != "" && summary.LifecycleCounts[opts.Lifecycle] == 0) {
-				continue
-			}
-			summaries = append(summaries, summary)
-			if len(summaries) > opts.Limit {
-				break
+			for _, result := range results {
+				scanned++
+				if !result.matches || (!ranged && opts.Lifecycle != "" && result.summary.LifecycleCounts[opts.Lifecycle] == 0) {
+					continue
+				}
+				summaries = append(summaries, result.summary)
+				if len(summaries) > opts.Limit {
+					break
+				}
 			}
 		}
-		if len(summaries) > opts.Limit || len(experiments) < batchSize || !ranged {
+		if len(summaries) > opts.Limit || len(experiments) < pageSize {
 			break
 		}
 		last := experiments[len(experiments)-1]
@@ -216,16 +231,23 @@ func (s *Store) SearchExperiments(ctx context.Context, opts ExperimentSearchOpti
 		if at == opts.CursorAt && id == opts.CursorID {
 			return ExperimentSearchResult{}, fmt.Errorf("window experiment pagination did not advance")
 		}
+		if opts.ScanBudget > 0 && scanned >= opts.ScanBudget {
+			continuationAt, continuationID = at, id
+			break
+		}
 		opts.CursorAt, opts.CursorID = at, id
 	}
-	truncated := len(summaries) > opts.Limit
-	if truncated {
+	truncated := len(summaries) > opts.Limit || continuationAt != ""
+	if len(summaries) > opts.Limit {
 		summaries = summaries[:opts.Limit]
 	}
 	warnings := append([]string{}, indexResult.Warnings...)
 	warnings = append(warnings, metricBackfill.Warnings...)
 	return ExperimentSearchResult{
 		MeasurementIndexIncomplete: incomplete,
+		ScanLimited:                continuationAt != "",
+		ContinuationAt:             continuationAt,
+		ContinuationID:             continuationID,
 		SchemaVersion:              ExperimentSearchSchemaVersion,
 		GeneratedAt:                time.Now().UTC().Format(time.RFC3339),
 		StorePath:                  s.Root,
@@ -271,7 +293,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
   WHERE r.experiment_id != '' AND ` + predicate + `
 )
 `
-	clauses := []string{"(? = '' OR EXISTS (SELECT 1 FROM eligible_runs scoped_re WHERE scoped_re.experiment_id = e.experiment_id))"}
+	clauses := []string{"(? = '' OR r.run_id IS NOT NULL)"}
 	args = append(args, opts.Workspace)
 	if opts.Project != "" {
 		clauses = append(clauses, "e.project = ?")
@@ -291,9 +313,6 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 		args = append(args, like, like, like, like, like, like, like)
 	}
 	for _, key := range sortedKeys(opts.Tags) {
-		if !opts.Start.IsZero() {
-			break
-		}
 		clauses = append(clauses, `EXISTS (
   SELECT 1 FROM eligible_runs re
   JOIN tags t ON t.scope_type = 'run' AND t.scope_id = re.run_id
@@ -301,9 +320,22 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 )`)
 		args = append(args, key, opts.Tags[key])
 	}
+	appendWindowMetricCandidate := func(metricName string) {
+		clauses = append(clauses, `EXISTS (
+  SELECT 1 FROM eligible_runs re
+  JOIN metric_window_samples sample ON sample.run_id = re.run_id
+  WHERE re.experiment_id = e.experiment_id AND sample.metric_name = ?
+    AND sample.wall_time_us >= ? AND sample.wall_time_us < ?
+)`)
+		args = append(args, metricName, ceilUnixMicro(opts.Start), ceilUnixMicro(opts.End))
+	}
 	for _, metricName := range opts.MetricNames {
 		metricName = strings.TrimSpace(metricName)
-		if metricName == "" || !opts.Start.IsZero() {
+		if metricName == "" {
+			continue
+		}
+		if !opts.Start.IsZero() {
+			appendWindowMetricCandidate(metricName)
 			continue
 		}
 		clauses = append(clauses, `EXISTS (
@@ -322,6 +354,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 			return nil, fmt.Errorf("metric filter metric name is required")
 		}
 		if !opts.Start.IsZero() {
+			appendWindowMetricCandidate(filter.MetricName)
 			continue
 		}
 		clauses = append(clauses, fmt.Sprintf(`EXISTS (
@@ -348,8 +381,7 @@ func (s *Store) experimentCandidates(ctx context.Context, opts ExperimentSearchO
 		// has no runs in any workspace; a run in another workspace neither
 		// matches here nor makes the experiment look empty.
 		clauses = append(clauses, "((NOT EXISTS (SELECT 1 FROM runs any_run WHERE any_run.experiment_id = e.experiment_id) AND "+
-			timeRangePredicate("e.created_at")+") OR EXISTS ("+
-			"SELECT 1 FROM eligible_runs r WHERE r.experiment_id = e.experiment_id))")
+			timeRangePredicate("e.created_at")+") OR r.run_id IS NOT NULL)")
 		args = append(args, timeRangeArgs(opts.Start, opts.End)...)
 	}
 	where := ""
@@ -395,8 +427,17 @@ LIMIT `+strconv.Itoa(limit), args...)
 	return out, rows.Err()
 }
 
-func (s *Store) experimentSummary(ctx context.Context, experiment experimentCandidate, opts ExperimentSearchOptions) (ExperimentSummary, bool, error) {
-	where, args := "WHERE r.experiment_id = ?", []any{experiment.ExperimentID}
+type experimentSummaryResult struct {
+	summary ExperimentSummary
+	matches bool
+}
+
+func (s *Store) experimentSummaries(ctx context.Context, experiments []experimentCandidate, opts ExperimentSearchOptions) ([]experimentSummaryResult, error) {
+	ids := make([]string, len(experiments))
+	for i, experiment := range experiments {
+		ids[i] = experiment.ExperimentID
+	}
+	where, args := "WHERE r.experiment_id IN ("+sqlPlaceholders(len(ids))+")", anySlice(ids)
 	ranged := !opts.Start.IsZero()
 	if ranged {
 		predicate, eligibilityArgs := experimentRunEligibility(opts)
@@ -405,12 +446,18 @@ func (s *Store) experimentSummary(ctx context.Context, experiment experimentCand
 	}
 	runs, err := s.runRecordsWhere(ctx, where, args, 0)
 	if err != nil {
-		return ExperimentSummary{}, false, err
+		return nil, err
 	}
-	runIDs := runRecordIDs(runs)
-	tags, err := s.RunTags(ctx, runIDs)
-	if err != nil {
-		return ExperimentSummary{}, false, err
+	tags := map[string]map[string]string{}
+	for offset := 0; offset < len(runs); offset += experimentRunQueryBatchSize {
+		batch := runs[offset:min(offset+experimentRunQueryBatchSize, len(runs))]
+		batchTags, err := s.RunTags(ctx, runRecordIDs(batch))
+		if err != nil {
+			return nil, err
+		}
+		for id, values := range batchTags {
+			tags[id] = values
+		}
 	}
 	if !ranged && opts.Workspace != "" {
 		scoped := runs[:0]
@@ -420,21 +467,51 @@ func (s *Store) experimentSummary(ctx context.Context, experiment experimentCand
 			}
 		}
 		runs = scoped
-		runIDs = runRecordIDs(runs)
 	}
-	metricSummaries, err := s.metricSummariesByRun(ctx, runIDs)
-	if err != nil {
-		return ExperimentSummary{}, false, err
+	metricSummaries := map[string][]MetricSummaryRecord{}
+	listed := metricSummaries
+	if ranged {
+		listed = map[string][]MetricSummaryRecord{}
 	}
-	listed, successFilters := metricSummaries, opts.MetricFilters
+	for offset := 0; offset < len(runs); offset += experimentRunQueryBatchSize {
+		batch := runs[offset:min(offset+experimentRunQueryBatchSize, len(runs))]
+		runIDs := runRecordIDs(batch)
+		retained, err := s.metricSummariesByRun(ctx, runIDs)
+		if err != nil {
+			return nil, err
+		}
+		for id, values := range retained {
+			metricSummaries[id] = values
+		}
+		if ranged {
+			window, err := s.windowMetricSummariesByRun(ctx, runIDs, opts.Start, opts.End)
+			if err != nil {
+				return nil, err
+			}
+			for id, values := range window {
+				listed[id] = values
+			}
+		}
+	}
+	byExperiment := make(map[string][]RunRecord, len(experiments))
+	for _, run := range runs {
+		byExperiment[run.ExperimentID] = append(byExperiment[run.ExperimentID], run)
+	}
+	results := make([]experimentSummaryResult, 0, len(experiments))
+	for _, experiment := range experiments {
+		summary, matches := summarizeExperiment(experiment, byExperiment[experiment.ExperimentID], tags, metricSummaries, listed, opts)
+		results = append(results, experimentSummaryResult{summary: summary, matches: matches})
+	}
+	return results, nil
+}
+
+func summarizeExperiment(experiment experimentCandidate, runs []RunRecord, tags map[string]map[string]string, metricSummaries, listed map[string][]MetricSummaryRecord, opts ExperimentSearchOptions) (ExperimentSummary, bool) {
+	ranged := !opts.Start.IsZero()
+	successFilters := opts.MetricFilters
 	query := strings.ToLower(opts.Query)
 	experimentTextMatches := query == "" || matchesExperimentText(experiment.ExperimentRecord, query)
 	matches := !ranged
 	if ranged {
-		listed, err = s.windowMetricSummariesByRun(ctx, runIDs, opts.Start, opts.End)
-		if err != nil {
-			return ExperimentSummary{}, false, err
-		}
 		successFilters = nil
 		matches = len(runs) == 0 && experimentTextMatches && opts.Lifecycle == "" &&
 			len(opts.Tags) == 0 && len(opts.MetricNames) == 0 && len(opts.MetricFilters) == 0
@@ -479,7 +556,7 @@ func (s *Store) experimentSummary(ctx context.Context, experiment experimentCand
 		LifecycleCounts:  lifecycleCounts,
 		LatestRunAt:      latestRunAt,
 		MetricNames:      sortedBoolKeys(metricNames),
-	}, matches, nil
+	}, matches
 }
 
 func matchesExperimentText(experiment ExperimentRecord, query string) bool {

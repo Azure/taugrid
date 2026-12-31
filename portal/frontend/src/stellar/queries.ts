@@ -57,6 +57,9 @@ export function useLegacyExperimentResolverQuery(experimentID: string, project: 
         exact.push(...lastPage.experiments.filter(experiment =>
           experiment.experiment_id === experimentID && (!project || experiment.project === project)));
       }
+      if (lastPage.termination_reason && (!project || exact.length === 0) && exact.length < 2) {
+        throw new Error('Experiment search was incomplete; narrow the time range or project before resolving this link.');
+      }
       return { ...lastPage, experiments: exact, next_cursor: undefined };
     },
     refetchOnWindowFocus: false,

@@ -13,10 +13,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Azure/taugrid/core/expkusto"
 	"github.com/Azure/taugrid/core/kustoquery"
 	"github.com/Azure/taugrid/core/queue"
 	profile "github.com/Azure/taugrid/core/resourceprofile"
@@ -2206,6 +2208,136 @@ type scopedHistoryReader struct {
 	resourceUID   string
 }
 
+type pagedHistoryReader struct {
+	scopes []runs.HistoryScope
+}
+
+func (r *pagedHistoryReader) ListHistory(context.Context, runs.HistoryScope) ([]runs.Run, error) {
+	return nil, errors.New("unpaged history must not be used")
+}
+
+func (r *pagedHistoryReader) ListHistoryPage(_ context.Context, scope runs.HistoryScope) (runs.HistoryPage, error) {
+	r.scopes = append(r.scopes, scope)
+	row := runs.Run{Name: "older", Kind: "RayJob", Cluster: scope.Cluster, Namespace: scope.Namespace, DurableID: "older"}
+	if scope.After != nil {
+		return runs.HistoryPage{Runs: []runs.Run{row}}, nil
+	}
+	row.Name, row.DurableID = "newer", "newer"
+	return runs.HistoryPage{
+		Runs: []runs.Run{row},
+		Next: &expkusto.RunHistoryCursor{
+			ObservedAt: scope.End.Add(-time.Hour), Cluster: scope.Cluster, Namespace: scope.Namespace, DurableID: "newer",
+		},
+	}, nil
+}
+
+func TestHistoryPagingFreezesAndBindsWindow(t *testing.T) {
+	for _, endpoint := range []string{"runs", "ray"} {
+		t.Run(endpoint, func(t *testing.T) {
+			history := &pagedHistoryReader{}
+			server, err := NewServer(Options{
+				Stellar: expapi.Options{Source: "kusto"}, Cluster: ClusterOptions{Cluster: "cluster-a"},
+				Runs: RunsOptions{Namespace: "ray", Reader: &stubRunsReader{}, History: history, HistoryLimit: 1},
+				Ray:  RayOptions{Reader: &stubRayReader{}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := "/api/portal/" + endpoint + "?window=24h"
+			first := httptest.NewRecorder()
+			server.Handler().ServeHTTP(first, httptest.NewRequest(http.MethodGet, path, nil))
+			var body struct {
+				Next string `json:"historyNextCursor"`
+			}
+			if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &body) != nil || body.Next == "" {
+				t.Fatalf("first page = %d %s", first.Code, first.Body.String())
+			}
+			second := httptest.NewRecorder()
+			server.Handler().ServeHTTP(second, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(body.Next), nil))
+			if second.Code != http.StatusOK || len(history.scopes) != 2 || history.scopes[1].After == nil ||
+				!history.scopes[0].Start.Equal(history.scopes[1].Start) || !history.scopes[0].End.Equal(history.scopes[1].End) ||
+				!strings.Contains(second.Body.String(), "older") || strings.Contains(second.Body.String(), `"historyNextCursor"`) {
+				t.Fatalf("second page = %d %s, scopes=%+v", second.Code, second.Body.String(), history.scopes)
+			}
+			for _, changed := range []string{
+				"/api/portal/" + endpoint + "?window=1h",
+				"/api/portal/" + map[string]string{"runs": "ray", "ray": "runs"}[endpoint] + "?window=24h",
+			} {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, changed+"&cursor="+url.QueryEscape(body.Next), nil))
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("mismatched cursor accepted: %s: %d %s", changed, rec.Code, rec.Body.String())
+				}
+			}
+			server.runs.History = nil
+			unavailable := httptest.NewRecorder()
+			server.Handler().ServeHTTP(unavailable, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(body.Next), nil))
+			if unavailable.Code != http.StatusServiceUnavailable || !strings.Contains(unavailable.Body.String(), "durable") {
+				t.Fatalf("continuation without history = %d %s", unavailable.Code, unavailable.Body.String())
+			}
+		})
+	}
+}
+
+func TestRunsHistoryCursorBindsEffectiveNamespace(t *testing.T) {
+	history := &pagedHistoryReader{}
+	server, err := NewServer(Options{
+		Stellar: expapi.Options{Source: "kusto"}, Cluster: ClusterOptions{Cluster: "cluster-a"},
+		Runs: RunsOptions{Reader: &stubRunsReader{}, History: history, HistoryLimit: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/portal/runs?window=24h&namespace=a"
+	first := httptest.NewRecorder()
+	server.Handler().ServeHTTP(first, httptest.NewRequest(http.MethodGet, path, nil))
+	var page struct {
+		Next string `json:"historyNextCursor"`
+	}
+	if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil ||
+		page.Next == "" || len(history.scopes) != 1 || history.scopes[0].Namespace != "a" {
+		t.Fatalf("first page = %d %s, scopes=%+v", first.Code, first.Body.String(), history.scopes)
+	}
+	other := httptest.NewRecorder()
+	server.Handler().ServeHTTP(other, httptest.NewRequest(http.MethodGet,
+		"/api/portal/runs?window=24h&namespace=b&cursor="+url.QueryEscape(page.Next), nil))
+	if other.Code != http.StatusBadRequest || len(history.scopes) != 1 {
+		t.Fatalf("cross-namespace cursor = %d %s, scopes=%+v", other.Code, other.Body.String(), history.scopes)
+	}
+	same := httptest.NewRecorder()
+	server.Handler().ServeHTTP(same, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(page.Next), nil))
+	if same.Code != http.StatusOK || len(history.scopes) != 2 || history.scopes[1].Namespace != "a" || history.scopes[1].After == nil {
+		t.Fatalf("same-namespace cursor = %d %s, scopes=%+v", same.Code, same.Body.String(), history.scopes)
+	}
+}
+
+func TestRunsHistoryCursorPreservesConfiguredNamespace(t *testing.T) {
+	history := &pagedHistoryReader{}
+	server, err := NewServer(Options{
+		Stellar: expapi.Options{Source: "kusto"}, Cluster: ClusterOptions{Cluster: "cluster-a"},
+		Runs: RunsOptions{Namespace: "configured", Reader: &stubRunsReader{}, History: history, HistoryLimit: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := httptest.NewRecorder()
+	server.Handler().ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/api/portal/runs?window=24h&namespace=a", nil))
+	var page struct {
+		Next string `json:"historyNextCursor"`
+	}
+	if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil ||
+		page.Next == "" || len(history.scopes) != 1 || history.scopes[0].Namespace != "configured" {
+		t.Fatalf("first page = %d %s, scopes=%+v", first.Code, first.Body.String(), history.scopes)
+	}
+	next := httptest.NewRecorder()
+	server.Handler().ServeHTTP(next, httptest.NewRequest(http.MethodGet,
+		"/api/portal/runs?window=24h&namespace=b&cursor="+url.QueryEscape(page.Next), nil))
+	if next.Code != http.StatusOK || len(history.scopes) != 2 || history.scopes[1].Namespace != "configured" ||
+		history.scopes[1].After == nil {
+		t.Fatalf("continuation = %d %s, scopes=%+v", next.Code, next.Body.String(), history.scopes)
+	}
+}
+
 func (r *scopedHistoryReader) ListHistory(_ context.Context, scope runs.HistoryScope) ([]runs.Run, error) {
 	r.calls++
 	r.scope = scope
@@ -2890,7 +3022,15 @@ func TestManagedWorkspaceAdversarialIsolationMatrix(t *testing.T) {
 
 	for _, board := range []string{"overview", "jobs", "cluster", "cost", "ray", "nodes", "nodeutil", "runs"} {
 		t.Run(board, func(t *testing.T) {
-			rec := alphaRequest(t, server, "/api/portal/"+board+"?"+substitutions)
+			query := substitutions
+			if board == "ray" || board == "runs" {
+				rec := alphaRequest(t, server, "/api/portal/"+board+"?"+query)
+				if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "beta-marker") {
+					t.Fatalf("unavailable history continuation = %d: %s", rec.Code, rec.Body.String())
+				}
+				query = strings.Replace(query, "&cursor=beta-marker-cursor", "", 1)
+			}
+			rec := alphaRequest(t, server, "/api/portal/"+board+"?"+query)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 			}

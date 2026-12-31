@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/Azure/taugrid/core/expkusto"
 	"github.com/Azure/taugrid/core/runs"
 )
 
@@ -215,6 +216,36 @@ type fakeHistory struct {
 func (f *fakeHistory) ListHistory(_ context.Context, scope runs.HistoryScope) ([]runs.Run, error) {
 	f.lastScope = scope
 	return f.rows, f.err
+}
+
+type fakePagedHistory struct {
+	*fakeHistory
+}
+
+func (f *fakePagedHistory) ListHistoryPage(_ context.Context, scope runs.HistoryScope) (runs.HistoryPage, error) {
+	f.lastScope = scope
+	return runs.HistoryPage{Runs: f.rows}, f.err
+}
+
+func TestBoardReturnsHistoryContinuationErrors(t *testing.T) {
+	failure := errors.New("history unavailable")
+	for _, test := range []struct {
+		name    string
+		history runs.HistoryReader
+		wantErr error
+	}{
+		{name: "paged query fails", history: &fakePagedHistory{&fakeHistory{err: failure}}, wantErr: failure},
+		{name: "reader cannot paginate", history: &fakeHistory{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Board(context.Background(), &fakeReader{json: servicesJSON}, Options{
+				History: test.history, HistoryScope: runs.HistoryScope{After: &expkusto.RunHistoryCursor{}},
+			})
+			if err == nil || test.wantErr != nil && !errors.Is(err, test.wantErr) {
+				t.Fatalf("continuation error = %v, want %v", err, test.wantErr)
+			}
+		})
+	}
 }
 
 func TestBoardWithoutHistoryReaderIsLiveOnly(t *testing.T) {

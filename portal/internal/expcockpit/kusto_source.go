@@ -83,6 +83,7 @@ type KustoMetricRow struct {
 	MaxStep             *int64   `json:"max_step,omitempty"`
 	LatestStep          *int64   `json:"latest_step,omitempty"`
 	LatestValue         *float64 `json:"latest_value,omitempty"`
+	MaxValue            *float64 `json:"max_value,omitempty"`
 	SampleCount         int64    `json:"sample_count,omitempty"`
 	FiniteCount         int64    `json:"finite_count,omitempty"`
 	State               string   `json:"state,omitempty"`
@@ -767,6 +768,12 @@ func (s KustoSource) searchRuns(ctx context.Context, opts expstore.RunSearchOpti
 
 func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore.ExperimentSearchOptions) (expstore.ExperimentSearchResult, error) {
 	opts = normalizeKustoExperimentSearchOptions(opts)
+	if opts.ScanBudget < 0 {
+		return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: scan budget must not be negative", expstore.ErrInvalidArgument)
+	}
+	if opts.ScanBatchSize < 0 {
+		return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: scan batch size must not be negative", expstore.ErrInvalidArgument)
+	}
 	if err := validateKustoSearchRange(opts.Since, opts.Start, opts.End); err != nil {
 		return expstore.ExperimentSearchResult{}, fmt.Errorf("%w: %v", expstore.ErrInvalidArgument, err)
 	}
@@ -799,12 +806,11 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 		return expstore.ExperimentSearchResult{}, err
 	}
 	const sourceBatchSize = 1000
+	scanned := 0
+	firstBatch := true
 	afterAt := opts.CursorAt
 	afterProject, afterExperiment := catalogCursorParts(opts.CursorID)
 	ranged := !opts.Start.IsZero()
-	if ranged {
-		afterAt, afterProject, afterExperiment = "", "", ""
-	}
 	summariesByKey := map[string]expstore.ExperimentSummary{}
 	warnings := []string{}
 	windowCoverageIncomplete := false
@@ -814,14 +820,23 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	if ranged {
 		catalogMetricNames = nil
 	}
-	var ranked []expstore.ExperimentSummary
+	var continuation catalogPageCursor
+	scanLimited := false
 	for !sourceExhausted && !prefixVerified {
 		if err := ctx.Err(); err != nil {
 			return expstore.ExperimentSearchResult{}, err
 		}
+		batchSize := sourceBatchSize
+		if firstBatch && opts.ScanBatchSize > 0 {
+			batchSize = min(batchSize, opts.ScanBatchSize)
+		}
+		firstBatch = false
+		if opts.ScanBudget > 0 {
+			batchSize = min(batchSize, opts.ScanBudget-scanned)
+		}
 		query, err := expkusto.BuildExperimentCatalogQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, Target: opts.Target,
-			MetricNames: catalogMetricNames, Since: opts.Since, Start: opts.Start, End: opts.End, Limit: sourceBatchSize,
+			MetricNames: catalogMetricNames, Since: opts.Since, Start: opts.Start, End: opts.End, Limit: batchSize,
 			AfterAt: afterAt, AfterProject: afterProject, AfterExperimentID: afterExperiment,
 		})
 		if err != nil {
@@ -841,7 +856,16 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			sourceExhausted = true
 			break
 		}
-		pageCursor, pageCount := catalogExperimentPageCursor(runRows)
+		cursors := catalogExperimentCursors(runRows)
+		pageCursor, pageCount := cursors[len(cursors)-1], len(cursors)
+		cursorByKey := make(map[string]catalogPageCursor, len(cursors))
+		for _, cursor := range cursors {
+			if ranged && (cursor.ID == "" || catalogTime(cursor.At).IsZero()) {
+				return expstore.ExperimentSearchResult{}, fmt.Errorf("typed experiment catalog returned a candidate without a valid ordering key")
+			}
+			cursorByKey[catalogExperimentKey(cursor.Project, cursor.ID)] = cursor
+		}
+		scanned += pageCount
 		if !opts.Start.IsZero() {
 			var rangeWarnings []string
 			runRows, rangeWarnings = filterKustoRowsTimeRange(runRows, opts.Start, opts.End)
@@ -891,39 +915,64 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 			}
 		}
 		for _, summary := range summaries {
-			if ranged && !catalogExperimentAfterCursor(summary, opts.CursorAt, opts.CursorID) {
-				continue
+			if ranged {
+				cursor, ok := cursorByKey[catalogExperimentKey(summary.Project, summary.ExperimentID)]
+				if !ok {
+					return expstore.ExperimentSearchResult{}, fmt.Errorf("typed experiment catalog returned a summary without a matching ordering key")
+				}
+				summary.CatalogCursorAt = cursor.At
 			}
 			summariesByKey[catalogExperimentKey(summary.Project, summary.ExperimentID)] = summary
 		}
 		if !ranged {
 			prefixVerified = len(summariesByKey) > opts.Limit
-		} else if len(summariesByKey) > opts.Limit {
-			ranked = rankCatalogExperiments(ranked, summariesByKey)
-			prefixVerified = catalogExperimentPrecedesFrontier(ranked[opts.Limit], pageCursor)
-			for _, summary := range ranked[opts.Limit+1:] {
-				delete(summariesByKey, catalogExperimentKey(summary.Project, summary.ExperimentID))
-			}
-			ranked = ranked[:opts.Limit+1]
+		} else {
+			prefixVerified = len(summariesByKey) >= opts.Limit
 		}
-		if pageCount < sourceBatchSize {
+		if pageCount < batchSize {
 			sourceExhausted = true
 		} else if pageCursor.At == afterAt && pageCursor.Project == afterProject && pageCursor.ID == afterExperiment {
 			return expstore.ExperimentSearchResult{}, fmt.Errorf("typed experiment catalog pagination did not advance")
 		} else {
 			afterAt, afterProject, afterExperiment = pageCursor.At, pageCursor.Project, pageCursor.ID
 		}
+		if opts.ScanBudget > 0 && scanned >= opts.ScanBudget && !sourceExhausted && !prefixVerified {
+			if ranged {
+				continuation = pageCursor
+				scanLimited = true
+				warnings = append(warnings, "Experiment search reached its candidate budget; continue searching or narrow the time range or project.")
+				break
+			}
+			return expstore.ExperimentSearchResult{
+				SchemaVersion:            expstore.ExperimentSearchSchemaVersion,
+				GeneratedAt:              s.effectiveNow().Format(time.RFC3339),
+				StorePath:                s.sourcePath(),
+				Truncated:                true,
+				ScanLimited:              true,
+				Experiments:              []expstore.ExperimentSummary{},
+				Warnings:                 append(warnings, "Experiment search reached its candidate budget before the result order could be verified; narrow the time range or project."),
+				WindowCoverageIncomplete: windowCoverageIncomplete,
+			}, nil
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return expstore.ExperimentSearchResult{}, err
 	}
-	summaries := rankCatalogExperiments(ranked, summariesByKey)
+	summaries := rankCatalogExperiments(summariesByKey, ranged)
 	truncated := len(summaries) > opts.Limit || !sourceExhausted
 	if len(summaries) > opts.Limit {
 		summaries = summaries[:opts.Limit]
 	}
+	continuationID := ""
+	if scanLimited {
+		continuationID = catalogExperimentKey(continuation.Project, continuation.ID)
+	}
 	return expstore.ExperimentSearchResult{
 		WindowCoverageIncomplete: windowCoverageIncomplete,
+		CatalogOrder:             ranged,
+		ScanLimited:              scanLimited,
+		ContinuationAt:           continuation.At,
+		ContinuationID:           continuationID,
 		SchemaVersion:            expstore.ExperimentSearchSchemaVersion,
 		GeneratedAt:              s.effectiveNow().Format(time.RFC3339),
 		StorePath:                s.sourcePath(),
@@ -934,13 +983,17 @@ func (s KustoSource) SearchCatalogExperiments(ctx context.Context, opts expstore
 	}, nil
 }
 
-func rankCatalogExperiments(ranked []expstore.ExperimentSummary, byKey map[string]expstore.ExperimentSummary) []expstore.ExperimentSummary {
-	ranked = ranked[:0]
+func rankCatalogExperiments(byKey map[string]expstore.ExperimentSummary, catalogOrder bool) []expstore.ExperimentSummary {
+	ranked := make([]expstore.ExperimentSummary, 0, len(byKey))
 	for _, summary := range byKey {
 		ranked = append(ranked, summary)
 	}
 	slices.SortFunc(ranked, func(left, right expstore.ExperimentSummary) int {
-		if order := catalogTime(right.LatestRunAt).Compare(catalogTime(left.LatestRunAt)); order != 0 {
+		leftAt, rightAt := left.LatestRunAt, right.LatestRunAt
+		if catalogOrder {
+			leftAt, rightAt = left.CatalogCursorAt, right.CatalogCursorAt
+		}
+		if order := catalogTime(rightAt).Compare(catalogTime(leftAt)); order != 0 {
 			return order
 		}
 		if order := cmp.Compare(left.Project, right.Project); order != 0 {
@@ -1329,7 +1382,7 @@ func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []st
 	}
 	// The range controls membership, display, and explicit filters, not the
 	// retained success gates of a run that already belongs to this page.
-	retained, err := s.readCatalogSeries(ctx, projects, expstore.RunSearchOptions{ExactRead: true}, evidenceRuns)
+	retained, err := s.readCatalogSeriesBatch(ctx, projects, expstore.RunSearchOptions{ExactRead: true}, evidenceRuns, true)
 	if err != nil {
 		return catalogMetricRows{}, fmt.Errorf("read retained Kusto success evidence: %w", err)
 	}
@@ -1347,9 +1400,14 @@ func (s KustoSource) catalogMetricRowsForRuns(ctx context.Context, projects []st
 }
 
 func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow) ([]KustoMetricRow, error) {
+	return s.readCatalogSeriesBatch(ctx, projects, opts, runs, false)
+}
+
+func (s KustoSource) readCatalogSeriesBatch(ctx context.Context, projects []string, opts expstore.RunSearchOptions, runs []KustoMetricRow, retained bool) ([]KustoMetricRow, error) {
 	const batchSize = 1000
 	keys := make([]kustoSearchRunIdentity, 0, len(runs))
 	seen := make(map[kustoSearchRunIdentity]bool, len(runs))
+	successful := make(map[kustoSearchRunIdentity]bool, len(runs))
 	for _, row := range runs {
 		key := kustoSearchRunKey(row, true)
 		if strings.TrimSpace(row.ExperimentID) == "" || key.project == "" || key.runID == "" {
@@ -1359,11 +1417,15 @@ func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, o
 			seen[key] = true
 			keys = append(keys, key)
 		}
+		if normalizeKustoLifecycle(row.State) == "succeeded" {
+			successful[key] = true
+		}
 	}
 	var out []KustoMetricRow
 	for batch := range slices.Chunk(keys, batchSize) {
 		runIDs := make([]string, 0, len(batch))
 		identities := make([]expkusto.CatalogRunIdentity, 0, len(batch))
+		var successIdentities []expkusto.CatalogRunIdentity
 		selected := make(map[kustoSearchRunIdentity]bool, len(batch))
 		for _, key := range batch {
 			identity := expkusto.CatalogRunIdentity{Project: key.project, ExperimentID: key.experimentID, RunID: key.runID, RunGroupID: &key.runGroupID}
@@ -1371,12 +1433,19 @@ func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, o
 				identity.WorkspaceID = &key.workspaceID
 			}
 			identities = append(identities, identity)
+			if successful[key] {
+				successIdentities = append(successIdentities, identity)
+			}
 			runIDs = append(runIDs, key.runID)
 			selected[key] = true
 		}
 		buildQuery := expkusto.BuildSeriesCatalogQuery
 		if !opts.Start.IsZero() {
 			buildQuery = expkusto.BuildWindowSeriesCatalogQuery
+		} else if retained && len(successIdentities) > 0 {
+			buildQuery = func(opts expkusto.CatalogQueryOptions) (string, error) {
+				return expkusto.BuildRetainedSeriesCatalogQuery(opts, successIdentities)
+			}
 		}
 		query, err := buildQuery(expkusto.CatalogQueryOptions{
 			WorkspaceID: s.WorkspaceID, Projects: projects, RunIDs: catalogUniqueSortedStrings(runIDs), RunIdentities: identities,
@@ -1387,6 +1456,9 @@ func (s KustoSource) readCatalogSeries(ctx context.Context, projects []string, o
 		}
 		rows, err := s.executeKustoQueryCommand(ctx, query)
 		if err != nil {
+			if !opts.Start.IsZero() {
+				return nil, fmt.Errorf("window metric query failed; verify that %s is deployed and accessible: %w", exptelemetry.WindowMetricEventRowsFunction, err)
+			}
 			return nil, err
 		}
 		if err := validateKustoCatalogRowsScope(rows, s.WorkspaceID, projects); err != nil {
@@ -1444,13 +1516,6 @@ func catalogExperimentAfterCursor(experiment expstore.ExperimentSummary, cursorA
 	at := catalogTime(experiment.LatestRunAt)
 	return at.Before(cursorTime) || (at.Equal(cursorTime) &&
 		(experiment.Project > project || (experiment.Project == project && experiment.ExperimentID > id)))
-}
-
-func catalogExperimentPrecedesFrontier(experiment expstore.ExperimentSummary, frontier catalogPageCursor) bool {
-	bound := catalogTime(frontier.At)
-	at := catalogTime(experiment.LatestRunAt)
-	return !bound.IsZero() && (at.After(bound) || (at.Equal(bound) &&
-		(experiment.Project < frontier.Project || (experiment.Project == frontier.Project && experiment.ExperimentID <= frontier.ID))))
 }
 
 func validateKustoCatalogRowsScope(rows []KustoMetricRow, workspace string, projects []string) error {
@@ -1562,6 +1627,9 @@ func catalogMetricSummariesByRun(rows []KustoMetricRow) map[kustoSearchRunIdenti
 		} else {
 			summary.LatestValue = row.Value
 		}
+		if row.MaxValue != nil {
+			summary.MaxValue = *row.MaxValue
+		}
 		key := kustoSearchRunKey(row, true)
 		out[key] = append(out[key], summary)
 	}
@@ -1618,7 +1686,7 @@ func catalogRunPageCursor(rows []KustoMetricRow) catalogPageCursor {
 	return cursors[len(cursors)-1]
 }
 
-func catalogExperimentPageCursor(rows []KustoMetricRow) (catalogPageCursor, int) {
+func catalogExperimentCursors(rows []KustoMetricRow) []catalogPageCursor {
 	byExperiment := map[string]catalogPageCursor{}
 	for _, row := range rows {
 		key := strings.TrimSpace(row.Project) + "\x00" + strings.TrimSpace(row.ExperimentID)
@@ -1644,7 +1712,7 @@ func catalogExperimentPageCursor(rows []KustoMetricRow) (catalogPageCursor, int)
 		}
 		return cursors[i].ID < cursors[j].ID
 	})
-	return cursors[len(cursors)-1], len(cursors)
+	return cursors
 }
 
 func catalogCompactStrings(values []string) []string {

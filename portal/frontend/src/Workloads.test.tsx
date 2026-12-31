@@ -7,7 +7,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceProvider, createPortalQueryClient } from './data';
-import { JobDetailBoard, RayHistoryBoard, RunsBoard } from './Workloads';
+import { JobDetailBoard, RayBoard, RayHistoryBoard, RunsBoard } from './Workloads';
 import type { JobDetail, WorkspaceScope } from './types';
 
 const scope: WorkspaceScope = {
@@ -52,14 +52,14 @@ function renderDetail(payload: JobDetail, initialEntry = '/portal/workloads/uid-
   </MemoryRouter></QueryClientProvider>);
 }
 
-function renderRuns(initialEntry: string) {
+function renderRuns(initialEntry: string, paged = false) {
   const requests: string[] = [];
   vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
     const url = String(input);
     requests.push(url);
     const body = url.includes('/api/portal/runs')
-      ? { total: 1, historyState: 'available', runs: [{
-        name: 'finished-job', namespace: 'team-a', kind: 'Job', status: 'Succeeded', age: '1h',
+      ? { total: 1, historyState: 'available', historyNextCursor: paged && !url.includes('cursor=next') ? 'next' : undefined, runs: [{
+        name: paged && url.includes('cursor=next') ? 'older-job' : 'finished-job', namespace: 'team-a', kind: 'Job', status: 'Succeeded', age: '1h',
         runId: 'run-1', experimentPath: '/stellar?target=run-1', experimentTracking: 'available',
       }] }
       : {
@@ -91,6 +91,29 @@ function renderRayHistory(initialEntry: string) {
   const client = createPortalQueryClient();
   render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
     <WorkspaceProvider scope={scope} managed><LocationProbe/><Routes>
+      <Route path="/portal/ray/history/:resourceUID" element={<RayHistoryBoard/>}/>
+    </Routes></WorkspaceProvider>
+  </MemoryRouter></QueryClientProvider>);
+  return requests;
+}
+
+function renderRayJourney(initialEntry: string, paged = false) {
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+    const url = String(input);
+    requests.push(url);
+    const body = url.includes('/api/portal/ray/history/')
+      ? { events: [{ observedAt: '2026-09-16T10:00:00Z', state: 'Running', runId: 'ray-run' }] }
+      : { historyState: 'available', historyNextCursor: paged && !url.includes('cursor=next') ? 'next' : undefined,
+        history: [{ name: paged && url.includes('cursor=next') ? 'older-ray' : 'ray-job', resourceUid: 'uid-1' }] };
+    return Promise.resolve(new Response(JSON.stringify(body), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    }));
+  }));
+  const client = createPortalQueryClient();
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
+    <WorkspaceProvider scope={scope} managed><LocationProbe/><Routes>
+      <Route path="/portal/ray" element={<RayBoard/>}/>
       <Route path="/portal/ray/history/:resourceUID" element={<RayHistoryBoard/>}/>
     </Routes></WorkspaceProvider>
   </MemoryRouter></QueryClientProvider>);
@@ -281,6 +304,62 @@ describe('Workload detail lifecycle', () => {
       expectRange(currentURL(), {});
       expectRange(linkURL('← Ray'), {});
       expect(screen.getByLabelText('History window')).toHaveDisplayValue('No time filter');
+    });
+
+    it('opens Ray history unfiltered while retaining the list range across detail filters', async () => {
+      const requests = renderRayJourney('/portal/ray?workspace=flex&window=24h');
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('link', { name: 'ray-job' }));
+      await screen.findByText('Lifecycle timeline');
+      expectRange(currentURL(), {});
+      expect(currentURL().searchParams.get('list_window')).toBe('24h');
+      expectRange(linkURL('← Ray'), { window: '24h' });
+      expectRange(new URL(requests.find(url => url.includes('/api/portal/ray/history/')) || '', 'https://portal.example'), {});
+      await user.selectOptions(screen.getByLabelText('History window'), '1h');
+      await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+      await waitFor(() => expectRange(currentURL(), { window: '1h' }));
+      expectRange(linkURL('← Ray'), { window: '24h' });
+      await user.click(screen.getByRole('link', { name: '← Ray' }));
+      await screen.findByRole('link', { name: 'ray-job' });
+      expectRange(currentURL(), { window: '24h' });
+    });
+
+    it.each(['runs', 'ray'])('navigates %s history pages with the range and cursor', async board => {
+      const requests = board === 'runs'
+        ? renderRuns('/portal/runs?workspace=flex&window=24h', true)
+        : renderRayJourney('/portal/ray?workspace=flex&window=24h', true);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('link', { name: 'Next history page' }));
+      await screen.findByText(board === 'runs' ? 'older-job' : 'older-ray');
+      expect(currentURL().searchParams.get('cursor')).toBe('next');
+      expect(currentURL().searchParams.get('window')).toBe('24h');
+      expect(requests.some(url => url.includes(`/api/portal/${board}`) && url.includes('cursor=next') && url.includes('window=24h'))).toBe(true);
+      expect(screen.queryByRole('link', { name: 'Next history page' })).not.toBeInTheDocument();
+      await user.click(screen.getByRole('link', { name: 'First history page' }));
+      expect(currentURL().searchParams.has('cursor')).toBe(false);
+    });
+
+    it('returns from Ray history detail to the selected list page without filtering the timeline', async () => {
+      const requests = renderRayJourney('/portal/ray?workspace=flex&window=24h', true);
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('link', {name: 'Next history page'}));
+      await user.click(await screen.findByRole('link', {name: 'older-ray'}));
+      await screen.findByText('Lifecycle timeline');
+      expect(currentURL().searchParams.get('list_cursor')).toBe('next');
+      const detailURL = new URL(requests.find(url => url.includes('/api/portal/ray/history/')) || '', 'https://portal.example');
+      expect(detailURL.searchParams.has('cursor')).toBe(false);
+      expectRange(detailURL, {});
+      await user.click(screen.getByRole('link', {name: '← Ray'}));
+      await screen.findByRole('link', {name: 'older-ray'});
+      expect(currentURL().searchParams.get('cursor')).toBe('next');
+      expect(currentURL().searchParams.get('window')).toBe('24h');
+    });
+
+    it('restores list range on a reloaded Ray detail URL without filtering its timeline', async () => {
+      const requests = renderRayHistory('/portal/ray/history/uid-1?workspace=flex&list_start=2026-09-15T00%3A00%3A00Z&list_end=2026-09-16T00%3A00%3A00Z');
+      await screen.findByText('Lifecycle timeline');
+      expectRange(new URL(requests[0], 'https://portal.example'), {});
+      expectRange(linkURL('← Ray'), { start: '2026-09-15T00:00:00Z', end: '2026-09-16T00:00:00Z' });
     });
 
     it('filters the durable Ray timeline and preserves its range on the back link', async () => {

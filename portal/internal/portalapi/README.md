@@ -70,7 +70,8 @@ internal ClusterIP Service. It follows the persona-centered UI direction propose
   stricter per-route headers untouched.
 
   Canonical v2 discovery uses `TauExpSeriesCatalogRows()` and
-  `TauExpRunCatalogRows()`, while bounded series use
+  `TauExpRunCatalogRows()`; date-window searches also require
+  `TauExpWindowMetricEventRows()`, while bounded series use
   `TauExpMetricEventRows()`. Function and ADX failures surface to clients; no
   raw `ExperimentMetrics` fallback or migration switch exists. Dashboard-shaped
   snapshot routes and API aliases remain compatibility surfaces, return

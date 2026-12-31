@@ -247,7 +247,7 @@ cluster DNS.
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `functions.enabled` | Deploy Function CRDs | `true` |
-| `functions.items.<name>.enabled` | Enable individual function | `true` |
+| `functions.items.<name>.enabled` | Enable individual function | varies; typed experiment functions default to `false` |
 | `functions.items.<name>.database` | Target ADX database | varies |
 
 Available functions: `gpuHealth`, `nodeHealth`, `containerMetrics`, `kueueMetrics`, `ncclErrors`, `xidErrors`, `trainingJobSummary`, `tauExpMetricEventRows`, `tauExpWindowMetricEventRows`, `tauExpSeriesCatalogRows`, `tauExpRunCatalogRows`.

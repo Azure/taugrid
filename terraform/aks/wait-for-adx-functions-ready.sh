@@ -15,7 +15,7 @@ typed_experiment_telemetry_enabled="${8:-false}"
 maximum_attempts="${MAXIMUM_ADX_FUNCTION_ATTEMPTS:-6}"
 function_wait_seconds="${ADX_FUNCTION_WAIT_SECONDS:-300}"
 required_management_command_pattern='^adx-mon-(typed-metric-events-v1|typed-metric-events-v1-retention|experiment-catalog-v1|experiment-catalog-v1-retention)$'
-required_function_pattern='^adx-mon-tau-exp-(metric-event-rows|series-catalog-rows|run-catalog-rows)$'
+required_function_pattern='^adx-mon-tau-exp-(metric-event-rows|window-metric-event-rows|series-catalog-rows|run-catalog-rows)$'
 
 az aks get-credentials \
   --admin \
@@ -108,7 +108,7 @@ for ((attempt = 1; attempt <= maximum_attempts; attempt++)); do
         printf '%s\n' "$function_statuses" |
           awk -F '\t' -v pattern="$required_function_pattern" '$1 ~ pattern { count++ } END { print count + 0 }'
       )"
-      if ((typed_function_count != 3)); then
+      if ((typed_function_count != 4)); then
         functions_ready=false
       fi
     fi

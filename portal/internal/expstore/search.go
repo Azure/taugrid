@@ -19,6 +19,7 @@ import (
 
 const RunSearchSchemaVersion = "tau.exp.run_search.v0"
 const runSearchLifecycleBatchSize = 200
+const runSearchCursorPredicate = `(r.created_at COLLATE tau_rfc3339_nano < ? COLLATE tau_rfc3339_nano OR (r.created_at COLLATE tau_rfc3339_nano = ? COLLATE tau_rfc3339_nano AND (r.project > ? OR (r.project = ? AND r.run_id > ?))))`
 
 var failureMetricTokens = []string{
 	"collapse_bad_steps",
@@ -49,6 +50,9 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	}
 	if opts.Limit < 0 {
 		return RunSearchResult{}, fmt.Errorf("limit must be non-negative")
+	}
+	if opts.ScanBudget < 0 {
+		return RunSearchResult{}, fmt.Errorf("scan budget must be non-negative")
 	}
 	if opts.Limit == 0 {
 		opts.Limit = 200
@@ -116,17 +120,25 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 }
 
 func (s *Store) searchFilteredRuns(ctx context.Context, opts RunSearchOptions, where string, args []any, backfill MetricSummaryBackfillResult) (RunSearchResult, error) {
-	offset := 0
+	pageWhere := where
+	pageArgs := args
 	searchRuns := []RunSearchRun{}
 	truncated := false
+	var scanned int
+	var continuationAt, continuationID string
 	for {
-		runs, err := s.runRecordsWherePage(ctx, where, args, runSearchLifecycleBatchSize, offset)
+		pageSize := runSearchLifecycleBatchSize
+		if opts.ScanBudget > 0 {
+			pageSize = min(pageSize, opts.ScanBudget-scanned)
+		}
+		runs, err := s.runRecordsWhere(ctx, pageWhere, pageArgs, pageSize)
 		if err != nil {
 			return RunSearchResult{}, err
 		}
 		if len(runs) == 0 {
 			break
 		}
+		scanned += len(runs)
 		batchRuns, err := s.searchRunRecords(ctx, runs, opts)
 		if err != nil {
 			return RunSearchResult{}, err
@@ -141,24 +153,38 @@ func (s *Store) searchFilteredRuns(ctx context.Context, opts RunSearchOptions, w
 				break
 			}
 		}
-		if truncated || len(runs) < runSearchLifecycleBatchSize {
+		if truncated || len(runs) < pageSize {
 			break
 		}
-		offset += len(runs)
+		last := runs[len(runs)-1]
+		if opts.ScanBudget > 0 && scanned >= opts.ScanBudget {
+			continuationAt, continuationID = last.CreatedAt, last.Project+"\x00"+last.RunID
+			truncated = true
+			break
+		}
+		join := " AND "
+		if where == "" {
+			join = "WHERE "
+		}
+		pageWhere = where + join + runSearchCursorPredicate
+		pageArgs = append(append([]any(nil), args...), last.CreatedAt, last.CreatedAt, last.Project, last.Project, last.RunID)
 	}
 	total := len(searchRuns)
 	if total > opts.Limit {
 		searchRuns = searchRuns[:opts.Limit]
 	}
 	return RunSearchResult{
-		SchemaVersion: RunSearchSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		StorePath:     s.Root,
-		Target:        strings.TrimSpace(opts.Target),
-		Total:         total,
-		Truncated:     truncated,
-		Runs:          searchRuns,
-		Warnings:      backfill.Warnings,
+		ScanLimited:    continuationAt != "",
+		ContinuationAt: continuationAt,
+		ContinuationID: continuationID,
+		SchemaVersion:  RunSearchSchemaVersion,
+		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+		StorePath:      s.Root,
+		Target:         strings.TrimSpace(opts.Target),
+		Total:          total,
+		Truncated:      truncated,
+		Runs:           searchRuns,
+		Warnings:       backfill.Warnings,
 	}, nil
 }
 
@@ -364,7 +390,7 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		if err != nil {
 			return "", nil, err
 		}
-		clauses = append(clauses, `(r.created_at COLLATE tau_rfc3339_nano < ? COLLATE tau_rfc3339_nano OR (r.created_at COLLATE tau_rfc3339_nano = ? COLLATE tau_rfc3339_nano AND (r.project > ? OR (r.project = ? AND r.run_id > ?))))`)
+		clauses = append(clauses, runSearchCursorPredicate)
 		args = append(args, opts.CursorAt, opts.CursorAt, project, project, runID)
 	}
 	if opts.Query != "" {
@@ -428,10 +454,6 @@ AND NOT EXISTS (SELECT 1 FROM metric_files pending WHERE pending.run_id = r.run_
 }
 
 func (s *Store) runRecordsWhere(ctx context.Context, where string, args []any, limit int) ([]RunRecord, error) {
-	return s.runRecordsWherePage(ctx, where, args, limit, 0)
-}
-
-func (s *Store) runRecordsWherePage(ctx context.Context, where string, args []any, limit, offset int) ([]RunRecord, error) {
 	query := `
 SELECT r.run_id, r.project, r.experiment_id, r.run_group_id,
        coalesce(r.parent_run_id, ''), r.state, coalesce(r.owner, ''), r.created_at, coalesce(r.started_at, ''),
@@ -443,9 +465,6 @@ LEFT JOIN run_groups g ON g.run_group_id = r.run_group_id
 ORDER BY r.created_at COLLATE tau_rfc3339_nano DESC, r.project ASC, r.run_id ASC`
 	if limit > 0 {
 		query += " LIMIT " + strconv.Itoa(limit)
-		if offset > 0 {
-			query += " OFFSET " + strconv.Itoa(offset)
-		}
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

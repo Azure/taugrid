@@ -25,18 +25,23 @@ import (
 )
 
 const (
-	v2DefaultLimit = 50
-	v2MaxLimit     = 200
-	v2ScanLimit    = 1000
+	v2DefaultLimit              = 50
+	v2MaxLimit                  = 200
+	v2ScanLimit                 = 1000
+	v2LocalScanBudget           = 256
+	v2ExperimentResultLimit     = 1000
+	v2KustoExperimentScanBudget = 2000
 )
 
 type v2Metadata struct {
-	GeneratedAt  string         `json:"generated_at"`
-	Provenance   v2Provenance   `json:"provenance"`
-	Freshness    v2Freshness    `json:"freshness"`
-	Availability v2Availability `json:"availability"`
-	Partial      bool           `json:"partial"`
-	Warnings     []string       `json:"warnings,omitempty"`
+	GeneratedAt        string         `json:"generated_at"`
+	Provenance         v2Provenance   `json:"provenance"`
+	Freshness          v2Freshness    `json:"freshness"`
+	Availability       v2Availability `json:"availability"`
+	Partial            bool           `json:"partial"`
+	Warnings           []string       `json:"warnings,omitempty"`
+	ContinuationReason string         `json:"continuation_reason,omitempty"`
+	TerminationReason  string         `json:"termination_reason,omitempty"`
 }
 
 type v2Provenance struct {
@@ -145,13 +150,15 @@ type v2SeriesResponse struct {
 }
 
 type v2CursorPayload struct {
-	Version    int     `json:"v"`
-	FilterHash string  `json:"f"`
-	SortAt     string  `json:"t"`
-	Project    string  `json:"p"`
-	ItemID     string  `json:"i"`
-	WindowEnd  string  `json:"e,omitempty"`
-	RunGroupID *string `json:"g,omitempty"`
+	Version      int     `json:"v"`
+	FilterHash   string  `json:"f"`
+	SortAt       string  `json:"t"`
+	Project      string  `json:"p"`
+	ItemID       string  `json:"i"`
+	WindowEnd    string  `json:"e,omitempty"`
+	RunGroupID   *string `json:"g,omitempty"`
+	Seen         int     `json:"n,omitempty"`
+	CatalogOrder bool    `json:"d,omitempty"`
 }
 
 type v2ErrorEnvelope struct {
@@ -246,17 +253,34 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 		s.writeV2Error(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
 	}
-	opts.Limit = v2ScanLimit
 	filterHash := v2ExperimentFilterHash(source, workspace, opts)
 	cursor, err := s.decodeV2Cursor(r.URL.Query().Get("cursor"), filterHash)
 	if err != nil {
 		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
 		return
 	}
+	seen := 0
+	if cursor != nil {
+		if cursor.Version != 4 {
+			s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", "experiment search cursor has expired; start a new search")
+			return
+		}
+		seen = cursor.Seen
+	}
+	limit = min(limit, v2ExperimentResultLimit-seen)
+	opts.Limit, opts.ScanBudget = limit+1, v2KustoExperimentScanBudget
+	opts.ScanBatchSize = min(v2ScanLimit, max(128, seen+limit+2))
+	if source == "local" {
+		opts.Limit, opts.ScanBudget = limit, v2LocalScanBudget
+		opts.ScanBatchSize = 0
+	}
 	opts.Start, opts.End, err = v2CursorBounds(cursor, opts.Window, opts.Start, opts.End)
 	if err != nil {
 		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", err.Error())
 		return
+	}
+	if source == "kusto" && !opts.Start.IsZero() {
+		opts.ScanBatchSize = min(v2ScanLimit, max(64, limit+1))
 	}
 	ctx, cancel := s.requestContext(r)
 	defer cancel()
@@ -266,11 +290,27 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 	}
 	catalogResult, err := s.v2CatalogSource().searchExperiments(ctx, source, opts)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			s.writeV2Error(w, http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT", "experiment search exceeded its time budget; narrow the time range or project")
+			return
+		}
 		s.writeV2ClassifiedError(w, err)
 		return
 	}
 	result := catalogResult.Result
+	if cursor != nil && cursor.CatalogOrder != result.CatalogOrder {
+		s.writeV2Error(w, http.StatusBadRequest, "INVALID_CURSOR", "experiment search source order has changed; start a new search")
+		return
+	}
 	experiments := append([]expstore.ExperimentSummary(nil), result.Experiments...)
+	if result.CatalogOrder {
+		for _, experiment := range experiments {
+			if _, err := time.Parse(time.RFC3339Nano, experiment.CatalogCursorAt); err != nil {
+				s.writeV2ClassifiedError(w, fmt.Errorf("catalog experiment %q has an invalid ordering timestamp", experiment.ExperimentID))
+				return
+			}
+		}
+	}
 	sort.SliceStable(experiments, func(i, j int) bool {
 		left, right := v2ExperimentSortTime(experiments[i]), v2ExperimentSortTime(experiments[j])
 		if !left.Equal(right) {
@@ -288,22 +328,41 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 		}
 		filtered = append(filtered, item)
 	}
-	hasMore := len(filtered) > limit
-	if hasMore {
+	hasExtra := len(filtered) > limit
+	hasMore := hasExtra || ((source == "local" || result.CatalogOrder) && result.Truncated)
+	if hasExtra {
 		filtered = filtered[:limit]
 	}
+	seen += len(filtered)
 	nextCursor := ""
-	if hasMore && len(filtered) > 0 {
+	continuationReason := ""
+	terminationReason := ""
+	if seen >= v2ExperimentResultLimit && hasMore {
+		terminationReason = "result_limit"
+		result.Warnings = append(result.Warnings, "Experiment search reached the 1,000-result limit; additional matches may exist. Narrow the time range or project.")
+	} else if result.ScanLimited && !hasExtra && (source == "local" || result.CatalogOrder) {
+		payload, cursorErr := v2ScannedCursor(result.ContinuationAt, result.ContinuationID, filterHash, opts.Window, opts.End)
+		if cursorErr != nil {
+			s.writeV2ClassifiedError(w, cursorErr)
+			return
+		}
+		payload.Version, payload.Seen, payload.CatalogOrder = 4, seen, result.CatalogOrder
+		nextCursor, err = s.encodeV2Cursor(payload)
+		continuationReason = "scan_budget"
+	} else if source != "local" && result.ScanLimited && !result.CatalogOrder {
+		terminationReason = "scan_budget"
+	} else if hasMore && len(filtered) > 0 {
 		last := filtered[len(filtered)-1]
 		nextCursor, err = s.encodeV2Cursor(v2CursorPayload{
-			Version: 2, FilterHash: filterHash, SortAt: v2ExperimentSortAt(last),
+			Version: 4, FilterHash: filterHash, SortAt: v2ExperimentSortAt(last), Seen: seen, CatalogOrder: result.CatalogOrder,
 			Project: strings.TrimSpace(last.Project), ItemID: strings.TrimSpace(last.ExperimentID),
 			WindowEnd: v2WindowEnd(opts.Window, opts.End),
 		})
-		if err != nil {
-			s.writeV2ClassifiedError(w, err)
-			return
-		}
+		continuationReason = "page"
+	}
+	if err != nil {
+		s.writeV2ClassifiedError(w, err)
+		return
 	}
 	items := make([]v2Experiment, 0, len(filtered))
 	for _, item := range filtered {
@@ -315,8 +374,13 @@ func (s *Server) handleV2ExperimentSearch(w http.ResponseWriter, r *http.Request
 			MetricNames: nonNilStrings(item.MetricNames),
 		})
 	}
+	partial := result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete ||
+		(source == "local" && len(result.Warnings) > 0) || result.ScanLimited || (source != "local" && result.Truncated && !hasMore) || terminationReason != ""
+	metadata := s.v2Metadata(source, catalogResult.ServedSources, partial, result.Warnings)
+	metadata.ContinuationReason = continuationReason
+	metadata.TerminationReason = terminationReason
 	writeJSON(w, http.StatusOK, v2ExperimentSearchResponse{
-		Metadata:    s.v2Metadata(source, catalogResult.ServedSources, result.Truncated || result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete, result.Warnings),
+		Metadata:    metadata,
 		Experiments: items,
 		NextCursor:  nextCursor,
 	})
@@ -393,6 +457,9 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		return
 	}
 	opts.Limit = v2ScanLimit
+	if source == "local" {
+		opts.Limit, opts.ScanBudget = limit, v2LocalScanBudget
+	}
 	filterHash := v2RunFilterHash(source, workspace, opts)
 	cursor, err := s.decodeV2Cursor(r.URL.Query().Get("cursor"), filterHash)
 	if err != nil {
@@ -448,12 +515,21 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 		}
 		filtered = append(filtered, run)
 	}
-	hasMore := len(filtered) > limit
-	if hasMore {
+	hasMore := len(filtered) > limit || (source == "local" && result.Truncated)
+	if len(filtered) > limit {
 		filtered = filtered[:limit]
 	}
 	nextCursor := ""
-	if hasMore && len(filtered) > 0 {
+	continuationReason := ""
+	if source == "local" && result.ScanLimited {
+		payload, cursorErr := v2ScannedCursor(result.ContinuationAt, result.ContinuationID, filterHash, opts.Window, opts.End)
+		if cursorErr != nil {
+			s.writeV2ClassifiedError(w, cursorErr)
+			return
+		}
+		nextCursor, err = s.encodeV2Cursor(payload)
+		continuationReason = "scan_budget"
+	} else if hasMore && len(filtered) > 0 {
 		last := filtered[len(filtered)-1]
 		var runGroupID *string
 		if groupCursor {
@@ -465,17 +541,22 @@ func (s *Server) handleV2RunList(w http.ResponseWriter, r *http.Request, target 
 			Project: strings.TrimSpace(last.Project), ItemID: strings.TrimSpace(last.RunID),
 			WindowEnd: v2WindowEnd(opts.Window, opts.End), RunGroupID: runGroupID,
 		})
-		if err != nil {
-			s.writeV2ClassifiedError(w, err)
-			return
-		}
+		continuationReason = "page"
+	}
+	if err != nil {
+		s.writeV2ClassifiedError(w, err)
+		return
 	}
 	items := make([]v2Run, 0, len(filtered))
 	for _, run := range filtered {
 		items = append(items, v2RunFromSearch(run))
 	}
+	partial := result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete ||
+		(source == "local" && len(result.Warnings) > 0) || (source != "local" && result.Truncated && nextCursor == "")
+	metadata := s.v2Metadata(source, sourceListForRuns(source, filtered), partial, result.Warnings)
+	metadata.ContinuationReason = continuationReason
 	writeJSON(w, http.StatusOK, v2RunListResponse{
-		Metadata: s.v2Metadata(source, sourceListForRuns(source, filtered), result.Truncated || result.MeasurementIndexIncomplete || result.WindowCoverageIncomplete, result.Warnings),
+		Metadata: metadata,
 		Target:   target, Runs: items, NextCursor: nextCursor,
 	})
 }
@@ -768,6 +849,18 @@ func v2WindowEnd(window time.Duration, end time.Time) string {
 	return v2RangeTimestamp(end)
 }
 
+func v2ScannedCursor(at, id, filterHash string, window time.Duration, end time.Time) (v2CursorPayload, error) {
+	project, item, ok := strings.Cut(id, "\x00")
+	canonicalAt, err := canonicalV2Timestamp(at)
+	if !ok || !validV2CursorProject(project) || !validV2CursorComponent(item) || err != nil {
+		return v2CursorPayload{}, fmt.Errorf("local scan returned an invalid continuation identity")
+	}
+	return v2CursorPayload{
+		Version: 2, FilterHash: filterHash, SortAt: canonicalAt, Project: project, ItemID: item,
+		WindowEnd: v2WindowEnd(window, end),
+	}, nil
+}
+
 func v2CursorBounds(cursor *v2CursorPayload, window time.Duration, start, end time.Time) (time.Time, time.Time, error) {
 	if cursor == nil || window == 0 {
 		return start, end, nil
@@ -794,10 +887,34 @@ func (s *Server) encodeV2Cursor(payload v2CursorPayload) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return s.EncodeScopedCursor("", body), nil
+}
+
+func (s *Server) EncodeScopedCursor(scope string, body []byte) string {
 	mac := hmac.New(sha256.New, s.cursorKey)
+	if scope != "" {
+		_, _ = mac.Write([]byte(scope + "\x00"))
+	}
 	_, _ = mac.Write(body)
-	token := append(body, mac.Sum(nil)...)
-	return base64.RawURLEncoding.EncodeToString(token), nil
+	token := append(bytes.Clone(body), mac.Sum(nil)...)
+	return base64.RawURLEncoding.EncodeToString(token)
+}
+
+func (s *Server) DecodeScopedCursor(scope, raw string) ([]byte, error) {
+	token, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil || len(token) <= sha256.Size {
+		return nil, fmt.Errorf("cursor is malformed")
+	}
+	body, signature := token[:len(token)-sha256.Size], token[len(token)-sha256.Size:]
+	mac := hmac.New(sha256.New, s.cursorKey)
+	if scope != "" {
+		_, _ = mac.Write([]byte(scope + "\x00"))
+	}
+	_, _ = mac.Write(body)
+	if !hmac.Equal(signature, mac.Sum(nil)) {
+		return nil, fmt.Errorf("cursor signature is invalid")
+	}
+	return body, nil
 }
 
 func (s *Server) decodeV2Cursor(raw, filterHash string) (*v2CursorPayload, error) {
@@ -805,15 +922,9 @@ func (s *Server) decodeV2Cursor(raw, filterHash string) (*v2CursorPayload, error
 	if raw == "" {
 		return nil, nil
 	}
-	token, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil || len(token) <= sha256.Size {
-		return nil, fmt.Errorf("cursor is malformed")
-	}
-	body, signature := token[:len(token)-sha256.Size], token[len(token)-sha256.Size:]
-	mac := hmac.New(sha256.New, s.cursorKey)
-	_, _ = mac.Write(body)
-	if !hmac.Equal(signature, mac.Sum(nil)) {
-		return nil, fmt.Errorf("cursor signature is invalid")
+	body, err := s.DecodeScopedCursor("", raw)
+	if err != nil {
+		return nil, err
 	}
 	var payload v2CursorPayload
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -828,7 +939,9 @@ func (s *Server) decodeV2Cursor(raw, filterHash string) (*v2CursorPayload, error
 }
 
 func validateV2CursorPayload(payload *v2CursorPayload, filterHash string) error {
-	if payload.Version != 2 || payload.FilterHash != filterHash ||
+	if (payload.Version != 2 && payload.Version != 3 && payload.Version != 4) || payload.FilterHash != filterHash ||
+		payload.Seen < 0 || payload.Seen >= v2ExperimentResultLimit || (payload.Version == 2 && payload.Seen != 0) ||
+		(payload.Version != 4 && payload.CatalogOrder) ||
 		len(payload.FilterHash) != sha256.Size*2 {
 		return fmt.Errorf("cursor metadata is invalid")
 	}
@@ -896,7 +1009,7 @@ func v2ExperimentSortAt(experiment expstore.ExperimentSummary) string {
 }
 
 func v2ExperimentSortTime(experiment expstore.ExperimentSummary) time.Time {
-	for _, value := range []string{experiment.LatestRunAt, experiment.UpdatedAt, experiment.CreatedAt} {
+	for _, value := range []string{experiment.CatalogCursorAt, experiment.LatestRunAt, experiment.UpdatedAt, experiment.CreatedAt} {
 		if strings.TrimSpace(value) != "" {
 			if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
 				return parsed

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/taugrid/core/expkusto"
 	"github.com/Azure/taugrid/core/kustoquery"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
@@ -58,6 +59,39 @@ type fakeHistoryReader struct {
 	err   error
 	scope HistoryScope
 	calls int
+}
+
+type fakePagedHistoryReader struct{}
+
+func (fakePagedHistoryReader) ListHistory(context.Context, HistoryScope) ([]Run, error) {
+	return nil, errors.New("unpaged history must not be used")
+}
+
+func (fakePagedHistoryReader) ListHistoryPage(_ context.Context, scope HistoryScope) (HistoryPage, error) {
+	live := Run{Name: "live", Cluster: "cluster-a", Namespace: "team-a", ResourceUID: "uid-a", DurableID: "id-a"}
+	if scope.After != nil {
+		return HistoryPage{Runs: []Run{live, {Name: "older", Cluster: "cluster-a", Namespace: "team-a", DurableID: "id-b"}}}, nil
+	}
+	return HistoryPage{Runs: []Run{live}, Next: &expkusto.RunHistoryCursor{
+		ObservedAt: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC), Cluster: "cluster-a", Namespace: "team-a", DurableID: "id-a",
+	}}, nil
+}
+
+func TestBoardDoesNotRepeatLiveWorkloadsOnHistoryPages(t *testing.T) {
+	reader := fakeReader{
+		jobs: []byte(`{"items":[{"metadata":{"name":"live","namespace":"team-a","uid":"uid-a","labels":{"` + workloadmeta.LabelJob + `":"live"}},"status":{"active":1}}]}`),
+		ray:  []byte(`{"items":[]}`),
+	}
+	opts := Options{Namespace: "team-a", History: fakePagedHistoryReader{}, HistoryScope: HistoryScope{Cluster: "cluster-a", Namespace: "team-a", Limit: 1}}
+	first, err := Board(t.Context(), reader, opts)
+	if err != nil || len(first.Runs) != 1 || first.Runs[0].Name != "live" || first.HistoryNext == nil {
+		t.Fatalf("first page = %+v, %v", first, err)
+	}
+	opts.HistoryScope.After = first.HistoryNext
+	second, err := Board(t.Context(), reader, opts)
+	if err != nil || len(second.Runs) != 1 || second.Runs[0].Name != "older" || second.HistoryNext != nil {
+		t.Fatalf("second page = %+v, %v", second, err)
+	}
 }
 
 func (f *fakeHistoryReader) ListHistory(_ context.Context, scope HistoryScope) ([]Run, error) {
@@ -322,6 +356,63 @@ func TestNewKustoHistoryReaderBuildsScopedLifecycleQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestKustoHistoryReaderPagesWithFullIdentity(t *testing.T) {
+	first := kustoquery.Row{
+		"observed_at": "2026-07-01T12:00:00Z", "cluster": "cluster-a", "namespace": "team-a",
+		"durable_id": "id-a", "workspace_id": "workspace-a",
+	}
+	second := kustoquery.Row{
+		"observed_at": "2026-07-01T12:00:00Z", "cluster": "cluster-a", "namespace": "team-a",
+		"durable_id": "id-b", "workspace_id": "workspace-a",
+	}
+	querier := &fakeKustoQuerier{rows: []kustoquery.Row{first, second}}
+	reader := NewKustoHistoryReader(querier)
+	scope := HistoryScope{Cluster: "cluster-a", Namespace: "team-a", WorkspaceID: "workspace-a", Limit: 1}
+	page, err := reader.ListHistoryPage(t.Context(), scope)
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].DurableID != "id-a" || page.Next == nil ||
+		page.Next.DurableID != "id-a" || !strings.Contains(querier.kql, "| take 2") {
+		t.Fatalf("first page = %+v, %v", page, err)
+	}
+	scope.After = page.Next
+	querier.rows = []kustoquery.Row{second}
+	page, err = reader.ListHistoryPage(t.Context(), scope)
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].DurableID != "id-b" || page.Next != nil ||
+		!strings.Contains(querier.kql, "strcmp(durable_id, 'id-a') > 0") {
+		t.Fatalf("second page = %+v, %v", page, err)
+	}
+	querier.rows = []kustoquery.Row{first}
+	if _, err := reader.ListHistoryPage(t.Context(), scope); err == nil {
+		t.Fatal("page accepted a row at its cursor boundary")
+	}
+	querier.rows = []kustoquery.Row{{"observed_at": "2026-07-01T12:00:00Z", "durable_id": "id", "workspace_id": "other"}}
+	if _, err := reader.ListHistoryPage(t.Context(), scope); err == nil {
+		t.Fatal("page accepted an out-of-scope row")
+	}
+}
+
+func TestKustoHistoryReaderPagesMixedCaseIdentityOrder(t *testing.T) {
+	first := kustoquery.Row{
+		"observed_at": "2026-07-01T12:00:00Z", "cluster": "B-east", "namespace": "team",
+		"durable_id": "id-a",
+	}
+	second := kustoquery.Row{
+		"observed_at": "2026-07-01T12:00:00Z", "cluster": "a-west", "namespace": "team",
+		"durable_id": "id-b",
+	}
+	querier := &fakeKustoQuerier{rows: []kustoquery.Row{first, second}}
+	reader := NewKustoHistoryReader(querier)
+	page, err := reader.ListHistoryPage(t.Context(), HistoryScope{Limit: 1})
+	if err != nil || len(page.Runs) != 1 || page.Next == nil || page.Next.Cluster != "B-east" {
+		t.Fatalf("first page = %+v, %v", page, err)
+	}
+	querier.rows = []kustoquery.Row{second}
+	page, err = reader.ListHistoryPage(t.Context(), HistoryScope{Limit: 1, After: page.Next})
+	if err != nil || len(page.Runs) != 1 || page.Runs[0].Cluster != "a-west" || page.Next != nil {
+		t.Fatalf("second page = %+v, %v", page, err)
+	}
+}
+
 func TestOwnedByRayJob(t *testing.T) {
 	tests := []struct {
 		name   string

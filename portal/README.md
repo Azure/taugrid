@@ -149,6 +149,29 @@ run group in the detail, metric catalog, and series routes; `group=` explicitly
 selects the ungrouped run. With `group`, a supplied `target` must be the
 experiment ID. Without `group`, a unique legacy link still works and an
 ambiguous run returns HTTP 409. A group that does not match returns HTTP 404.
+For local filtered searches and time-ranged live ADX experiment searches,
+`metadata.continuation_reason` distinguishes ordinary pagination (`page`) from
+a candidate scan budget (`scan_budget`).
+A budget-limited page can be empty or shorter than the requested limit while
+still carrying `next_cursor`; clients must follow the cursor to continue the
+search. This budget limits candidate evaluation, not index initialization,
+SQLite query planning, or the number of runs within one experiment.
+Experiment search returns at most 1,000 experiments per cursor chain. When
+more results or unevaluated candidates may exist, `metadata.termination_reason` is
+`result_limit` and the response has no continuation; narrow the time range or
+project and start a new search. Live ADX experiment search evaluates at most
+2,000 catalog experiments per request. With a time range, results are ordered
+by the latest catalog activity of their candidate runs, while `latest_run_at`
+still describes verified runs; the two timestamps can differ. The opaque
+cursor resumes that catalog order, including after an empty budget-limited
+page. Without a time range, a budget-limited live ADX search may instead
+terminate with `termination_reason=scan_budget` and no continuation.
+This candidate budget does not bound the work of an individual ADX query or
+the number of runs in one experiment. The existing request deadline also
+applies. Experiment cursors created before the catalog-order change are
+rejected; restart the search to obtain a new cursor.
+See [Historical search design](HISTORY-SEARCH-DESIGN.md) for the rationale,
+trade-offs, validation requirements, and future options.
 A range decides which runs and experiments appear and which metric values they
 show. Lifecycle uses retained evidence for the selected run in its own group.
 Raw Kusto rows may identify their workspace with the legacy `tau_workspace`
@@ -166,7 +189,8 @@ For raw Kusto runs, the chosen terminal marker supplies its result link; if
 it has no artifact or checkpoint URI, an older marker's link is not reused.
 Typed ADX date-window searches require the opt-in `TauExpWindowMetricEventRows`
 function from the adx-mon chart. Window metrics read scoped original events;
-retained success evidence still uses the series catalog. If catalog evidence
+retained success gates aggregate deduplicated retained events for selected
+successful runs. The series catalog supplies coverage bounds. If catalog evidence
 shows that original observations are missing from the selected window, the
 Portal reports partial coverage and does not use that run's partial statistics
 for exact filtering. If the same run identity is present in more than one
@@ -199,11 +223,31 @@ files. The command builds the observation-time and value indexes and restores
 missing retained summaries used for lifecycle classification. A file whose
 physical row count differs from the registered count is skipped with a warning
 by both index backfill and retained summary recovery. Neither changes the
-original metrics.
+original metrics. Opening an existing store also creates an ordered run-history
+index when needed; creating it may delay the first open of a large store.
 
-A bookmarked RayJob detail URL without a time range reads the retained
-timeline for that resource UID, subject to the existing result limit. Explicit
-timeline ranges still apply and are preserved when returning to the Ray list.
+Runs and RayJob history responses include `historyNextCursor` when another
+durable-history page is available. Pass it as `cursor` with the same workspace
+and range to request that page. Runs cursors also bind the effective historical
+namespace and queue. Relative windows stay fixed across pages.
+Durable page membership follows the selected observation and full durable
+identity; the Runs board groups its rows by status. Live workloads appear only
+on the first Runs page. A continuation page can be empty when its durable
+records match live workloads. The data is not a snapshot, so concurrent
+changes can affect subsequent pages. If durable history is unavailable, a
+continuation request fails instead of returning the live-only first page.
+
+Runs, RayJob, and Stellar cursors use the same signing key with separate token
+domains. Set `TAUGRID_STELLAR_CURSOR_SIGNING_KEY` to a secret of at least 32
+bytes shared by all Portal replicas. If unset, each process generates a key,
+so cursors cannot reliably cross replicas or survive a restart. Unsigned older
+Runs and RayJob cursors are rejected; restart the history search after upgrading.
+
+Opening a RayJob from the list, or bookmarking a detail URL without a time
+range, reads the retained timeline for that resource UID, subject to the
+existing result limit. The list range and page are restored when returning from
+a detail opened via the list. Explicit timeline ranges still apply; for a detail
+opened directly, its range is preserved when returning to the Ray list.
 
 The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
 to 30 days or both `start` and `end` aligned to whole UTC hours. It returns

@@ -17,6 +17,7 @@ for expected in \
   "typedMetricEventsV1:" \
   "experimentCatalogV1:" \
   "tauExpMetricEventRows:" \
+  "tauExpWindowMetricEventRows:" \
   "tauExpSeriesCatalogRows:" \
   "tauExpRunCatalogRows:"; do
   if ! grep -F "$expected" <<<"$rendered_values" >/dev/null; then
@@ -98,7 +99,13 @@ run_waiter $'metrics\t2\t2\tSuccess\t\nlogs\t4\t4\tSuccess\t'
 TYPED_EXPERIMENT_TELEMETRY_ENABLED=true
 LIFECYCLE_SCHEMA_STATUS=$'1\t1\tTrue\t'
 MANAGEMENT_COMMAND_STATUSES=$'adx-mon-typed-metric-events-v1\t1\t1\tTrue\t\nadx-mon-typed-metric-events-v1-retention\t1\t1\tTrue\t\nadx-mon-experiment-catalog-v1\t1\t1\tTrue\t\nadx-mon-experiment-catalog-v1-retention\t1\t1\tTrue\t'
-run_waiter $'adx-mon-tau-exp-metric-event-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-series-catalog-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-run-catalog-rows\t1\t1\tSuccess\t'
+typed_functions_without_window=$'adx-mon-tau-exp-metric-event-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-series-catalog-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-run-catalog-rows\t1\t1\tSuccess\t'
+typed_functions_success="$typed_functions_without_window"$'\nadx-mon-tau-exp-window-metric-event-rows\t1\t1\tSuccess\t'
+run_waiter "$typed_functions_success"
+if run_waiter "$typed_functions_without_window" >/dev/null 2>&1; then
+  echo "The waiter accepted a missing window metric Function." >&2
+  exit 1
+fi
 MANAGEMENT_COMMAND_STATUSES=""
 if run_waiter $'metrics\t2\t2\tSuccess\t' >/dev/null 2>&1; then
   echo "The waiter accepted missing typed experiment resources." >&2
@@ -128,7 +135,7 @@ fi
 TYPED_EXPERIMENT_TELEMETRY_ENABLED=true
 LIFECYCLE_SCHEMA_STATUS=$'1\t1\tTrue\t'
 MANAGEMENT_COMMAND_STATUSES=$'adx-mon-experiment-catalog-v1\t1\t1\tFalse\tinvalid KQL'
-if run_waiter $'adx-mon-tau-exp-metric-event-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-series-catalog-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-run-catalog-rows\t1\t1\tSuccess\t' >/dev/null 2>&1; then
+if run_waiter "$typed_functions_success" >/dev/null 2>&1; then
   echo "The waiter accepted a terminal ManagementCommand failure." >&2
   exit 1
 fi
@@ -138,5 +145,5 @@ MANAGEMENT_COMMAND_STATUS_RESPONSES=(
   $'adx-mon-typed-metric-events-v1\t1\t1\tTrue\t\nadx-mon-typed-metric-events-v1-retention\t1\t1\tFalse\tMaterialized view TauExpMetricEventsV1Dedup was not found\nadx-mon-experiment-catalog-v1\t1\t1\tFalse\tFailed to resolve table expression named TauExpMetricEventsV1\nadx-mon-experiment-catalog-v1-retention\t1\t1\tFalse\tMaterialized view TauExpTypedSeriesCatalogV1 does not exist'
   $'adx-mon-typed-metric-events-v1\t1\t1\tTrue\t\nadx-mon-typed-metric-events-v1-retention\t1\t1\tTrue\t\nadx-mon-experiment-catalog-v1\t1\t1\tTrue\t\nadx-mon-experiment-catalog-v1-retention\t1\t1\tTrue\t'
 )
-run_waiter $'adx-mon-tau-exp-metric-event-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-series-catalog-rows\t1\t1\tSuccess\t\nadx-mon-tau-exp-run-catalog-rows\t1\t1\tSuccess\t'
+run_waiter "$typed_functions_success"
 unset ALLOW_PENDING_REPOLL MANAGEMENT_COMMAND_STATUS_RESPONSES

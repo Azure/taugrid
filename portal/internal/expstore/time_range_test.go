@@ -6,6 +6,7 @@ package expstore
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -133,6 +134,16 @@ func TestHistoricalExperimentMatchesOneChildButSummarizesAll(t *testing.T) {
 	if summary.RunCount != 2 || summary.RunGroupCount != 2 || summary.LifecycleCounts["failed"] != 1 ||
 		!slices.Equal(summary.MetricNames, []string{"accuracy", "loss"}) {
 		t.Fatalf("summary did not describe all and only eligible children: %+v", summary)
+	}
+	opts.MetricNames = []string{"out-of-window"}
+	candidates, err := store.experimentCandidates(ctx, opts, 1000)
+	if err != nil || len(candidates) != 0 {
+		t.Fatalf("out-of-window metrics must not select candidates: %+v, %v", candidates, err)
+	}
+	opts.MetricNames = []string{"loss"}
+	candidates, err = store.experimentCandidates(ctx, opts, 1000)
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("in-window metrics must retain matching candidates: %+v, %v", candidates, err)
 	}
 }
 
@@ -704,6 +715,263 @@ func TestHistoricalExperimentLifecycleSearchScansPastNonmatchingBatch(t *testing
 	})
 	if err != nil || len(result.Experiments) != 1 || result.Experiments[0].ExperimentID != "exp-0000" || result.Truncated {
 		t.Fatalf("lifecycle search missed the only success after the first candidate batch: %+v, %v", result, err)
+	}
+	result, err = store.SearchExperiments(ctx, ExperimentSearchOptions{
+		Project: "pages", Limit: 1, Lifecycle: "succeeded",
+	})
+	if err != nil || len(result.Experiments) != 1 || result.Experiments[0].ExperimentID != "exp-0000" || result.Truncated {
+		t.Fatalf("unranged lifecycle search missed the only success after the first candidate batch: %+v, %v", result, err)
+	}
+}
+
+func TestLocalScanBudgetContinuesPastEmptyAndPartialPages(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "budget"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const at = "2026-09-10T18:05:00Z"
+	if _, err := store.db.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 8)
+INSERT INTO experiments (experiment_id,project,name,source,created_at,updated_at)
+SELECT printf('item-%03d',i),'budget','batch','explicit',?,? FROM n`, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,index_version)
+SELECT experiment_id,'budget',experiment_id,'group',
+CASE WHEN experiment_id IN ('item-002','item-006','item-007','item-008') THEN 'succeeded' ELSE 'failed' END,
+?,? FROM experiments WHERE project='budget'`, at, SchemaVersion); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	want := []string{"item-002", "item-006", "item-007", "item-008"}
+	for _, kind := range []string{"experiments", "runs"} {
+		t.Run(kind, func(t *testing.T) {
+			at, id := "", ""
+			var got []string
+			emptyPage, partialPage := false, false
+			for page := 0; page < 10; page++ {
+				var ids []string
+				var limited, truncated bool
+				var nextAt, nextID string
+				if kind == "experiments" {
+					result, err := store.SearchExperiments(ctx, ExperimentSearchOptions{
+						Project: "budget", Start: start, End: start.Add(time.Hour), Lifecycle: "succeeded",
+						Limit: 2, ScanBudget: 3, CursorAt: at, CursorID: id,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, experiment := range result.Experiments {
+						ids = append(ids, experiment.ExperimentID)
+					}
+					limited, truncated, nextAt, nextID = result.ScanLimited, result.Truncated, result.ContinuationAt, result.ContinuationID
+					if truncated && !limited {
+						last := result.Experiments[len(result.Experiments)-1]
+						nextAt, nextID = last.LatestRunAt, last.Project+"\x00"+last.ExperimentID
+					}
+				} else {
+					result, err := store.SearchRuns(ctx, RunSearchOptions{
+						Project: "budget", Start: start, End: start.Add(time.Hour), Lifecycle: "succeeded",
+						Limit: 2, ScanBudget: 3, CursorAt: at, CursorID: id,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, run := range result.Runs {
+						ids = append(ids, run.RunID)
+					}
+					limited, truncated, nextAt, nextID = result.ScanLimited, result.Truncated, result.ContinuationAt, result.ContinuationID
+					if truncated && !limited {
+						last := result.Runs[len(result.Runs)-1]
+						nextAt, nextID = last.CreatedAt, last.Project+"\x00"+last.RunID
+					}
+				}
+				got = append(got, ids...)
+				emptyPage = emptyPage || (limited && len(ids) == 0)
+				partialPage = partialPage || (limited && len(ids) > 0)
+				if !truncated {
+					break
+				}
+				if nextAt == "" || nextID == "" || (nextAt == at && nextID == id) {
+					t.Fatalf("invalid continuation: %q, %q", nextAt, nextID)
+				}
+				at, id = nextAt, nextID
+			}
+			if !emptyPage || !partialPage || !slices.Equal(got, want) {
+				t.Fatalf("got %v, empty=%v partial=%v; want %v", got, emptyPage, partialPage, want)
+			}
+		})
+	}
+}
+
+func TestExperimentSummaryBatchesPreserveAllRunTags(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "summary-batches"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const at = "2026-09-10T18:05:00Z"
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO experiments (experiment_id,project,name,source,created_at,updated_at)
+VALUES ('batch-exp','batch','batch','explicit',?,?)`, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,index_version)
+SELECT printf('run-%04d',i),'batch','batch-exp','group','failed',?,? FROM n`, at, SchemaVersion); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO tags (scope_type,scope_id,key,value) VALUES ('run','run-0500','team','target')`); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	result, err := store.SearchExperiments(ctx, ExperimentSearchOptions{
+		Project: "batch", Start: start, End: start.Add(time.Hour), Tags: map[string]string{"team": "target"},
+		Limit: 2, ScanBudget: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Experiments) != 1 || result.Experiments[0].ExperimentID != "batch-exp" || result.Experiments[0].RunCount != 501 {
+		t.Fatalf("unexpected experiment summaries: %+v", result.Experiments)
+	}
+}
+
+func TestLocalExperimentPaginationScale(t *testing.T) {
+	if os.Getenv("TAUGRID_LOCAL_SCALE_TEST") != "1" {
+		t.Skip("set TAUGRID_LOCAL_SCALE_TEST=1 to run the 20,000-experiment traversal")
+	}
+	ctx := t.Context()
+	store, _, err := Init(ctx, filepath.Join(t.TempDir(), "scale"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const count = 20000
+	const at = "2026-09-10T18:05:00Z"
+	if _, err := store.db.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < ?)
+INSERT INTO experiments (experiment_id,project,name,source,created_at,updated_at)
+SELECT printf('item-%05d',i),'scale','batch','explicit',?,? FROM n`, count-1, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,index_version)
+SELECT experiment_id,'scale',experiment_id,'group',
+CASE WHEN CAST(substr(experiment_id,6) AS INTEGER) % 1000 = 0 THEN 'succeeded' ELSE 'failed' END,
+?,? FROM experiments WHERE project='scale'`, at, SchemaVersion); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	for _, lifecycle := range []string{"", "succeeded"} {
+		name := lifecycle
+		if name == "" {
+			name = "all"
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := ExperimentSearchOptions{
+				Project: "scale", Start: start, End: start.Add(time.Hour), Lifecycle: lifecycle,
+				Limit: 50, ScanBudget: 256,
+			}
+			expected := 0
+			emptyPages := 0
+			for pages := 0; pages <= count; pages++ {
+				result, err := store.SearchExperiments(ctx, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, experiment := range result.Experiments {
+					if lifecycle != "" {
+						for expected < count && expected%1000 != 0 {
+							expected++
+						}
+					}
+					want := fmt.Sprintf("item-%05d", expected)
+					if experiment.ExperimentID != want {
+						t.Fatalf("page %d: got %q, want %q", pages, experiment.ExperimentID, want)
+					}
+					expected++
+				}
+				if !result.Truncated {
+					if lifecycle == "" && expected != count || lifecycle != "" && expected != 19001 {
+						t.Fatalf("last expected index %d for %q", expected, lifecycle)
+					}
+					if lifecycle != "" && emptyPages == 0 {
+						t.Fatal("sparse traversal did not exercise an empty continuation page")
+					}
+					t.Logf("%s: %d pages, %d empty continuation pages", name, pages+1, emptyPages)
+					return
+				}
+				var nextAt, nextID string
+				if result.ScanLimited {
+					nextAt, nextID = result.ContinuationAt, result.ContinuationID
+					if len(result.Experiments) == 0 {
+						emptyPages++
+					}
+				} else {
+					last := result.Experiments[len(result.Experiments)-1]
+					nextAt, nextID = last.LatestRunAt, last.Project+"\x00"+last.ExperimentID
+				}
+				if nextAt == "" || nextID == "" || (nextAt == opts.CursorAt && nextID == opts.CursorID) {
+					t.Fatalf("page %d did not advance", pages)
+				}
+				opts.CursorAt, opts.CursorID = nextAt, nextID
+			}
+			t.Fatal("pagination did not terminate")
+		})
+	}
+}
+
+func BenchmarkLocalExperimentCandidates(b *testing.B) {
+	ctx := context.Background()
+	store, _, err := Init(ctx, filepath.Join(b.TempDir(), "candidates"), InitOptions{Name: "initial", Project: "initial", Group: "initial"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	const at = "2026-09-10T18:05:00Z"
+	if _, err := store.db.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 19999)
+INSERT INTO experiments (experiment_id,project,name,source,created_at,updated_at)
+SELECT printf('item-%05d',i),'scale','batch','explicit',?,? FROM n`, at, at); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO runs (run_id,project,experiment_id,run_group_id,state,created_at,index_version)
+SELECT experiment_id,'scale',experiment_id,'group','failed',?,?
+FROM experiments WHERE project='scale'`, at, SchemaVersion); err != nil {
+		b.Fatal(err)
+	}
+	start := time.Date(2026, 9, 10, 18, 0, 0, 0, time.UTC)
+	for _, test := range []struct{ name, cursorID, workspace string }{
+		{"first", "", ""},
+		{"deep", "item-19000", ""},
+		{"workspace-first", "", "workspace-a"},
+		{"workspace-deep", "item-19000", "workspace-a"},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			opts := ExperimentSearchOptions{Workspace: test.workspace, Project: "scale", Start: start, End: start.Add(time.Hour)}
+			if test.cursorID != "" {
+				opts.CursorAt, opts.CursorID = at, "scale\x00"+test.cursorID
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				candidates, err := store.experimentCandidates(ctx, opts, 51)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(candidates) != 51 {
+					b.Fatalf("got %d candidates, want 51", len(candidates))
+				}
+			}
+		})
 	}
 }
 

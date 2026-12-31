@@ -182,7 +182,7 @@ function ExperimentSearch({ range, cursor }: { range: URLSearchParams; cursor: s
     <QueryState name="Experiment search" query={query}>{() => {
       const data = query.data!;
       return <><DataState meta={data}/>
-        {!data.experiments.length ? <Empty>No experiments match this search.</Empty> :
+        {!data.experiments.length ? <Empty>{data.termination_reason ? 'Search incomplete; narrow the time range or project.' : data.next_cursor ? 'No matches in this batch; continue searching.' : 'No experiments match this search.'}</Empty> :
           <ul className="thin-experiment-list">{data.experiments.map(experiment => <li key={`${experiment.project}:${experiment.experiment_id}`}>
             <button type="button" aria-pressed={state.experiment === experiment.experiment_id && state.project === experiment.project}
               onClick={() => update({ target: '', experiment: experiment.experiment_id, project: experiment.project, cursor: '' }, false)}>
@@ -211,7 +211,7 @@ function RunsTable({ experiment, range, cursor }: { experiment: string; range: U
     <QueryState name="Runs" query={query}>{() => {
       const data = query.data!;
       return <><DataState meta={data}/>
-        {!data.runs.length ? <Empty>No runs match this experiment and filter.</Empty> :
+        {!data.runs.length ? <Empty>{data.next_cursor ? 'No matches in this batch; continue searching.' : 'No runs match this experiment and filter.'}</Empty> :
           <table className="thin-table"><thead><tr><th>Run</th><th>State</th><th>Owner</th><th>Updated</th><th>Metrics</th></tr></thead>
             <tbody>{data.runs.map(run => <RunRow key={JSON.stringify([run.project, run.experiment_id, run.run_id, run.run_group_id])} run={run}
               selected={state.run === run.run_id && state.runGroup === run.run_group_id}

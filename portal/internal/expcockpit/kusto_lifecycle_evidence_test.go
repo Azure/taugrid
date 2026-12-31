@@ -159,14 +159,14 @@ func TestKustoCatalogHistoryUsesRetainedSuccessEvidence(t *testing.T) {
 						sawRetained = true
 						for _, want := range []string{
 							"workspace_id == 'workspace-a'",
-							"(['project'] == 'project-a' and experiment_id == 'good' and run_id == 'shared' and run_group_id == 'trainer')",
-							"(['project'] == 'project-a' and experiment_id == 'low' and run_id == 'shared' and run_group_id == 'trainer')",
+							`["workspace-a","project-a","good","trainer","shared"]`,
+							`["workspace-a","project-a","low","trainer","shared"]`,
 						} {
 							if !strings.Contains(query, want) {
 								t.Errorf("retained query omitted %q: %s", want, query)
 							}
 						}
-						for _, unwanted := range []string{"ago(", "latest_activity_at >", "metric_name in", "'late'", "'nonmember'", "'workspace-b'", "'project-b'"} {
+						for _, unwanted := range []string{"ago(", "latest_activity_at >", "metric_name in", "'late'", "'nonmember'", "'workspace-b'", "'project-b'", `"late"`, `"nonmember"`, `"workspace-b"`, `"project-b"`} {
 							if strings.Contains(query, unwanted) {
 								t.Errorf("retained query contains %q: %s", unwanted, query)
 							}

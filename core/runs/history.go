@@ -4,6 +4,7 @@
 package runs
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -29,10 +30,21 @@ type HistoryScope struct {
 	Start       time.Time
 	End         time.Time
 	Limit       int
+	After       *expkusto.RunHistoryCursor
+	FetchExtra  bool
 }
 
 type HistoryReader interface {
 	ListHistory(ctx context.Context, scope HistoryScope) ([]Run, error)
+}
+
+type HistoryPage struct {
+	Runs []Run
+	Next *expkusto.RunHistoryCursor
+}
+
+type PagedHistoryReader interface {
+	ListHistoryPage(ctx context.Context, scope HistoryScope) (HistoryPage, error)
 }
 
 type HistoryDetailReader interface {
@@ -85,12 +97,102 @@ func NewKustoHistoryReader(querier kustoquery.Querier) KustoHistoryReader {
 				Start:       scope.Start,
 				End:         scope.End,
 				Limit:       scope.Limit,
+				After:       scope.After,
+				FetchExtra:  scope.FetchExtra,
 			})
 		},
 	}
 }
 
+func (r KustoHistoryReader) ListHistoryPage(ctx context.Context, scope HistoryScope) (HistoryPage, error) {
+	if scope.Limit < 0 {
+		return HistoryPage{}, fmt.Errorf("history page limit must be non-negative")
+	}
+	if scope.Limit == 0 {
+		scope.Limit = 200
+	}
+	if scope.Limit > 1000 {
+		scope.Limit = 1000
+	}
+	scope.FetchExtra = true
+	rows, err := r.queryHistory(ctx, scope)
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	if len(rows) > scope.Limit+1 {
+		return HistoryPage{}, fmt.Errorf("durable history query exceeded its page limit")
+	}
+	runs := make([]Run, 0, len(rows))
+	for _, row := range rows {
+		run := runFromHistoryRow(row)
+		if run.historyObservedAt.IsZero() || strings.TrimSpace(run.DurableID) == "" {
+			return HistoryPage{}, fmt.Errorf("durable history row is missing its cursor identity")
+		}
+		if row.Str("cluster") != run.Cluster || row.Str("namespace") != run.Namespace || row.Str("durable_id") != run.DurableID {
+			return HistoryPage{}, fmt.Errorf("durable history row has a noncanonical cursor identity")
+		}
+		if (scope.Cluster != "" && run.Cluster != scope.Cluster) ||
+			(scope.Namespace != "" && run.Namespace != scope.Namespace) ||
+			(scope.LocalQueue != "" && run.Queue != scope.LocalQueue) ||
+			(scope.WorkspaceID != "" && rowValue(row, "workspace_id") != scope.WorkspaceID) ||
+			(scope.Kind != "" && !strings.EqualFold(run.Kind, scope.Kind)) {
+			return HistoryPage{}, fmt.Errorf("durable history row is outside the requested scope")
+		}
+		if len(runs) > 0 && compareHistoryRuns(runs[len(runs)-1], run) >= 0 {
+			return HistoryPage{}, fmt.Errorf("durable history rows are not in cursor order")
+		}
+		if scope.After != nil {
+			boundary := Run{
+				historyObservedAt: scope.After.ObservedAt, Cluster: scope.After.Cluster,
+				Namespace: scope.After.Namespace, DurableID: scope.After.DurableID,
+			}
+			if compareHistoryRuns(boundary, run) >= 0 {
+				return HistoryPage{}, fmt.Errorf("durable history row did not advance past the cursor")
+			}
+		}
+		runs = append(runs, run)
+	}
+	page := HistoryPage{Runs: runs}
+	if len(runs) > scope.Limit {
+		page.Runs = runs[:scope.Limit]
+		last := page.Runs[len(page.Runs)-1]
+		page.Next = &expkusto.RunHistoryCursor{
+			ObservedAt: last.historyObservedAt, Cluster: last.Cluster, Namespace: last.Namespace, DurableID: last.DurableID,
+		}
+	}
+	return page, nil
+}
+
+func compareHistoryRuns(left, right Run) int {
+	if order := right.historyObservedAt.Compare(left.historyObservedAt); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(left.Cluster, right.Cluster); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(left.Namespace, right.Namespace); order != 0 {
+		return order
+	}
+	return cmp.Compare(left.DurableID, right.DurableID)
+}
+
 func (r KustoHistoryReader) ListHistory(ctx context.Context, scope HistoryScope) ([]Run, error) {
+	rows, err := r.queryHistory(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Run, 0, len(rows))
+	for _, row := range rows {
+		run := runFromHistoryRow(row)
+		if run.Name == "" && run.RunID == "" && run.DurableID == "" {
+			continue
+		}
+		out = append(out, run)
+	}
+	return out, nil
+}
+
+func (r KustoHistoryReader) queryHistory(ctx context.Context, scope HistoryScope) ([]kustoquery.Row, error) {
 	if r.Querier == nil {
 		return nil, fmt.Errorf("durable history querier is not configured")
 	}
@@ -105,15 +207,7 @@ func (r KustoHistoryReader) ListHistory(ctx context.Context, scope HistoryScope)
 	if err != nil {
 		return nil, fmt.Errorf("query durable history: %w", err)
 	}
-	out := make([]Run, 0, len(rows))
-	for _, row := range rows {
-		run := runFromHistoryRow(row)
-		if run.Name == "" && run.RunID == "" && run.DurableID == "" {
-			continue
-		}
-		out = append(out, run)
-	}
-	return out, nil
+	return rows, nil
 }
 
 func (r KustoHistoryReader) GetHistoryTimeline(ctx context.Context, scope HistoryScope, resourceUID string) ([]LifecycleEvent, error) {
@@ -161,6 +255,7 @@ func runFromHistoryRow(row kustoquery.Row) Run {
 		ResourceUID:        rowValue(row, "resource_uid"),
 		DurableID:          rowValue(row, "durable_id"),
 		ExperimentTracking: firstNonEmpty(rowValue(row, "experiment_tracking"), experimentTrackingUntracked),
+		historyObservedAt:  firstHistoryTime(row, "observed_at"),
 	}
 }
 
@@ -232,6 +327,30 @@ func mergeHistory(live, durable []Run) []Run {
 	}
 	sortRuns(merged)
 	return merged
+}
+
+func excludeLiveHistory(durable, live []Run) []Run {
+	liveKeys := make(map[string]bool, len(live)*3)
+	for _, run := range live {
+		for _, key := range mergeKeys(run) {
+			liveKeys[key] = true
+		}
+	}
+	filtered := make([]Run, 0, len(durable))
+	for _, run := range durable {
+		matched := false
+		for _, key := range mergeKeys(run) {
+			if liveKeys[key] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			filtered = append(filtered, run)
+		}
+	}
+	sortRuns(filtered)
+	return filtered
 }
 
 func mergeKeys(run Run) []string {

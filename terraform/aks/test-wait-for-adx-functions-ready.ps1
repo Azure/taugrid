@@ -12,6 +12,7 @@ function Invoke-WaiterCase {
         [string[]] $FunctionResponses,
         [bool] $ExpectFailure,
         [string] $ExpectedDelete = "",
+        [string] $ExpectedFailureMessage = "",
         [string[]] $ManagementCommandResponses = @('{"items":[]}'),
         [string[]] $LifecycleSchemaResponses = @(""),
         [string] $TypedExperimentTelemetryEnabled = "false",
@@ -75,6 +76,9 @@ function Invoke-WaiterCase {
         if ($failed -ne $ExpectFailure) {
             throw "Waiter failure result did not match the expected result for ${Name}: $failureMessage"
         }
+        if ($ExpectedFailureMessage -ne "" -and $failureMessage -notlike "*$ExpectedFailureMessage*") {
+            throw "Waiter failure did not contain the expected message for ${Name}: $failureMessage"
+        }
         if ($ExpectedDelete -ne "" -and $ExpectedDelete -notin $global:waiterDeletes) {
             throw "Waiter did not delete the expected retryable Function."
         }
@@ -89,6 +93,13 @@ function Invoke-WaiterCase {
 
 $success = '{"items":[{"metadata":{"name":"metrics","generation":2},"status":{"observedGeneration":2,"status":"Success","error":""}}]}'
 $typedFunctionsSuccess = '{"items":[{"metadata":{"name":"adx-mon-tau-exp-metric-event-rows","generation":1},"status":{"observedGeneration":1,"status":"Success","error":""}},{"metadata":{"name":"adx-mon-tau-exp-series-catalog-rows","generation":1},"status":{"observedGeneration":1,"status":"Success","error":""}},{"metadata":{"name":"adx-mon-tau-exp-run-catalog-rows","generation":1},"status":{"observedGeneration":1,"status":"Success","error":""}}]}'
+$typedFunctionsMissingWindow = $typedFunctionsSuccess
+$typedFunctions = ConvertFrom-Json $typedFunctionsSuccess
+$typedFunctions.items += [pscustomobject]@{
+    metadata = @{ name = "adx-mon-tau-exp-window-metric-event-rows"; generation = 1 }
+    status = @{ observedGeneration = 1; status = "Success"; error = "" }
+}
+$typedFunctionsSuccess = ConvertTo-Json $typedFunctions -Depth 10 -Compress
 $missingStatus = '{"items":[{}]}'
 $staleSuccess = '{"items":[{"metadata":{"name":"metrics","generation":2},"status":{"observedGeneration":1,"status":"Success","error":""}}]}'
 $terminalFailure = '{"items":[{"metadata":{"name":"metrics","generation":2},"status":{"observedGeneration":2,"status":"PermanentFailure","error":"invalid KQL"}}]}'
@@ -101,6 +112,7 @@ $lifecycleMissingStatus = '{"metadata":{"name":"taugrid-lifecycle-schema","gener
 
 Invoke-WaiterCase -Name "current success" -FunctionResponses @($success) -ExpectFailure $false
 Invoke-WaiterCase -Name "typed resources success" -FunctionResponses @($typedFunctionsSuccess) -ExpectFailure $false -ManagementCommandResponses @($typedCommandsSuccess) -LifecycleSchemaResponses @($lifecycleMissingStatus, $lifecycleSuccess) -TypedExperimentTelemetryEnabled "true"
+Invoke-WaiterCase -Name "missing window metric Function" -FunctionResponses @($typedFunctionsMissingWindow) -ExpectFailure $true -ExpectedFailureMessage "resource remained pending" -ManagementCommandResponses @($typedCommandsSuccess) -LifecycleSchemaResponses @($lifecycleSuccess) -TypedExperimentTelemetryEnabled "true" -FailOnPendingSleep $true
 Invoke-WaiterCase -Name "missing typed resources" -FunctionResponses @($success) -ExpectFailure $true -LifecycleSchemaResponses @($lifecycleSuccess) -TypedExperimentTelemetryEnabled "true" -FailOnPendingSleep $true
 Invoke-WaiterCase -Name "missing Function status" -FunctionResponses @($missingStatus, $success) -ExpectFailure $false
 Invoke-WaiterCase -Name "stale success" -FunctionResponses @($staleSuccess, $success) -ExpectFailure $false

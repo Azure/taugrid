@@ -146,6 +146,7 @@ $requiredManagementCommandNames = @(
 )
 $requiredTypedFunctionNames = @(
     "adx-mon-tau-exp-metric-event-rows",
+    "adx-mon-tau-exp-window-metric-event-rows",
     "adx-mon-tau-exp-series-catalog-rows",
     "adx-mon-tau-exp-run-catalog-rows"
 )

@@ -371,8 +371,8 @@ workspace-directory defaults are unchanged.
 
 Portal canonical v2 experiment, run, and series reads require the stable typed
 ADX Functions. Deploy `TauExpMetricEventRows()`,
-`TauExpSeriesCatalogRows()`, and `TauExpRunCatalogRows()` before routing Portal
-traffic. Function or ADX failures surface to clients; the chart has no legacy,
+`TauExpWindowMetricEventRows()`, `TauExpSeriesCatalogRows()`, and
+`TauExpRunCatalogRows()` before routing Portal traffic. Function or ADX failures surface to clients; the chart has no legacy,
 dual, shadow-read, or read-source switch.
 
 The standalone `taugrid-metrics-collector` is not deployed by this chart. It is

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Azure/taugrid/core/expkusto"
 	"github.com/Azure/taugrid/core/runs"
 	"github.com/Azure/taugrid/portal/internal/portal/links"
 )
@@ -49,12 +50,14 @@ type Cluster struct {
 }
 
 type Snapshot struct {
-	Namespace         string     `json:"namespace,omitempty"`
-	Total             int        `json:"total"`
-	Clusters          []Cluster  `json:"clusters"`
-	History           []runs.Run `json:"history,omitempty"`
-	HistoryState      string     `json:"historyState"`
-	HistoryDiagnostic string     `json:"historyDiagnostic,omitempty"`
+	Namespace         string                     `json:"namespace,omitempty"`
+	Total             int                        `json:"total"`
+	Clusters          []Cluster                  `json:"clusters"`
+	History           []runs.Run                 `json:"history,omitempty"`
+	HistoryState      string                     `json:"historyState"`
+	HistoryDiagnostic string                     `json:"historyDiagnostic,omitempty"`
+	HistoryNextCursor string                     `json:"historyNextCursor,omitempty"`
+	HistoryNext       *expkusto.RunHistoryCursor `json:"-"`
 }
 
 func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
@@ -80,25 +83,38 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 		Namespace: opts.Namespace,
 		Total:     len(clusters),
 		Clusters:  clusters,
-	}.withHistory(ctx, opts), nil
+	}.withHistory(ctx, opts)
 }
 
-func (s Snapshot) withHistory(ctx context.Context, opts Options) Snapshot {
+func (s Snapshot) withHistory(ctx context.Context, opts Options) (Snapshot, error) {
 	if opts.History == nil {
 		s.HistoryState = historyStateLiveOnly
-		return s
+		return s, nil
 	}
 	scope := opts.HistoryScope
 	scope.Kind = historyKind
-	history, err := opts.History.ListHistory(ctx, scope)
+	var history []runs.Run
+	var err error
+	if paged, ok := opts.History.(runs.PagedHistoryReader); ok {
+		var page runs.HistoryPage
+		page, err = paged.ListHistoryPage(ctx, scope)
+		history, s.HistoryNext = page.Runs, page.Next
+	} else if scope.After != nil {
+		return s, fmt.Errorf("durable RayJob history source does not support pagination")
+	} else {
+		history, err = opts.History.ListHistory(ctx, scope)
+	}
 	if err != nil {
 		s.HistoryState = historyStateUnavailable
 		s.HistoryDiagnostic = "durable RayJob history query failed"
-		return s
+		if scope.After != nil {
+			return s, fmt.Errorf("list durable RayJob history page: %w", err)
+		}
+		return s, nil
 	}
 	s.History = filterRayJobs(history, scope)
 	s.HistoryState = historyStateAvailable
-	return s
+	return s, nil
 }
 
 func filterRayJobs(rows []runs.Run, scope runs.HistoryScope) []runs.Run {

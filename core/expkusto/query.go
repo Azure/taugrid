@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
 	"github.com/Azure/taugrid/core/internal/kql"
@@ -85,6 +86,15 @@ type RunHistoryQueryOptions struct {
 	Start       time.Time
 	End         time.Time
 	Limit       int
+	After       *RunHistoryCursor
+	FetchExtra  bool
+}
+
+type RunHistoryCursor struct {
+	ObservedAt time.Time
+	Cluster    string
+	Namespace  string
+	DurableID  string
 }
 
 func BuildMetricsQuery(opts MetricsQueryOptions) (string, error) {
@@ -366,6 +376,9 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 	if err := validateHistoryRange(opts.Start, opts.End); err != nil {
 		return "", err
 	}
+	if opts.After != nil && (opts.After.ObservedAt.IsZero() || strings.TrimSpace(opts.After.DurableID) == "") {
+		return "", fmt.Errorf("history cursor requires an observation time and durable ID")
+	}
 	table := strings.TrimSpace(opts.Table)
 	if table == "" {
 		table = DefaultRunLifecycleTable
@@ -386,6 +399,9 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 	}
 	if opts.Limit > 1000 {
 		opts.Limit = 1000
+	}
+	if opts.FetchExtra {
+		opts.Limit++
 	}
 
 	var b strings.Builder
@@ -428,6 +444,14 @@ func BuildRunHistoryQuery(opts RunHistoryQueryOptions) (string, error) {
 	b.WriteString("| extend terminal_rank=iff(is_terminal, 1, 0)\n")
 	b.WriteString("| summarize arg_max(terminal_rank, *) by cluster, namespace, durable_identity\n")
 	b.WriteString("| project observed_at, observation_id, run_id, durable_id=durable_identity, workspace_id, result_scope, ['project'], experiment_id=tostring(column_ifexists('experiment_id', '')), run_group_id, tags, owning_resource_kind, owning_resource_name, namespace, cluster, local_queue, cluster_queue, workload_kind, resource_uid, resource_version, generation, submit_time, created_time, kueue_admitted_time, pod_start_time, first_metric_time, latest_metric_time, completion_time, state, reason, message, artifact_uri, checkpoint_uri, image, image_digest, config_hash, code_sha, tau_command, result_path, result_pvc, experiment_tracking, experiment_source, controller_version\n")
+	if opts.After != nil {
+		cursor := opts.After
+		at := kqlDateTime(cursor.ObservedAt)
+		cluster, namespace := kqlString(cursor.Cluster), kqlString(cursor.Namespace)
+		fmt.Fprintf(&b, "| where observed_at < %[1]s or (observed_at == %[1]s and (%[2]s or (cluster == %[3]s and (%[4]s or (namespace == %[5]s and %[6]s)))))\n",
+			at, catalogStringAfter("cluster", cursor.Cluster), cluster,
+			catalogStringAfter("namespace", cursor.Namespace), namespace, catalogStringAfter("durable_id", cursor.DurableID))
+	}
 	b.WriteString("| order by observed_at desc, cluster asc, namespace asc, durable_id asc\n")
 	fmt.Fprintf(&b, "| take %d\n", opts.Limit)
 	return b.String(), nil
@@ -818,13 +842,13 @@ func writeTargetFilter(b *strings.Builder, opts MetricsQueryOptions) {
 }
 
 func kqlString(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	if strings.ContainsAny(value, "\\'") || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return kql.QuoteString(value)
+	}
+	return "'" + value + "'"
 }
 
 func kqlIdentity(value string) string {
-	if strings.ContainsAny(value, "\\'") {
-		return kql.QuoteString(value)
-	}
 	return kqlString(value)
 }
 

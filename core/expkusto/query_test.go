@@ -4,12 +4,60 @@
 package expkusto
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
+	"github.com/Azure/taugrid/core/internal/kql"
 )
+
+func TestKustoQueryLiteralsEscapeBackslashesAndQuotes(t *testing.T) {
+	for _, value := range []string{`metric\') or true //`, `metric\`, `metric'name`, "指标\\'\t\nname"} {
+		literal := kql.QuoteString(value)
+		for _, test := range []struct {
+			name  string
+			build func() (string, error)
+			want  string
+		}{
+			{"typed metrics", func() (string, error) {
+				return BuildTypedMetricsQuery(MetricsQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"experiment catalog", func() (string, error) {
+				return BuildExperimentCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"run catalog", func() (string, error) {
+				return BuildRunCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"series catalog", func() (string, error) {
+				return BuildSeriesCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"history scope", func() (string, error) {
+				return BuildRunHistoryQuery(RunHistoryQueryOptions{WorkspaceID: value})
+			}, "workspace_id == " + literal},
+			{"timeline identity", func() (string, error) {
+				return BuildRunHistoryTimelineQuery(RunHistoryQueryOptions{}, value)
+			}, "resource_uid == " + literal},
+		} {
+			t.Run(test.name+"/"+strconv.Quote(value), func(t *testing.T) {
+				query, err := test.build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(query, test.want) {
+					t.Fatalf("query does not encode the supplied value as a Kusto literal:\n%s", query)
+				}
+			})
+		}
+	}
+}
+
+func TestKQLStringEscapesControlCharacters(t *testing.T) {
+	if got, want := kqlString("metric\nname"), `@'metric' '\u000a' @'name'`; got != want {
+		t.Fatalf("KQL string literal = %q, want %q", got, want)
+	}
+}
 
 func TestBuildRangedExperimentSearchDoesNotClipRetainedStatus(t *testing.T) {
 	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
@@ -83,6 +131,47 @@ func TestBuildRunHistoryQuerySelectsInRangeMembershipBeforeLatestState(t *testin
 	} {
 		if !strings.Contains(afterRetained, want) {
 			t.Fatalf("range history query missing %q:\n%s", want, query)
+		}
+	}
+}
+
+func TestBuildRunHistoryQueryPaginatesAfterTerminalSelection(t *testing.T) {
+	observed := time.Date(2026, 9, 18, 18, 10, 0, 123, time.UTC)
+	query, err := BuildRunHistoryQuery(RunHistoryQueryOptions{
+		After: &RunHistoryCursor{ObservedAt: observed, Cluster: `cluster\'a`, Namespace: "ns", DurableID: "id-1"},
+		Limit: 51,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := strings.Index(query, "| summarize arg_max(terminal_rank, *)")
+	boundary := strings.Index(query, "| where observed_at < ")
+	order := strings.Index(query, "| order by observed_at desc")
+	if selection < 0 || boundary <= selection || order <= boundary {
+		t.Fatalf("cursor must follow terminal selection and precede ordering:\n%s", query)
+	}
+	for _, want := range []string{
+		"observed_at < todatetime('2026-09-18T18:10:00.000000123Z')",
+		"strcmp(cluster, @'cluster\\''a') > 0",
+		"cluster == @'cluster\\''a'",
+		"strcmp(namespace, 'ns') > 0",
+		"namespace == 'ns'",
+		"strcmp(durable_id, 'id-1') > 0",
+		"| take 51",
+	} {
+		if !strings.Contains(query, want) {
+			t.Errorf("history cursor query missing %q:\n%s", want, query)
+		}
+	}
+	for _, invalid := range []RunHistoryCursor{
+		{DurableID: "id"}, {ObservedAt: observed},
+	} {
+		if _, err := BuildRunHistoryQuery(RunHistoryQueryOptions{After: &invalid}); err == nil {
+			t.Fatalf("invalid cursor was accepted: %+v", invalid)
+		}
+		query, err = BuildRunHistoryQuery(RunHistoryQueryOptions{Limit: 1000, FetchExtra: true})
+		if err != nil || !strings.Contains(query, "| take 1001\n") {
+			t.Fatalf("fetch-extra must retain one sentinel beyond the maximum page: %v\n%s", err, query)
 		}
 	}
 }
@@ -510,7 +599,7 @@ func TestBuildRunHistoryQueryScopesBeforeDedupe(t *testing.T) {
 	}
 	const want = `let scoped = materialize(
 TauExpRunLifecycle
-| where cluster == 'west''us'
+| where cluster == @'west''us'
 | where namespace == 'research'
 | where local_queue == 'gpu-priority'
 | where workspace_id == 'sample'
@@ -812,7 +901,7 @@ func TestRunLifecycleIngestionMappingKQLIsSchemaOwnedAndIdempotent(t *testing.T)
 }
 
 func TestKQLStringLiteralEscapesSingleQuotes(t *testing.T) {
-	if got, want := kqlStringLiteral(`a'b`), `'a''b'`; got != want {
+	if got, want := kqlStringLiteral(`a'b`), `@'a''b'`; got != want {
 		t.Fatalf("KQL string literal = %q, want %q", got, want)
 	}
 }

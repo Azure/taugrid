@@ -168,6 +168,7 @@ func TestDashboardShapedAndAliasRoutesAdvertiseDeprecation(t *testing.T) {
 type stubV2CatalogSource struct {
 	experimentCalls    int
 	experiments        []expstore.ExperimentSummary
+	experimentResult   *v2ExperimentCatalogResult
 	experimentErr      error
 	lastExperimentOpts expstore.ExperimentSearchOptions
 	runs               runSearchResponse
@@ -180,6 +181,9 @@ func (s *stubV2CatalogSource) searchExperiments(_ context.Context, source string
 	s.lastExperimentOpts = opts
 	if s.experimentErr != nil {
 		return v2ExperimentCatalogResult{}, s.experimentErr
+	}
+	if s.experimentResult != nil {
+		return *s.experimentResult, nil
 	}
 	if s.experiments != nil {
 		return v2ExperimentCatalogResult{
@@ -201,6 +205,50 @@ func (s *stubV2CatalogSource) searchExperiments(_ context.Context, source string
 	}, nil
 }
 
+func TestV2LocalScanContinuationPreservesCoverageWarnings(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{
+		experimentResult: &v2ExperimentCatalogResult{
+			ServedSources: []string{"local"},
+			Result: expstore.ExperimentSearchResult{
+				Truncated: true, ScanLimited: true, ContinuationAt: "2026-09-10T18:05:00Z",
+				ContinuationID: "project-alpha\x00exp-1", Warnings: []string{"index unavailable"},
+			},
+		},
+		runs: runSearchResponse{
+			RunSearchResult: expstore.RunSearchResult{
+				Truncated: true, ScanLimited: true, ContinuationAt: "2026-09-10T18:05:00Z",
+				ContinuationID: "project-alpha\x00run-1", Warnings: []string{"index unavailable"},
+			},
+			Runs: []sourcedRun{},
+		},
+	}
+	server.v2Catalog = catalog
+	for _, path := range []string{
+		"/api/v2/stellar/experiments/search?project=project-alpha",
+		"/api/v2/stellar/experiments/exp-1/runs?project=project-alpha",
+	} {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Metadata   v2Metadata `json:"metadata"`
+			NextCursor string     `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.NextCursor == "" || !page.Metadata.Partial || page.Metadata.ContinuationReason != "scan_budget" || len(page.Metadata.Warnings) == 0 {
+			t.Fatalf("%s: unexpected continuation metadata: %+v", path, page)
+		}
+	}
+}
+
 func (s *stubV2CatalogSource) searchRuns(_ context.Context, _ string, opts expstore.RunSearchOptions) (runSearchResponse, error) {
 	s.lastRunOpts = opts
 	if s.runErr != nil {
@@ -218,6 +266,50 @@ func (s *stubV2CatalogSource) searchRuns(_ context.Context, _ string, opts expst
 		filtered.Runs = append(filtered.Runs, run)
 	}
 	return filtered, nil
+}
+
+func TestV2KustoRunPaginationPartialMetadata(t *testing.T) {
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := make([]sourcedRun, 1000)
+	for i := range runs {
+		runs[i] = sourcedRun{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{
+			Project: "project-a", ExperimentID: "experiment-a", RunID: fmt.Sprintf("run-%04d", i),
+			CreatedAt: "2026-09-18T12:00:00Z",
+		}}, Source: "kusto"}
+	}
+	source := &stubV2CatalogSource{runs: runSearchResponse{
+		RunSearchResult: expstore.RunSearchResult{Truncated: true}, Runs: runs,
+	}}
+	server.v2Catalog = source
+	request := func() v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/v2/stellar/experiments/experiment-a/runs?limit=50", nil))
+		var page v2RunListResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	page := request()
+	if len(page.Runs) != 50 || page.NextCursor == "" || page.Metadata.Partial || page.Metadata.ContinuationReason != "page" {
+		t.Fatalf("normal continuation marked partial: %+v", page)
+	}
+	source.runs.WindowCoverageIncomplete = true
+	page = request()
+	if page.NextCursor == "" || !page.Metadata.Partial {
+		t.Fatalf("incomplete coverage not marked partial: %+v", page)
+	}
+	source.runs.WindowCoverageIncomplete = false
+	source.runs.Runs = runs[:1]
+	page = request()
+	if page.NextCursor != "" || !page.Metadata.Partial {
+		t.Fatalf("unrecoverable truncation not marked partial: %+v", page)
+	}
 }
 
 func TestV2PaginationOrdersFractionalSecondsChronologically(t *testing.T) {
@@ -529,6 +621,18 @@ func TestV2CursorRejectsPublicDerivedAndMalformedTokens(t *testing.T) {
 		t.Fatalf("legacy cursor was accepted: status=%d calls=%d body=%s",
 			rec.Code, catalog.experimentCalls, rec.Body.String())
 	}
+	payload.Version = 3
+	previous, err := server.encodeV2Cursor(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(
+		http.MethodGet, "/api/v2/stellar/experiments/search?cursor="+url.QueryEscape(previous), nil))
+	if rec.Code != http.StatusBadRequest || catalog.experimentCalls != 0 {
+		t.Fatalf("previous ordering cursor was accepted: status=%d calls=%d body=%s",
+			rec.Code, catalog.experimentCalls, rec.Body.String())
+	}
 }
 
 func TestNewServerRejectsShortCursorSigningKey(t *testing.T) {
@@ -536,6 +640,32 @@ func TestNewServerRejectsShortCursorSigningKey(t *testing.T) {
 		StorePath: seedExpAPIStore(t, 1), CursorSigningKey: []byte("too-short"),
 	}); err == nil || !strings.Contains(err.Error(), "at least 32 bytes") {
 		t.Fatalf("short cursor signing key error = %v", err)
+	}
+}
+
+func TestV2CursorRemainsCompatibleWithExistingSignature(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1), CursorSigningKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := v2CursorPayload{
+		Version: 2, FilterHash: strings.Repeat("a", sha256.Size*2), SortAt: "2026-09-18T12:00:00Z",
+		Project: "project-a", ItemID: "run-a",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(body)
+	existing := base64.RawURLEncoding.EncodeToString(append(body, mac.Sum(nil)...))
+	decoded, err := server.decodeV2Cursor(existing, payload.FilterHash)
+	if err != nil || decoded == nil || decoded.ItemID != payload.ItemID {
+		t.Fatalf("existing v2 cursor = %+v, %v", decoded, err)
+	}
+	if _, err := server.DecodeScopedCursor("tau.portal.history.v2", existing); err == nil {
+		t.Fatal("v2 cursor accepted in history domain")
 	}
 }
 
@@ -571,6 +701,226 @@ func TestV2ExperimentCursorKeepsSameIDAcrossProjectsReachable(t *testing.T) {
 	if len(secondPage.Experiments) != 1 ||
 		secondPage.Experiments[0].Project == firstPage.Experiments[0].Project {
 		t.Fatalf("project-scoped duplicate experiment was unreachable: first=%+v second=%+v", firstPage, secondPage)
+	}
+}
+
+func TestV2ExperimentSearchCapsResultsAcrossPages(t *testing.T) {
+	testV2ExperimentResultLimit(t, 1001, "result_limit")
+}
+
+func TestV2ExperimentSearchDoesNotClaimMoreAtExactResultLimit(t *testing.T) {
+	testV2ExperimentResultLimit(t, 1000, "")
+}
+
+func testV2ExperimentResultLimit(t *testing.T, count int, expectedTermination string) {
+	t.Helper()
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	experiments := make([]expstore.ExperimentSummary, count)
+	for i := range experiments {
+		experiments[i].ExperimentRecord = expstore.ExperimentRecord{
+			Project: "project-a", ExperimentID: fmt.Sprintf("exp-%04d", i), UpdatedAt: "2026-09-18T12:00:00Z",
+		}
+	}
+	server.v2Catalog = &stubV2CatalogSource{experiments: experiments}
+	cursor := ""
+	total := 0
+	for page := 0; page < 20; page++ {
+		path := "/api/v2/stellar/experiments/search?limit=50"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var result v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("page %d: status=%d body=%s", page, rec.Code, rec.Body.String())
+		}
+		total += len(result.Experiments)
+		cursor = result.NextCursor
+		if page < 19 && (cursor == "" || result.Metadata.TerminationReason != "") {
+			t.Fatalf("page %d ended early: %+v", page, result.Metadata)
+		}
+		if page == 19 && (cursor != "" || result.Metadata.TerminationReason != expectedTermination ||
+			result.Metadata.Partial != (expectedTermination != "")) {
+			t.Fatalf("unexpected final page metadata: %+v", result.Metadata)
+		}
+	}
+	if total != 1000 {
+		t.Fatalf("returned %d experiments, want 1000", total)
+	}
+}
+
+func TestV2KustoExperimentScanBudgetIsExplicit(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		ServedSources: []string{"kusto"},
+		Result: expstore.ExperimentSearchResult{
+			Truncated: true, ScanLimited: true, Warnings: []string{"narrow the search"},
+		},
+	}}
+	server.v2Catalog = catalog
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/experiments/search?source=kusto", nil))
+	var result v2ExperimentSearchResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+		result.Metadata.TerminationReason != "scan_budget" || !result.Metadata.Partial || result.NextCursor != "" {
+		t.Fatalf("unexpected budget response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if catalog.lastExperimentOpts.Limit != 51 || catalog.lastExperimentOpts.ScanBudget != 2000 ||
+		catalog.lastExperimentOpts.ScanBatchSize != 128 {
+		t.Fatalf("unexpected source limits: %+v", catalog.lastExperimentOpts)
+	}
+}
+
+func TestV2KustoCatalogOrderAndResumableBudget(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		ServedSources: []string{"kusto"},
+		Result: expstore.ExperimentSearchResult{
+			CatalogOrder: true, Truncated: true, ScanLimited: true,
+			ContinuationAt: "2026-09-28T09:00:00Z", ContinuationID: "p\x00scanned",
+			Experiments: []expstore.ExperimentSummary{
+				{ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "b"}, LatestRunAt: "2026-09-28T10:40:00Z", CatalogCursorAt: "2026-09-28T10:40:00Z"},
+				{ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "a"}, LatestRunAt: "2026-09-28T10:10:00Z", CatalogCursorAt: "2026-09-28T12:00:00Z"},
+			},
+		},
+	}}
+	server.v2Catalog = catalog
+	request := func(cursor string) v2ExperimentSearchResponse {
+		t.Helper()
+		path := "/api/v2/stellar/experiments/search?source=kusto&window=24h&limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var result v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return result
+	}
+	first := request("")
+	if len(first.Experiments) != 1 || first.Experiments[0].ExperimentID != "a" ||
+		first.Experiments[0].LatestRunAt != "2026-09-28T10:10:00Z" || first.NextCursor == "" ||
+		catalog.lastExperimentOpts.ScanBatchSize != 64 {
+		t.Fatalf("catalog ordering was not preserved: %+v", first)
+	}
+	catalog.experimentResult.Result = expstore.ExperimentSearchResult{
+		CatalogOrder: true, Truncated: true, ScanLimited: true,
+		ContinuationAt: "2026-09-28T11:00:00Z", ContinuationID: "p\x00scanned",
+	}
+	empty := request(first.NextCursor)
+	if catalog.lastExperimentOpts.CursorAt != "2026-09-28T12:00:00Z" ||
+		catalog.lastExperimentOpts.CursorID != "p\x00a" || len(empty.Experiments) != 0 ||
+		empty.NextCursor == "" || empty.Metadata.ContinuationReason != "scan_budget" || !empty.Metadata.Partial {
+		t.Fatalf("unsafe empty-page continuation: %+v", empty)
+	}
+	catalog.experimentResult.Result = expstore.ExperimentSearchResult{
+		CatalogOrder: true, Experiments: []expstore.ExperimentSummary{{
+			ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "b"},
+			LatestRunAt:      "2026-09-28T10:40:00Z", CatalogCursorAt: "2026-09-28T10:40:00Z",
+		}},
+	}
+	last := request(empty.NextCursor)
+	if catalog.lastExperimentOpts.CursorAt != "2026-09-28T11:00:00Z" ||
+		catalog.lastExperimentOpts.CursorID != "p\x00scanned" ||
+		len(last.Experiments) != 1 || last.Experiments[0].ExperimentID != "b" || last.NextCursor != "" {
+		t.Fatalf("match after empty page was skipped: %+v", last)
+	}
+}
+
+func TestV2ExperimentRejectsChangedSourceOrder(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		Result: expstore.ExperimentSearchResult{
+			CatalogOrder: true, Truncated: true,
+			Experiments: []expstore.ExperimentSummary{{
+				ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "a"},
+				CatalogCursorAt:  "2026-09-28T12:00:00Z",
+			}},
+		},
+	}}
+	server.v2Catalog = catalog
+	path := "/api/v2/stellar/experiments/search?source=kusto&window=24h&limit=1"
+	first := httptest.NewRecorder()
+	server.Handler().ServeHTTP(first, httptest.NewRequest(http.MethodGet, path, nil))
+	var page v2ExperimentSearchResponse
+	if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+		t.Fatalf("first page: %d %s", first.Code, first.Body.String())
+	}
+	catalog.experimentResult.Result.CatalogOrder = false
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(page.NextCursor), nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_CURSOR") {
+		t.Fatalf("changed source order must invalidate cursor: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestV2KustoSparseSearchResumesAfterCandidateBudget(t *testing.T) {
+	catalogCalls := 0
+	source := func(_ context.Context, query string) (string, error) {
+		if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+			strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+			return `[]`, nil
+		}
+		catalogCalls++
+		start, count := 0, 0
+		switch catalogCalls {
+		case 1:
+			start, count = 0, 64
+		case 2:
+			start, count = 64, 1000
+		case 3:
+			start, count = 1064, 936
+		case 4:
+			if !strings.Contains(query, "'exp-1999'") {
+				t.Fatalf("next request did not resume after last scanned candidate: %s", query)
+			}
+			return `[{"workspace_id":"default","project":"fixture","experiment_id":"needle","run_id":"needle","created_time":"2026-09-28T10:00:00Z","latest_activity_at":"2026-09-28T10:00:00Z"}]`, nil
+		default:
+			t.Fatalf("unexpected catalog query %d", catalogCalls)
+		}
+		var rows []string
+		for i := start; i < start+count; i++ {
+			rows = append(rows, fmt.Sprintf(`{"workspace_id":"default","project":"fixture","experiment_id":"exp-%04d","run_id":"run-%04d","created_time":"2026-09-28T10:00:00Z","latest_activity_at":"2026-09-28T10:00:00Z"}`, i, i))
+		}
+		return "[" + strings.Join(rows, ",") + "]", nil
+	}
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0), KustoNativeQuery: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v2/stellar/experiments/search?source=kusto&project=fixture&q=needle&start=2026-09-28T09:00:00Z&end=2026-09-28T11:00:00Z&limit=1"
+	request := func(path string) v2ExperimentSearchResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var page v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	first := request(path)
+	if len(first.Experiments) != 0 || first.NextCursor == "" || first.Metadata.ContinuationReason != "scan_budget" || catalogCalls != 3 {
+		t.Fatalf("budget-limited first page: %+v calls=%d", first, catalogCalls)
+	}
+	next := request(path + "&cursor=" + url.QueryEscape(first.NextCursor))
+	if len(next.Experiments) != 1 || next.Experiments[0].ExperimentID != "needle" || next.NextCursor != "" || catalogCalls != 4 {
+		t.Fatalf("resumed matching page: %+v calls=%d", next, catalogCalls)
 	}
 }
 
@@ -614,6 +964,9 @@ func TestV2ErrorsDistinguishClientDependencyConflictAndInternalFailures(t *testi
 			}
 			if envelope.Error.Code != test.wantCode || envelope.Error.Classification != test.classification {
 				t.Fatalf("unexpected error: %+v", envelope.Error)
+			}
+			if test.name == "timeout" && !strings.Contains(envelope.Error.Message, "narrow the time range or project") {
+				t.Fatalf("timeout must explain how to narrow the search: %+v", envelope.Error)
 			}
 		})
 	}
@@ -1240,6 +1593,57 @@ func TestV2RunListPaginatesWithValidatedOpaqueCursor(t *testing.T) {
 	}
 	if envelope.Error.Code != "INVALID_CURSOR" || envelope.Error.Classification != "client" || envelope.Error.Retryable {
 		t.Fatalf("unexpected cursor error: %+v", envelope.Error)
+	}
+}
+
+func TestV2LocalRunSearchContinuesAfterEmptyBudgetPage(t *testing.T) {
+	ctx := t.Context()
+	root := seedExpAPIStore(t, 0)
+	store, err := expstore.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= v2LocalScanBudget; i++ {
+		state := "failed"
+		if i == v2LocalScanBudget {
+			state = "succeeded"
+		}
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+			RunID: fmt.Sprintf("budget-%03d", i), Project: "project-alpha", RunGroupID: "reference-group",
+			State: state, CreatedAt: "2026-09-10T18:05:00Z",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{StorePath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v2/stellar/experiments/experiment-alpha/runs?project=project-alpha&lifecycle=succeeded&limit=1"
+	request := func(path string) v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+		}
+		var result v2RunListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := request(path)
+	if len(first.Runs) != 0 || first.NextCursor == "" || first.Metadata.Partial || first.Metadata.ContinuationReason != "scan_budget" {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	second := request(path + "&cursor=" + url.QueryEscape(first.NextCursor))
+	if len(second.Runs) != 1 || second.Runs[0].RunID != fmt.Sprintf("budget-%03d", v2LocalScanBudget) || second.NextCursor != "" {
+		t.Fatalf("unexpected second page: %+v", second)
 	}
 }
 

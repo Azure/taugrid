@@ -141,6 +141,102 @@ func TestBuildSeriesCatalogQueryScopesSelectedRunIdentitiesBeforeLimit(t *testin
 	}
 }
 
+func TestRetainedSeriesQueryIncludesExactSuccessEvidence(t *testing.T) {
+	opts := CatalogQueryOptions{
+		WorkspaceID: "workspace-a",
+		Projects:    []string{"project-a"},
+		ExactRun:    true,
+		RunIdentities: []CatalogRunIdentity{{
+			Project: "project-a", ExperimentID: "experiment-a", RunID: "run-a", RunGroupID: new("group-a"),
+		}},
+	}
+	query, err := BuildRetainedSeriesCatalogQuery(opts, opts.RunIdentities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		exptelemetry.MetricEventRowsFunction + "()",
+		exptelemetry.SeriesCatalogRowsFunction + "()",
+		"workspace_id == 'workspace-a'",
+		`["workspace-a","project-a","experiment-a","group-a","run-a"]`,
+		"sample_count=count()",
+		"finite_count=countif(isfinite(value))",
+		"retained_max_value=maxif(value, isfinite(value))",
+		"retained_max_step=max(step)",
+		"join kind=leftouter retained_metrics",
+		"latest_value=iff(isfinite(latest_value), latest_value, real(null))",
+	} {
+		if !strings.Contains(query, want) {
+			t.Errorf("query missing %q:\n%s", want, query)
+		}
+	}
+	if strings.Contains(query, "ago(") {
+		t.Fatalf("retained evidence has an implicit lookback: %s", query)
+	}
+	success := opts.RunIdentities
+	outside := []CatalogRunIdentity{{
+		Project: "project-a", ExperimentID: "experiment-a", RunID: "other", RunGroupID: new("group-a"),
+	}}
+	if _, err := BuildRetainedSeriesCatalogQuery(opts, outside); err == nil {
+		t.Fatal("expected an error for success evidence outside the selected runs")
+	}
+	opts.RunIdentities = nil
+	if _, err := BuildRetainedSeriesCatalogQuery(opts, success); err == nil {
+		t.Fatal("expected an error for an unscoped retained read")
+	}
+}
+
+func TestRetainedSeriesQueryScopesEncodedIdentities(t *testing.T) {
+	const workspace = `workspace'\`
+	const project = `project'\`
+	ids := []CatalogRunIdentity{{
+		WorkspaceID: new(workspace), Project: project, ExperimentID: `experiment'\`,
+		RunGroupID: new(""), RunID: `run'\`,
+	}}
+	query, err := BuildRetainedSeriesCatalogQuery(CatalogQueryOptions{
+		WorkspaceID: workspace, Projects: []string{project}, ExactRun: true, RunIdentities: ids,
+	}, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _, ok := strings.Cut(strings.TrimPrefix(query, "let retained_keys=print keys=dynamic("), ") | mv-expand keys")
+	var got [][5]string
+	if !ok || json.Unmarshal([]byte(encoded), &got) != nil ||
+		!slices.Equal(got, [][5]string{{workspace, project, ids[0].ExperimentID, "", ids[0].RunID}}) {
+		t.Fatalf("retained identity did not round-trip: %s", query)
+	}
+	ids[0].WorkspaceID = new("other")
+	if _, err := BuildRetainedSeriesCatalogQuery(CatalogQueryOptions{
+		WorkspaceID: workspace, Projects: []string{project}, ExactRun: true, RunIdentities: ids,
+	}, ids); err == nil {
+		t.Fatal("expected an error for an identity outside the authorized workspace")
+	}
+}
+
+func TestRetainedSeriesQueryPreservesNonSuccessCatalogEvidence(t *testing.T) {
+	identities := []CatalogRunIdentity{
+		{Project: "project-a", ExperimentID: "experiment-a", RunID: "failed", RunGroupID: new("group-a")},
+		{Project: "project-a", ExperimentID: "experiment-a", RunID: "succeeded", RunGroupID: new("group-a")},
+	}
+	query, err := BuildRetainedSeriesCatalogQuery(CatalogQueryOptions{
+		WorkspaceID: "workspace-a", ExactRun: true, RunIdentities: identities,
+	}, identities[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`let retained_success_keys=print keys=dynamic([["workspace-a","project-a","experiment-a","group-a","succeeded"]])`,
+		"retained_success=tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (retained_success_keys)",
+		"max_step=iff(retained_success, retained_max_step, max_step)",
+		"sample_count=iff(retained_success, coalesce(sample_count, 0), long(null))",
+		"finite_count=iff(retained_success, coalesce(finite_count, 0), long(null))",
+	} {
+		if !strings.Contains(query, want) {
+			t.Errorf("query missing %q:\n%s", want, query)
+		}
+	}
+}
+
 func TestBuildCatalogQueryRendersAbsoluteSinceAsDatetime(t *testing.T) {
 	query, err := BuildExperimentCatalogQuery(CatalogQueryOptions{
 		Since: "2026-09-01T00:00:00.1234-07:00",

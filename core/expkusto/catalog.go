@@ -56,6 +56,10 @@ type CatalogRunIdentity struct {
 }
 
 func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
+	return buildSeriesCatalogQuery(opts, false)
+}
+
+func buildSeriesCatalogQuery(opts CatalogQueryOptions, selectedKeys bool) (string, error) {
 	opts, projects, err := normalizeCatalogQueryOptions(opts)
 	if err != nil {
 		return "", err
@@ -64,7 +68,11 @@ func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	b.WriteString("let scoped_catalog = materialize(\n")
 	b.WriteString(exptelemetry.SeriesCatalogRowsFunction + "()\n")
 	writeCatalogFilters(&b, opts, projects, true)
-	writeCatalogRunIdentityFilter(&b, opts.RunIdentities)
+	if selectedKeys {
+		b.WriteString("| where tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (retained_keys)\n")
+	} else {
+		writeCatalogRunIdentityFilter(&b, opts.RunIdentities)
+	}
 	b.WriteString(");\n")
 	b.WriteString("let top_experiments = scoped_catalog\n")
 	b.WriteString("| summarize latest_activity_at=max(latest_activity_at) by workspace_id, " + kqlProjectColumn + ", experiment_id\n")
@@ -74,6 +82,84 @@ func BuildSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	b.WriteString("| project catalog_version, workspace_id, cluster, source_store_id, " + kqlProjectColumn + ", experiment_id, run_group_id, run_id, metric_name, first_activity_at, latest_activity_at, min_step, max_step, latest_step, latest_value, unit, source, split, latest_file_id, latest_file_path, step=tolong(latest_step), wall_time=todatetime(latest_activity_at), value=todouble(latest_value), metric_file_id=latest_file_id, metric_file_path=latest_file_path, tags=''\n")
 	b.WriteString("| order by latest_activity_at desc, " + kqlProjectColumn + " asc, experiment_id asc, run_group_id asc, run_id asc, metric_name asc\n")
 	return b.String(), nil
+}
+
+func BuildRetainedSeriesCatalogQuery(opts CatalogQueryOptions, successIdentities []CatalogRunIdentity) (string, error) {
+	if !opts.ExactRun || len(opts.RunIdentities) == 0 || len(opts.RunIdentities) > maxCatalogQueryLimit {
+		return "", fmt.Errorf("retained series requires 1 to %d exact run identities", maxCatalogQueryLimit)
+	}
+	if len(successIdentities) == 0 || len(successIdentities) > maxCatalogQueryLimit {
+		return "", fmt.Errorf("retained success evidence requires 1 to %d run identities", maxCatalogQueryLimit)
+	}
+	opts, projects, err := normalizeCatalogQueryOptions(opts)
+	if err != nil {
+		return "", err
+	}
+	selected, err := scopedCatalogKeys(opts, projects, opts.RunIdentities, "retained series")
+	if err != nil {
+		return "", err
+	}
+	success, err := scopedCatalogKeys(opts, projects, successIdentities, "retained series")
+	if err != nil {
+		return "", err
+	}
+	selectedSet := make(map[[5]string]bool, len(selected))
+	for _, key := range selected {
+		selectedSet[key] = true
+	}
+	for _, key := range success {
+		if !selectedSet[key] {
+			return "", fmt.Errorf("retained success identity is outside the selected runs")
+		}
+	}
+	selectedJSON, err := json.Marshal(selected)
+	if err != nil {
+		return "", fmt.Errorf("encode retained run identities: %w", err)
+	}
+	successJSON, err := json.Marshal(success)
+	if err != nil {
+		return "", fmt.Errorf("encode retained success identities: %w", err)
+	}
+	catalog, err := buildSeriesCatalogQuery(opts, true)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "let retained_keys=print keys=dynamic(%s) | mv-expand keys | project lookup_key=tostring(keys);\n", selectedJSON)
+	fmt.Fprintf(&b, "let retained_success_keys=print keys=dynamic(%s) | mv-expand keys | project lookup_key=tostring(keys);\n", successJSON)
+	b.WriteString("let retained_metrics = " + exptelemetry.MetricEventRowsFunction + "()\n")
+	writeCatalogScopeFilters(&b, opts, projects, false)
+	b.WriteString("| where tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (retained_success_keys)\n")
+	b.WriteString("| where isnotempty(metric_name)\n")
+	b.WriteString("| summarize sample_count=count(), finite_count=countif(isfinite(value)), retained_max_value=maxif(value, isfinite(value)), retained_max_step=max(step) by workspace_id, cluster, source_store_id, ['project'], experiment_id, run_group_id, run_id, metric_name;\n")
+	b.WriteString(catalog)
+	b.WriteString("| join kind=leftouter retained_metrics on workspace_id, cluster, source_store_id, ['project'], experiment_id, run_group_id, run_id, metric_name\n")
+	b.WriteString("| extend retained_success=tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (retained_success_keys)\n")
+	b.WriteString("| extend sample_count=iff(retained_success, coalesce(sample_count, 0), long(null)), finite_count=iff(retained_success, coalesce(finite_count, 0), long(null)), max_value=retained_max_value, max_step=iff(retained_success, retained_max_step, max_step), latest_value=iff(isfinite(latest_value), latest_value, real(null)), value=iff(isfinite(value), value, real(null))\n")
+	b.WriteString("| project-away retained_success\n")
+	return b.String(), nil
+}
+
+func scopedCatalogKeys(opts CatalogQueryOptions, projects []string, identities []CatalogRunIdentity, label string) ([][5]string, error) {
+	keys := make([][5]string, 0, len(identities))
+	for _, identity := range identities {
+		workspace := opts.WorkspaceID
+		if identity.WorkspaceID != nil {
+			workspace = strings.TrimSpace(*identity.WorkspaceID)
+		}
+		project := strings.TrimSpace(identity.Project)
+		if (identity.WorkspaceID == nil && workspace == "") || identity.RunGroupID == nil {
+			return nil, fmt.Errorf("%s requires a workspace and group for each run identity", label)
+		}
+		if (opts.WorkspaceID != "" && workspace != opts.WorkspaceID) || (len(projects) > 0 && !slices.Contains(projects, project)) {
+			return nil, fmt.Errorf("%s identity is outside the query scope", label)
+		}
+		if project == "" || strings.TrimSpace(identity.ExperimentID) == "" || strings.TrimSpace(identity.RunID) == "" {
+			return nil, fmt.Errorf("%s requires a complete run identity", label)
+		}
+		keys = append(keys, [5]string{workspace, project, strings.TrimSpace(identity.ExperimentID), strings.TrimSpace(*identity.RunGroupID), strings.TrimSpace(identity.RunID)})
+	}
+	return keys, nil
 }
 
 // BuildWindowSeriesCatalogQuery groups in-window samples from a bounded batch
@@ -86,23 +172,14 @@ func BuildWindowSeriesCatalogQuery(opts CatalogQueryOptions) (string, error) {
 	if opts.Start.IsZero() || len(opts.RunIdentities) == 0 || len(opts.RunIdentities) > maxCatalogQueryLimit {
 		return "", fmt.Errorf("window series catalog requires absolute bounds and 1 to %d run identities", maxCatalogQueryLimit)
 	}
+	keys, err := scopedCatalogKeys(opts, projects, opts.RunIdentities, "window series catalog")
+	if err != nil {
+		return "", err
+	}
 	var workspaces, scopedProjects []string
-	keys := make([][5]string, 0, len(opts.RunIdentities))
-	for _, id := range opts.RunIdentities {
-		workspace := opts.WorkspaceID
-		if id.WorkspaceID != nil {
-			workspace = strings.TrimSpace(*id.WorkspaceID)
-		}
-		if (id.WorkspaceID == nil && workspace == "") || id.RunGroupID == nil {
-			return "", fmt.Errorf("window series catalog requires a workspace and group for each run identity")
-		}
-		project := strings.TrimSpace(id.Project)
-		if (opts.WorkspaceID != "" && workspace != opts.WorkspaceID) || (len(projects) > 0 && !slices.Contains(projects, project)) {
-			return "", fmt.Errorf("window series catalog identity is outside the query scope")
-		}
-		workspaces = append(workspaces, workspace)
-		scopedProjects = append(scopedProjects, project)
-		keys = append(keys, [5]string{workspace, project, strings.TrimSpace(id.ExperimentID), strings.TrimSpace(*id.RunGroupID), strings.TrimSpace(id.RunID)})
+	for _, key := range keys {
+		workspaces = append(workspaces, key[0])
+		scopedProjects = append(scopedProjects, key[1])
 	}
 	slices.Sort(workspaces)
 	slices.Sort(scopedProjects)

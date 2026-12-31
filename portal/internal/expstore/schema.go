@@ -220,6 +220,7 @@ CREATE TABLE IF NOT EXISTS metric_window_files (
 CREATE INDEX IF NOT EXISTS idx_metric_window_run_time ON metric_window_samples(run_id, wall_time_us);
 CREATE INDEX IF NOT EXISTS idx_runs_group ON runs(run_group_id);
 CREATE INDEX IF NOT EXISTS idx_runs_state ON runs(state);
+CREATE INDEX IF NOT EXISTS idx_runs_history_cursor ON runs(created_at COLLATE tau_rfc3339_nano DESC, project ASC, run_id ASC);
 CREATE INDEX IF NOT EXISTS idx_experiments_project ON experiments(project);
 CREATE INDEX IF NOT EXISTS idx_metric_files_run ON metric_files(run_id);
 CREATE INDEX IF NOT EXISTS idx_metric_summaries_metric ON metric_summaries(metric_name);

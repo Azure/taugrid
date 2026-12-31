@@ -1189,21 +1189,31 @@ func (s *Server) handleRay(w http.ResponseWriter, r *http.Request) {
 		historyCluster = s.singleWorkspaceScope.Cluster
 		historyNamespace = s.singleWorkspaceScope.Namespace
 	}
+	historyScope := runs.HistoryScope{
+		Table: s.runs.HistoryTable, Cluster: historyCluster, Namespace: historyNamespace,
+		WorkspaceID: historyWorkspaceID, Kind: "RayJob", Start: selectedRange.Start, End: selectedRange.End,
+		Limit: s.runs.HistoryLimit,
+	}
+	if s.runs.History == nil && r.URL.Query().Has("cursor") {
+		writeScopedError(w, http.StatusServiceUnavailable, scope, "durable history is unavailable; cannot continue history pagination")
+		return
+	}
+	if s.runs.History != nil {
+		if err := s.decodeHistoryCursor(r.URL.Query(), "ray", &historyScope, &selectedRange); err != nil {
+			writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+			return
+		}
+	}
 	snapshot, err := ray.Board(r.Context(), s.ray.Reader, ray.Options{
-		Namespace: namespace,
-		History:   s.runs.History,
-		HistoryScope: runs.HistoryScope{
-			Table:       s.runs.HistoryTable,
-			Cluster:     historyCluster,
-			Namespace:   historyNamespace,
-			WorkspaceID: historyWorkspaceID,
-			Start:       selectedRange.Start,
-			End:         selectedRange.End,
-			Limit:       s.runs.HistoryLimit,
-		},
+		Namespace: namespace, History: s.runs.History, HistoryScope: historyScope,
 	})
 	if err != nil {
 		writeScopedError(w, http.StatusBadGateway, scope, err.Error())
+		return
+	}
+	snapshot.HistoryNextCursor, err = s.encodeHistoryCursor("ray", historyScope, selectedRange, snapshot.HistoryNext)
+	if err != nil {
+		writeScopedError(w, http.StatusInternalServerError, scope, err.Error())
 		return
 	}
 	writeScopedJSON(w, http.StatusOK, snapshot, scope, dataState(snapshot.Total == 0 && len(snapshot.History) == 0))
@@ -1351,24 +1361,38 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		historyCluster = s.singleWorkspaceScope.Cluster
 		historyNamespace = s.singleWorkspaceScope.Namespace
 	}
+	historyScope := runs.HistoryScope{
+		Table: s.runs.HistoryTable, Cluster: historyCluster, Namespace: historyNamespace,
+		LocalQueue: scope.LocalQueue, WorkspaceID: historyWorkspaceID, Start: selectedRange.Start, End: selectedRange.End,
+		Limit: s.runs.HistoryLimit,
+	}
+	if historyScope.Namespace == "" {
+		historyScope.Namespace = namespace
+	}
+	if s.runs.History == nil && r.URL.Query().Has("cursor") {
+		writeScopedError(w, http.StatusServiceUnavailable, scope, "durable history is unavailable; cannot continue history pagination")
+		return
+	}
+	if s.runs.History != nil {
+		if err := s.decodeHistoryCursor(r.URL.Query(), "runs", &historyScope, &selectedRange); err != nil {
+			writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+			return
+		}
+	}
 	snapshot, err := runs.Board(r.Context(), s.runs.Reader, runs.Options{
 		Namespace:         namespace,
 		Queue:             scope.LocalQueue,
 		ExperimentSurface: s.experimentSurface(scope),
 		History:           s.runs.History,
-		HistoryScope: runs.HistoryScope{
-			Table:       s.runs.HistoryTable,
-			Cluster:     historyCluster,
-			Namespace:   historyNamespace,
-			LocalQueue:  scope.LocalQueue,
-			WorkspaceID: historyWorkspaceID,
-			Start:       selectedRange.Start,
-			End:         selectedRange.End,
-			Limit:       s.runs.HistoryLimit,
-		},
+		HistoryScope:      historyScope,
 	})
 	if err != nil {
 		writeScopedError(w, http.StatusBadGateway, scope, err.Error())
+		return
+	}
+	snapshot.HistoryNextCursor, err = s.encodeHistoryCursor("runs", historyScope, selectedRange, snapshot.HistoryNext)
+	if err != nil {
+		writeScopedError(w, http.StatusInternalServerError, scope, err.Error())
 		return
 	}
 	s.annotateMultiKueueRuns(r.Context(), &snapshot, namespace)

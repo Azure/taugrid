@@ -69,6 +69,33 @@ afterEach(() => {
 });
 
 describe('typed experiment dashboard', () => {
+  it('does not present a budget-limited search as no matches', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(json({
+      metadata: {...metadata('partial', ['Narrow the search.']), termination_reason: 'scan_budget'},
+      experiments: [],
+    }))));
+    renderWorkspace();
+    expect(await screen.findByText('Search incomplete; narrow the time range or project.')).toBeVisible();
+    expect(screen.queryByText('No experiments match this search.')).not.toBeInTheDocument();
+  });
+
+  it('offers continuation instead of claiming an empty budget-limited search is complete', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      const next = url.searchParams.has('cursor');
+      return Promise.resolve(json({
+        metadata: {...metadata(), continuation_reason: next ? undefined : 'scan_budget'},
+        experiments: next ? [experiment('exp-one', 'vision', 'One')] : [],
+        next_cursor: next ? undefined : 'next',
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    expect(await screen.findByText('No matches in this batch; continue searching.')).toBeVisible();
+    await user.click(screen.getByRole('button', {name: 'Next experiments'}));
+    expect(await screen.findByText('One')).toBeVisible();
+  });
+
   it.each([
     ['/portal/experiments?q=one&cursor=old', '/experiments/search'],
     ['/portal/experiments?experiment=exp-one&project=vision&cursor=old', '/experiments/exp-one/runs'],
@@ -367,6 +394,25 @@ describe('typed experiment dashboard', () => {
 
     expect(await screen.findByText('No runs match this experiment and filter.')).toBeVisible();
     expect(requests.some(url => url.includes('cursor=page-2'))).toBe(true);
+    expect(requests.some(url => url.includes('/runs/experiment-7'))).toBe(false);
+  });
+
+  it('does not resolve a legacy link as a run after an incomplete experiment search', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), window.location.origin);
+      requests.push(url.pathname + url.search);
+      if (url.pathname.endsWith('/experiments/search') && url.searchParams.get('q') === 'experiment-7') {
+        return Promise.resolve(json({
+          metadata: {...metadata('partial'), termination_reason: 'scan_budget'}, experiments: [],
+        }));
+      }
+      return Promise.resolve(json({metadata: metadata(), experiments: []}));
+    }));
+
+    renderWorkspace('/portal/experiments?target=experiment-7&project=vision');
+
+    expect(await screen.findByText('Experiment search was incomplete; narrow the time range or project before resolving this link.')).toBeVisible();
     expect(requests.some(url => url.includes('/runs/experiment-7'))).toBe(false);
   });
 

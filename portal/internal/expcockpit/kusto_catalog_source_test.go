@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,22 +23,25 @@ func TestKustoDiscoveryLimitAppliesToResolvedRange(t *testing.T) {
 	now := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
 	old := now.AddDate(-1, 0, 0)
 	for _, test := range []struct {
-		name   string
-		opts   expstore.ExperimentSearchOptions
-		reject bool
+		name            string
+		opts            expstore.ExperimentSearchOptions
+		allowedProjects []string
+		reject          bool
 	}{
 		{name: "legacy too wide", opts: expstore.ExperimentSearchOptions{Since: "2h"}, reject: true},
 		{name: "preset too wide", opts: expstore.ExperimentSearchOptions{Window: 2 * time.Hour, Start: now.Add(-2 * time.Hour), End: now}, reject: true},
 		{name: "absolute too wide", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(2 * time.Hour)}, reject: true},
 		{name: "old exact limit", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(time.Hour)}},
 		{name: "project exemption", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(2 * time.Hour), Project: "project-a"}},
+		{name: "allowed projects exemption", opts: expstore.ExperimentSearchOptions{Start: old, End: old.Add(2 * time.Hour)}, allowedProjects: []string{"project-a"}},
 	} {
 		for _, canonical := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/canonical=%t", test.name, canonical), func(t *testing.T) {
 				calls := 0
 				source := KustoSource{
 					MaxDiscoverySince: "1h", Now: func() time.Time { return now },
-					NativeQuery: func(context.Context, string) (string, error) { calls++; return "[]", nil },
+					AllowedProjects: test.allowedProjects,
+					NativeQuery:     func(context.Context, string) (string, error) { calls++; return "[]", nil },
 				}
 				search := source.SearchExperiments
 				if canonical {
@@ -206,6 +212,30 @@ func TestKustoCatalogRangeKeepsSameRunIDAcrossExperiments(t *testing.T) {
 	}
 }
 
+func TestKustoCatalogRangeReportsWindowFunctionFailure(t *testing.T) {
+	start := time.Date(2026, 9, 18, 18, 0, 0, 0, time.UTC)
+	upstreamErr := errors.New("unknown function")
+	calls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			calls++
+			if !strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") {
+				t.Fatalf("unexpected query: %s", query)
+			}
+			return "", upstreamErr
+		},
+	}
+	_, err := source.readCatalogSeries(context.Background(), nil,
+		expstore.RunSearchOptions{Start: start, End: start.Add(time.Hour)},
+		[]KustoMetricRow{{Project: "project-a", ExperimentID: "experiment-a", RunID: "run-a"}},
+	)
+	if !errors.Is(err, upstreamErr) || !strings.Contains(err.Error(), exptelemetry.WindowMetricEventRowsFunction) ||
+		!strings.Contains(err.Error(), "deployed and accessible") || calls != 1 {
+		t.Fatalf("expected actionable window function error without fallback, got %v after %d queries", err, calls)
+	}
+}
+
 func TestKustoCatalogRangeFiltersWindowValueWithoutChangingRetainedSuccess(t *testing.T) {
 	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
 	source := KustoSource{
@@ -258,6 +288,45 @@ func TestKustoCatalogRangeFiltersWindowValueWithoutChangingRetainedSuccess(t *te
 	}
 }
 
+func TestKustoCatalogRetainedSuccessUsesAllSamples(t *testing.T) {
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name       string
+		retained   string
+		successful bool
+	}{
+		{"earlier failure", `{"metric_name":"bad_steps","sample_count":2,"finite_count":2,"latest_value":0,"max_value":1,"max_step":2}`, false},
+		{"non-finite sample", `{"metric_name":"loss","sample_count":2,"finite_count":1,"latest_value":0.2,"max_value":0.2,"max_step":2}`, false},
+		{"healthy", `{"metric_name":"bad_steps","sample_count":2,"finite_count":2,"latest_value":0,"max_value":0,"max_step":2}`, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source := KustoSource{
+				WorkspaceID: "workspace-a",
+				NativeQuery: func(_ context.Context, query string) (string, error) {
+					switch {
+					case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+						return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A","metric_name":"loss","sample_count":1,"finite_count":1,"latest_value":0.2}]`, nil
+					case strings.Contains(query, exptelemetry.MetricEventRowsFunction+"()") &&
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+						return `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g","run_id":"A",` + strings.TrimPrefix(tt.retained, "{") + `]`, nil
+					default:
+						return "", fmt.Errorf("unexpected query: %s", query)
+					}
+				},
+			}
+			runRows := []KustoMetricRow{{WorkspaceID: "workspace-a", Project: "fixture", ExperimentID: "exp-a", RunGroupID: "g", RunID: "A", State: "succeeded"}}
+			metrics, err := source.catalogMetricRowsForRuns(t.Context(), nil, expstore.RunSearchOptions{Start: start, End: start.Add(time.Hour)}, runRows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runs := catalogRunSearchRuns(runRows, metrics, expstore.RunSearchOptions{})
+			if len(runs) != 1 || runs[0].Successful != tt.successful || len(runs[0].Metrics) != 1 || runs[0].Metrics[0].MetricName != "loss" {
+				t.Fatalf("unexpected run classification or displayed metrics: %+v", runs)
+			}
+		})
+	}
+}
+
 func TestKustoCatalogRangeExperimentMatchesOneChildButSummarizesAll(t *testing.T) {
 	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
 	const childA = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"g1","run_id":"A","first_activity_at":"2026-09-28T10:05:00Z","latest_activity_at":"2026-09-28T10:15:00Z","state":"running"}`
@@ -304,6 +373,129 @@ func TestKustoCatalogRangeExperimentMatchesOneChildButSummarizesAll(t *testing.T
 	summary := relaxed.Experiments[0]
 	if summary.RunCount != 2 || summary.RunGroupCount != 2 || summary.LifecycleCounts["failed"] != 1 {
 		t.Fatalf("summary excluded an eligible child: %+v", summary)
+	}
+}
+
+func TestLocalAndCatalogExperimentWindowContract(t *testing.T) {
+	ctx := t.Context()
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "contract"),
+		expstore.InitOptions{Name: "fixture", Project: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	children := []struct {
+		id, state, team string
+		metrics         map[string]float64
+	}{
+		{"a", "running", "blue", map[string]float64{"loss": 0.6, "accuracy": 0.92}},
+		{"b", "failed", "red", map[string]float64{"accuracy": 0.95}},
+		{"c", "running", "green", nil},
+	}
+	var catalogRows, metricRows []KustoMetricRow
+	for _, child := range children {
+		var rows []expstore.MetricRow
+		for metric, value := range child.metrics {
+			rows = append(rows, expstore.MetricRow{MetricName: metric, WallTime: new(start.UnixMicro()), Value: value})
+			metricRows = append(metricRows, KustoMetricRow{
+				WorkspaceID: "workspace-a", Project: "fixture", ExperimentID: "exp-a",
+				RunGroupID: child.id, RunID: child.id, MetricName: metric,
+				SampleCount: 1, FiniteCount: 1, LatestValue: new(value),
+				FirstActivityAt: start.Format(time.RFC3339), LatestActivityAt: start.Format(time.RFC3339),
+			})
+		}
+		file := expstore.MetricFileRecord{
+			FileID: child.id, RunID: child.id, Path: child.id + ".parquet", Format: "parquet",
+			SchemaVersion: expstore.MetricSchemaVersion, RowCount: int64(len(rows)), CreatedAt: start.Format(time.RFC3339),
+		}
+		record := expstore.RecordRunDataOptions{
+			Run: expstore.RunRecord{
+				RunID: child.id, Project: "fixture", ExperimentID: "exp-a", RunGroupID: child.id,
+				State: child.state, CreatedAt: start.Format(time.RFC3339),
+			},
+			Tags: []expstore.TagRecord{{ScopeType: "run", ScopeID: child.id, Key: "team", Value: child.team}},
+		}
+		if len(rows) > 0 {
+			record.MetricFiles = []expstore.MetricFileRecord{file}
+			record.MetricSummaries = expstore.SummarizeMetricRows(file, rows)
+			record.MetricRowsByFile = map[string][]expstore.MetricRow{child.id: rows}
+		}
+		_, err := store.RecordRunData(ctx, record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		catalogRows = append(catalogRows, KustoMetricRow{
+			WorkspaceID: "workspace-a", Project: "fixture", ExperimentID: "exp-a",
+			RunGroupID: child.id, RunID: child.id, State: child.state, HasMetrics: len(rows) > 0,
+			HasLifecycle: true, Tags: fmt.Sprintf(`{"team":%q}`, child.team),
+			CreatedTime: start.Format(time.RFC3339), FirstActivityAt: start.Format(time.RFC3339),
+			LatestActivityAt: start.Format(time.RFC3339),
+		})
+	}
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			rows := []KustoMetricRow{}
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				rows = catalogRows
+			case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("):
+				rows = metricRows
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+			default:
+				return "", fmt.Errorf("unexpected catalog query: %s", query)
+			}
+			data, err := json.Marshal(rows)
+			return string(data), err
+		},
+	}
+	for _, test := range []struct {
+		name         string
+		accuracy     float64
+		team         string
+		wantMatching bool
+	}{
+		{"split children", 0.93, "", false},
+		{"same child", 0.90, "", true},
+		{"tag on another child", 0.90, "red", false},
+		{"tag on matching child", 0.90, "blue", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := expstore.ExperimentSearchOptions{
+				Workspace: "workspace-a", Project: "fixture", Start: start, End: start.Add(time.Hour),
+				MetricFilters: []expstore.MetricFilter{
+					{MetricName: "loss", Field: "latest", Op: "<", Value: 0.7},
+					{MetricName: "accuracy", Field: "latest", Op: ">=", Value: test.accuracy},
+				},
+			}
+			if test.team != "" {
+				opts.Tags = map[string]string{"team": test.team}
+			}
+			local, err := store.SearchExperiments(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote, err := source.SearchCatalogExperiments(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(local.Experiments) != len(remote.Experiments) || (len(local.Experiments) == 1) != test.wantMatching {
+				t.Fatalf("local experiments=%+v, catalog experiments=%+v", local.Experiments, remote.Experiments)
+			}
+			if test.wantMatching {
+				left, right := local.Experiments[0], remote.Experiments[0]
+				if left.RunCount != 3 || left.RunGroupCount != 3 ||
+					!maps.Equal(left.StateCounts, map[string]int{"running": 2, "failed": 1}) ||
+					!slices.Equal(left.MetricNames, []string{"accuracy", "loss"}) ||
+					left.ExperimentID != right.ExperimentID || left.RunCount != right.RunCount ||
+					left.RunGroupCount != right.RunGroupCount || left.LatestRunAt != right.LatestRunAt ||
+					!maps.Equal(left.StateCounts, right.StateCounts) || !maps.Equal(left.LifecycleCounts, right.LifecycleCounts) ||
+					!slices.Equal(left.MetricNames, right.MetricNames) {
+					t.Fatalf("local summary=%+v, catalog summary=%+v", left, right)
+				}
+			}
+		})
 	}
 }
 
@@ -759,8 +951,9 @@ func TestKustoCatalogMetricEnrichmentScopesExactRunIdentities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identityFilter := "| where (['project'] == 'project-a' and experiment_id == 'older-experiment' and run_id == 'shared-run' and run_group_id == '')"
-	if !strings.Contains(metricQuery, identityFilter) ||
+	identityKey := `["workspace-a","project-a","older-experiment","","shared-run"]`
+	identityFilter := "in (retained_keys)"
+	if !strings.Contains(metricQuery, identityKey) || !strings.Contains(metricQuery, identityFilter) ||
 		strings.Index(metricQuery, identityFilter) > strings.Index(metricQuery, "| top 1001 by latest_activity_at desc") {
 		t.Fatalf("metric enrichment was not identity-scoped before its cutoff:\n%s", metricQuery)
 	}
@@ -1240,7 +1433,7 @@ func TestKustoCatalogRangeContinuesAfterWindowVerificationEmptiesPage(t *testing
 	}
 }
 
-func TestKustoCatalogRangeExperimentCursorUsesVerifiedActivity(t *testing.T) {
+func TestKustoCatalogRangeExperimentCursorUsesCatalogActivity(t *testing.T) {
 	const verifiedNew = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"new","run_id":"new","created_time":"2026-09-28T10:40:00Z","latest_activity_at":"2026-09-28T10:40:00Z"}`
 	const verifiedOld = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"old","run_id":"old","created_time":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T10:10:00Z"}`
 	const misleading = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"old","run_id":"misleading","first_activity_at":"2026-09-28T09:00:00Z","latest_activity_at":"2026-09-28T12:00:00Z","has_metrics":true}`
@@ -1252,97 +1445,162 @@ func TestKustoCatalogRangeExperimentCursorUsesVerifiedActivity(t *testing.T) {
 				return `[]`, nil
 			}
 			if strings.Contains(query, "experiment_cursor_at <") {
-				return `[]`, nil
+				if !strings.Contains(query, "todatetime('2026-09-28T12:00:00Z')") || !strings.Contains(query, "'old'") {
+					t.Fatalf("cursor not pushed to catalog: %s", query)
+				}
+				return "[" + verifiedNew + "]", nil
 			}
 			return "[" + misleading + "," + verifiedOld + "," + verifiedNew + "]", nil
 		},
 	}
 	opts := expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1}
 	first, err := source.SearchCatalogExperiments(t.Context(), opts)
-	if err != nil || len(first.Experiments) != 1 || first.Experiments[0].ExperimentID != "new" {
+	if err != nil || !first.CatalogOrder || len(first.Experiments) != 1 ||
+		first.Experiments[0].ExperimentID != "old" || first.Experiments[0].LatestRunAt != "2026-09-28T10:10:00Z" ||
+		first.Experiments[0].CatalogCursorAt != "2026-09-28T12:00:00Z" {
 		t.Fatalf("unexpected first page: %+v, %v", first, err)
 	}
-	opts.CursorAt = first.Experiments[0].LatestRunAt
-	opts.CursorID = "fixture\x00new"
+	opts.CursorAt = first.Experiments[0].CatalogCursorAt
+	opts.CursorID = "fixture\x00old"
 	second, err := source.SearchCatalogExperiments(t.Context(), opts)
-	if err != nil || len(second.Experiments) != 1 || second.Experiments[0].ExperimentID != "old" {
+	if err != nil || len(second.Experiments) != 1 || second.Experiments[0].ExperimentID != "new" {
 		t.Fatalf("unexpected second page: %+v, %v", second, err)
 	}
 }
 
-func TestKustoCatalogRangeExperimentPagesBeyondFormerScanBudget(t *testing.T) {
-	const raw = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-%05d","run_id":"child","latest_activity_at":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","has_metrics":true}`
-	const verified = `{"workspace_id":"workspace-a","project":"fixture","experiment_id":"%s","run_id":"observed","created_time":"2026-09-28T%sZ","latest_activity_at":"2026-09-28T%sZ"}`
-	var pages []string
-	for page := range 10 {
-		var batch []string
-		for i := range 1000 {
-			batch = append(batch, fmt.Sprintf(raw, page*1000+i))
-		}
-		if page == 0 {
-			batch = append(batch, fmt.Sprintf(verified, "exp-00000", "10:05:00", "10:05:00"))
-		}
-		pages = append(pages, "["+strings.Join(batch, ",")+"]")
+func TestCatalogExperimentCursorsOrderTiesAndAggregateRuns(t *testing.T) {
+	rows := []KustoMetricRow{
+		{Project: "b", ExperimentID: "a", LatestActivityAt: "2026-09-28T12:00:00Z"},
+		{Project: "a", ExperimentID: "z", LatestActivityAt: "2026-09-28T12:00:00Z"},
+		{Project: "a", ExperimentID: "a", LatestActivityAt: "2026-09-28T10:00:00Z"},
+		{Project: "a", ExperimentID: "a", LatestActivityAt: "2026-09-28T12:00:00Z"},
 	}
-	pages = append(pages, "["+strings.Join([]string{
-		fmt.Sprintf(verified, "newer-b", "10:40:00", "10:40:00"),
-		fmt.Sprintf(verified, "newer-a", "10:40:00", "10:40:00"),
-		fmt.Sprintf(verified, "middle", "10:20:00", "10:20:00"),
-	}, ",")+"]")
+	got := catalogExperimentCursors(rows)
+	want := []catalogPageCursor{
+		{Project: "a", ID: "a", At: "2026-09-28T12:00:00Z"},
+		{Project: "a", ID: "z", At: "2026-09-28T12:00:00Z"},
+		{Project: "b", ID: "a", At: "2026-09-28T12:00:00Z"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("catalog cursors = %+v, want %+v", got, want)
+	}
+}
 
+func TestKustoCatalogRangeRejectsInvalidOrderingKey(t *testing.T) {
 	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
-	for _, test := range []struct {
-		name      string
-		timeoutAt int
-		want      []string
-	}{
-		{name: "all pages", want: []string{"newer-a", "newer-b", "middle", "exp-00000"}},
-		{name: "timeout before verifying prefix", timeoutAt: 9},
+	for _, row := range []string{
+		`{"workspace_id":"workspace-a","project":"fixture","experiment_id":"a","run_id":"a","latest_activity_at":"invalid"}`,
+		`{"workspace_id":"workspace-a","project":"fixture","experiment_id":"","run_id":"a","latest_activity_at":"2026-09-28T12:00:00Z"}`,
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			page := 0
-			source := KustoSource{
-				WorkspaceID: "workspace-a",
-				NativeQuery: func(_ context.Context, query string) (string, error) {
-					if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
-						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
-						return `[]`, nil
-					}
-					if page == 0 && strings.Contains(query, "experiment_cursor_at <") {
-						t.Fatal("public cursor was used as a raw source boundary")
-					}
-					if page > 0 && (!strings.Contains(query, "experiment_cursor_at < todatetime('2026-09-28T12:00:00Z')") ||
-						!strings.Contains(query, fmt.Sprintf("'exp-%05d'", page*1000-1))) {
-						t.Fatalf("wrong raw boundary on source page %d: %s", page+1, query)
-					}
-					if page >= len(pages) {
-						t.Fatal("source read after exhaustion")
-					}
-					page++
-					if page == test.timeoutAt {
-						return "", context.DeadlineExceeded
-					}
-					return pages[page-1], nil
-				},
+		source := KustoSource{
+			WorkspaceID: "workspace-a",
+			NativeQuery: func(context.Context, string) (string, error) { return "[" + row + "]", nil },
+		}
+		_, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1})
+		if err == nil || !strings.Contains(err.Error(), "valid ordering key") {
+			t.Fatalf("invalid catalog key was accepted: %s: %v", row, err)
+		}
+	}
+}
+
+func TestKustoCatalogRangeExperimentBudgetResumesAfterScannedCandidates(t *testing.T) {
+	const rows = `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"a","run_id":"a","created_time":"2026-09-28T10:40:00Z","latest_activity_at":"2026-09-28T12:00:00Z"},{"workspace_id":"workspace-a","project":"fixture","experiment_id":"b","run_id":"b","created_time":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T12:00:00Z"}]`
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	catalogCalls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+				strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+				return `[]`, nil
 			}
-			opts := expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 1}
-			if test.timeoutAt > 0 {
-				got, err := source.SearchCatalogExperiments(t.Context(), opts)
-				if !errors.Is(err, context.DeadlineExceeded) || len(got.Experiments) != 0 || page != test.timeoutAt {
-					t.Fatalf("expected timeout rather than an unverified page: got %+v, %v, calls=%d", got, err, page)
+			catalogCalls++
+			return rows, nil
+		},
+	}
+	result, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{
+		Start: start, End: start.Add(time.Hour), Limit: 3, ScanBudget: 2, Query: "a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.ScanLimited || !result.Truncated || len(result.Experiments) != 1 ||
+		result.Experiments[0].ExperimentID != "a" || result.ContinuationAt != "2026-09-28T12:00:00Z" ||
+		result.ContinuationID != "fixture\x00b" || catalogCalls != 1 || len(result.Warnings) == 0 {
+		t.Fatalf("budget must return matches and a safe scan cursor: result=%+v catalog calls=%d", result, catalogCalls)
+	}
+}
+
+func TestKustoCatalogRangeSparseBudgetContinuesToMatch(t *testing.T) {
+	const batch = `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"%s","run_id":"%s","created_time":"2026-09-28T10:00:00Z","latest_activity_at":"2026-09-28T12:00:00Z"}]`
+	start := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
+	calls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+				strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+				return `[]`, nil
+			}
+			calls++
+			switch calls {
+			case 1:
+				if strings.Contains(query, "experiment_cursor_at <") {
+					t.Fatal("first page unexpectedly has a cursor")
 				}
-			}
-			for i, want := range test.want {
-				page = 0
-				got, err := source.SearchCatalogExperiments(t.Context(), opts)
-				if err != nil || len(got.Experiments) != 1 || got.Experiments[0].ExperimentID != want ||
-					got.Truncated != (i < len(test.want)-1) || page != len(pages) {
-					t.Fatalf("page %d: want %q, got %+v, %v, source calls=%d", i+1, want, got, err, page)
+				return fmt.Sprintf(batch, "a", "a"), nil
+			case 2:
+				if !strings.Contains(query, "todatetime('2026-09-28T12:00:00Z')") || !strings.Contains(query, "'a'") {
+					t.Fatalf("scan cursor not pushed down: %s", query)
 				}
-				opts.CursorAt = got.Experiments[0].LatestRunAt
-				opts.CursorID = "fixture\x00" + want
+				return fmt.Sprintf(batch, "needle", "needle"), nil
+			default:
+				t.Fatal("unexpected catalog query")
+				return "", nil
 			}
-		})
+		},
+	}
+	opts := expstore.ExperimentSearchOptions{Start: start, End: start.Add(time.Hour), Limit: 2, ScanBudget: 1, Query: "needle"}
+	first, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(first.Experiments) != 0 || !first.ScanLimited ||
+		first.ContinuationAt != "2026-09-28T12:00:00Z" || first.ContinuationID != "fixture\x00a" {
+		t.Fatalf("empty budget page: %+v, %v", first, err)
+	}
+	opts.CursorAt, opts.CursorID = first.ContinuationAt, first.ContinuationID
+	next, err := source.SearchCatalogExperiments(t.Context(), opts)
+	if err != nil || len(next.Experiments) != 1 || next.Experiments[0].ExperimentID != "needle" {
+		t.Fatalf("match after empty budget page: %+v, %v", next, err)
+	}
+}
+
+func TestKustoCatalogExperimentSmallFirstBatchContinuesWithoutSkipping(t *testing.T) {
+	first := `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"a","run_id":"a","latest_activity_at":"2026-09-28T12:00:00Z"},{"workspace_id":"workspace-a","project":"fixture","experiment_id":"b","run_id":"b","latest_activity_at":"2026-09-28T11:00:00Z"}]`
+	second := `[{"workspace_id":"workspace-a","project":"fixture","experiment_id":"c","run_id":"c","latest_activity_at":"2026-09-28T10:00:00Z"}]`
+	calls := 0
+	source := KustoSource{
+		WorkspaceID: "workspace-a",
+		NativeQuery: func(_ context.Context, query string) (string, error) {
+			if strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+				return `[]`, nil
+			}
+			calls++
+			if calls == 1 && strings.Contains(query, "| take 2;") {
+				return first, nil
+			}
+			if calls == 2 && strings.Contains(query, "| take 8;") &&
+				strings.Contains(query, "experiment_cursor_at <") {
+				return second, nil
+			}
+			t.Fatalf("unexpected catalog query %d: %s", calls, query)
+			return "", nil
+		},
+	}
+	result, err := source.SearchCatalogExperiments(t.Context(), expstore.ExperimentSearchOptions{
+		Limit: 2, ScanBudget: 10, ScanBatchSize: 2,
+	})
+	if err != nil || len(result.Experiments) != 2 || result.Experiments[0].ExperimentID != "a" ||
+		result.Experiments[1].ExperimentID != "b" || !result.Truncated || result.ScanLimited || calls != 2 {
+		t.Fatalf("unexpected adaptive batch result: %+v calls=%d err=%v", result, calls, err)
 	}
 }
 

@@ -338,6 +338,7 @@ type RunSearchOptions struct {
 	End           time.Time
 	Window        time.Duration
 	Limit         int
+	ScanBudget    int
 	MinStep       *int64
 	CursorAt      string
 	CursorID      string
@@ -372,6 +373,9 @@ type RunSearchRun struct {
 type RunSearchResult struct {
 	MeasurementIndexIncomplete bool           `json:"-"`
 	WindowCoverageIncomplete   bool           `json:"-"`
+	ScanLimited                bool           `json:"-"`
+	ContinuationAt             string         `json:"-"`
+	ContinuationID             string         `json:"-"`
 	SchemaVersion              string         `json:"schema_version"`
 	GeneratedAt                string         `json:"generated_at"`
 	StorePath                  string         `json:"store_path"`
@@ -396,12 +400,15 @@ type ExperimentSearchOptions struct {
 	End           time.Time
 	Window        time.Duration
 	Limit         int
+	ScanBudget    int
+	ScanBatchSize int
 	CursorAt      string
 	CursorID      string
 }
 
 type ExperimentSummary struct {
 	ExperimentRecord
+	CatalogCursorAt string         `json:"-"`
 	RunCount        int            `json:"run_count"`
 	RunGroupCount   int            `json:"run_group_count"`
 	StateCounts     map[string]int `json:"state_counts,omitempty"`
@@ -413,6 +420,10 @@ type ExperimentSummary struct {
 type ExperimentSearchResult struct {
 	MeasurementIndexIncomplete bool                `json:"-"`
 	WindowCoverageIncomplete   bool                `json:"-"`
+	CatalogOrder               bool                `json:"-"`
+	ScanLimited                bool                `json:"-"`
+	ContinuationAt             string              `json:"-"`
+	ContinuationID             string              `json:"-"`
 	SchemaVersion              string              `json:"schema_version"`
 	GeneratedAt                string              `json:"generated_at"`
 	StorePath                  string              `json:"store_path"`

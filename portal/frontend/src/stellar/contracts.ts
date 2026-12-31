@@ -10,6 +10,8 @@ export interface ResponseMeta {
   freshness?: string;
   warnings: string[];
   next_cursor?: string;
+  continuation_reason?: string;
+  termination_reason?: string;
 }
 
 export interface ExperimentSummary {
@@ -175,6 +177,8 @@ function decodeMeta(body: JSONObject): ResponseMeta {
     freshness: [requiredString(freshness, 'state'), requiredString(freshness, 'as_of')].filter(Boolean).join(' · '),
     warnings: [...reasons, ...warnings],
     next_cursor: optionalString(body, 'next_cursor'),
+    continuation_reason: optionalString(metadata, 'continuation_reason'),
+    termination_reason: optionalString(metadata, 'termination_reason'),
   };
 }
 
