@@ -137,7 +137,7 @@ func addExpServeFlags(cmd *cobra.Command, opts *expServeOptions, includeOpen boo
 	cmd.Flags().StringVar(&opts.kustoIngestion, "kusto-ingestion", "projection", "Kusto ingestion shape: projection or remote-write")
 	cmd.Flags().StringVar(&opts.kustoSince, "kusto-since", "", "deprecated fallback lookback for live Kusto query generation; prefer --discovery-since and --target-since")
 	cmd.Flags().StringVar(&opts.kustoDiscoverySince, "discovery-since", "90d", "default lookback for broad Kusto experiment discovery")
-	cmd.Flags().StringVar(&opts.kustoMaxDiscoverySince, "max-discovery-since", "365d", "maximum allowed lookback for unscoped broad Kusto experiment discovery")
+	cmd.Flags().StringVar(&opts.kustoMaxDiscoverySince, "max-discovery-since", "365d", "maximum interval width for Kusto experiment discovery without a project filter or allowed-project list; for since, limits the lookback from now")
 	cmd.Flags().StringVar(&opts.kustoTargetSince, "target-since", "365d", "default lookback for targeted live Kusto dashboard queries")
 	cmd.Flags().IntVar(&opts.kustoTargetPoints, "kusto-target-points", 12000, "target downsampled points for live Kusto metrics queries")
 	cmd.Flags().StringVar(&opts.kustoQueryCommand, "kusto-query-command", "", "executable that runs generated KQL and emits Stellar row JSONL/JSON or Kusto REST JSON; KQL is passed on stdin unless an arg contains {query}")

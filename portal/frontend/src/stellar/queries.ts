@@ -3,6 +3,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { boardScopeKey, fetchJSON, scopedURL, useWorkspace } from '../data';
 import { stellarURL } from './api';
+import { historyRangeURL } from '../HistoryRangeControl';
 import {
   decodeExperimentPage, decodeMetricCatalog, decodeMetricSeries, decodeRunDetail, decodeRunPage,
 } from './contracts';
@@ -23,10 +24,11 @@ function useStellarQuery<T>(path: string, decode: (value: unknown) => T, enabled
   });
 }
 
-export function useExperimentsQuery(input: { q: string; project: string; cursor: string }) {
-  return useStellarQuery(stellarURL('experiments/search', {
+export function useExperimentsQuery(input: { q: string; project: string; cursor: string; range: URLSearchParams }) {
+  const path = stellarURL('experiments/search', {
     q: input.q || undefined, project: input.project || undefined, limit: 50, cursor: input.cursor || undefined,
-  }), decodeExperimentPage);
+  });
+  return useStellarQuery(historyRangeURL(path, input.range, { resetCursor: false }), decodeExperimentPage);
 }
 
 export function useLegacyExperimentResolverQuery(experimentID: string, project: string) {
@@ -55,6 +57,9 @@ export function useLegacyExperimentResolverQuery(experimentID: string, project: 
         exact.push(...lastPage.experiments.filter(experiment =>
           experiment.experiment_id === experimentID && (!project || experiment.project === project)));
       }
+      if (lastPage.termination_reason && (!project || exact.length === 0) && exact.length < 2) {
+        throw new Error('Experiment search was incomplete; narrow the time range or project before resolving this link.');
+      }
       return { ...lastPage, experiments: exact, next_cursor: undefined };
     },
     refetchOnWindowFocus: false,
@@ -73,33 +78,40 @@ const lifecycleFilters = new Map([
   ['incomplete', 'incomplete'],
 ]);
 
-export function useRunsQuery(experiment: string, input: { project: string; filter: string; cursor: string }) {
+export function useRunsQuery(experiment: string, input: {
+  project: string; filter: string; cursor: string; range: URLSearchParams;
+}) {
   const normalizedFilter = input.filter.trim().toLowerCase();
   const lifecycle = lifecycleFilters.get(normalizedFilter);
-  return useStellarQuery(stellarURL(`experiments/${segment(experiment)}/runs`, {
+  const path = stellarURL(`experiments/${segment(experiment)}/runs`, {
     project: input.project || undefined,
     q: lifecycle ? undefined : input.filter || undefined,
     lifecycle,
     limit: 100,
     cursor: input.cursor || undefined,
-  }), decodeRunPage, !!experiment);
+  });
+  return useStellarQuery(historyRangeURL(path, input.range, { resetCursor: false }), decodeRunPage, !!experiment);
 }
 
-export function useRunDetailQuery(experiment: string, runID: string, project: string) {
+function runIdentityParams(experiment: string, project: string, group: string | undefined) {
+  return {project: project || undefined, target: experiment || undefined, group};
+}
+
+export function useRunDetailQuery(experiment: string, runID: string, project: string, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}`, {
-    project: project || undefined, target: experiment,
+    ...runIdentityParams(experiment, project, group),
   }), decodeRunDetail, !!experiment && !!runID);
 }
 
-export function useRunResolverQuery(runID: string, project: string, enabled = true) {
+export function useRunResolverQuery(runID: string, project: string, enabled = true, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}`, {
-    project: project || undefined,
+    ...runIdentityParams('', project, group),
   }), decodeRunDetail, enabled && !!runID);
 }
 
-export function useMetricCatalogQuery(experiment: string, runID: string, project: string) {
+export function useMetricCatalogQuery(experiment: string, runID: string, project: string, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}/metrics`, {
-    project: project || undefined, target: experiment,
+    ...runIdentityParams(experiment, project, group),
   }), decodeMetricCatalog, !!experiment && !!runID);
 }
 
@@ -110,10 +122,9 @@ export interface SeriesRange {
   maxPoints: number;
 }
 
-export function useMetricSeriesQuery(experiment: string, runID: string, metric: string, project: string, range: SeriesRange) {
+export function useMetricSeriesQuery(experiment: string, runID: string, metric: string, project: string, range: SeriesRange, group?: string) {
   return useStellarQuery(stellarURL(`runs/${segment(runID)}/series`, {
-    project: project || undefined,
-    target: experiment,
+    ...runIdentityParams(experiment, project, group),
     metric,
     start_step: range.startStep,
     end_step: range.endStep,

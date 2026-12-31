@@ -166,10 +166,11 @@ jobs:
           cache: npm
           cache-dependency-path: portal/frontend/package-lock.json
 
-      - name: Build portal frontend
+      - name: Test and build portal frontend
         if: matrix.module == 'portal'
         run: |
           npm ci --prefix frontend
+          npm test --prefix frontend
           make frontend-build
           if [[ -n "$(git status --porcelain -- internal/portalapi/assets)" ]]; then
             echo "Embedded portal assets are stale; run make -C portal frontend-build and include the output." >&2

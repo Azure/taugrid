@@ -23,6 +23,7 @@ import (
 	"github.com/Azure/taugrid/core/queue"
 	"github.com/Azure/taugrid/core/runs"
 	"github.com/Azure/taugrid/portal/internal/expapi"
+	"github.com/Azure/taugrid/portal/internal/historyrange"
 	"github.com/Azure/taugrid/portal/internal/portal/cluster"
 	"github.com/Azure/taugrid/portal/internal/portal/cost"
 	"github.com/Azure/taugrid/portal/internal/portal/gpuinventory"
@@ -1098,6 +1099,14 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
+	if !ok {
+		return
+	}
+	if selectedRange.Custom && !selectedRange.IsHourAligned() {
+		writeScopedError(w, http.StatusBadRequest, scope, "custom cost ranges must align to whole UTC hours")
+		return
+	}
 	if s.cost.Querier == nil {
 		writeScopedError(w, http.StatusServiceUnavailable, scope, "cost board unavailable: portal started without a Kusto query command")
 		return
@@ -1113,11 +1122,12 @@ func (s *Server) handleCost(w http.ResponseWriter, r *http.Request) {
 		Namespace:    namespaceScope,
 		Cluster:      clusterScope,
 		CostDatabase: s.cost.CostDatabase,
+		Start:        selectedRange.Start,
+		End:          selectedRange.End,
+		CustomRange:  selectedRange.Custom,
 	}
-	if window := q.Get("window"); window != "" {
-		if d, err := time.ParseDuration(window); err == nil {
-			opts.Window = d
-		}
+	if selectedRange.Window > 0 && !selectedRange.Custom {
+		opts.Window = selectedRange.Window
 	}
 	if threshold := q.Get("idle-threshold"); threshold != "" {
 		if v, err := strconv.ParseFloat(threshold, 64); err == nil {
@@ -1139,12 +1149,25 @@ func workloadMetricsNamespace(scope WorkspaceScope) string {
 	return scope.Namespace
 }
 
+func parsePortalHistoryRange(w http.ResponseWriter, r *http.Request, scope WorkspaceScope, allowSince bool) (historyrange.Range, bool) {
+	selectedRange, err := historyrange.Parse(r.URL.Query(), allowSince)
+	if err != nil {
+		writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+		return historyrange.Range{}, false
+	}
+	return selectedRange, true
+}
+
 func (s *Server) handleRay(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	scope, ok := s.localWorkspaceScope(w, r)
+	if !ok {
+		return
+	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
 	if !ok {
 		return
 	}
@@ -1166,19 +1189,31 @@ func (s *Server) handleRay(w http.ResponseWriter, r *http.Request) {
 		historyCluster = s.singleWorkspaceScope.Cluster
 		historyNamespace = s.singleWorkspaceScope.Namespace
 	}
+	historyScope := runs.HistoryScope{
+		Table: s.runs.HistoryTable, Cluster: historyCluster, Namespace: historyNamespace,
+		WorkspaceID: historyWorkspaceID, Kind: "RayJob", Start: selectedRange.Start, End: selectedRange.End,
+		Limit: s.runs.HistoryLimit,
+	}
+	if s.runs.History == nil && r.URL.Query().Has("cursor") {
+		writeScopedError(w, http.StatusServiceUnavailable, scope, "durable history is unavailable; cannot continue history pagination")
+		return
+	}
+	if s.runs.History != nil {
+		if err := s.decodeHistoryCursor(r.URL.Query(), "ray", &historyScope, &selectedRange); err != nil {
+			writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+			return
+		}
+	}
 	snapshot, err := ray.Board(r.Context(), s.ray.Reader, ray.Options{
-		Namespace: namespace,
-		History:   s.runs.History,
-		HistoryScope: runs.HistoryScope{
-			Table:       s.runs.HistoryTable,
-			Cluster:     historyCluster,
-			Namespace:   historyNamespace,
-			WorkspaceID: historyWorkspaceID,
-			Limit:       s.runs.HistoryLimit,
-		},
+		Namespace: namespace, History: s.runs.History, HistoryScope: historyScope,
 	})
 	if err != nil {
 		writeScopedError(w, http.StatusBadGateway, scope, err.Error())
+		return
+	}
+	snapshot.HistoryNextCursor, err = s.encodeHistoryCursor("ray", historyScope, selectedRange, snapshot.HistoryNext)
+	if err != nil {
+		writeScopedError(w, http.StatusInternalServerError, scope, err.Error())
 		return
 	}
 	writeScopedJSON(w, http.StatusOK, snapshot, scope, dataState(snapshot.Total == 0 && len(snapshot.History) == 0))
@@ -1190,6 +1225,10 @@ func (s *Server) handleRayHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, ok := s.localWorkspaceScope(w, r)
+	if !ok {
+		return
+	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
 	if !ok {
 		return
 	}
@@ -1206,6 +1245,7 @@ func (s *Server) handleRayHistory(w http.ResponseWriter, r *http.Request) {
 	historyScope := runs.HistoryScope{
 		Table: s.runs.HistoryTable, Cluster: scope.Cluster, Namespace: scope.Namespace,
 		LocalQueue: scope.LocalQueue, WorkspaceID: scope.WorkspaceID, Kind: "RayJob", Limit: s.runs.HistoryLimit,
+		Start: selectedRange.Start, End: selectedRange.End,
 	}
 	if !scope.Managed {
 		historyScope.Cluster = s.singleWorkspaceScope.Cluster
@@ -1299,6 +1339,10 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	selectedRange, ok := parsePortalHistoryRange(w, r, scope, false)
+	if !ok {
+		return
+	}
 	if s.runs.Reader == nil {
 		writeScopedError(w, http.StatusServiceUnavailable, scope, "runs board unavailable: portal started without Kubernetes access")
 		return
@@ -1317,22 +1361,38 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		historyCluster = s.singleWorkspaceScope.Cluster
 		historyNamespace = s.singleWorkspaceScope.Namespace
 	}
+	historyScope := runs.HistoryScope{
+		Table: s.runs.HistoryTable, Cluster: historyCluster, Namespace: historyNamespace,
+		LocalQueue: scope.LocalQueue, WorkspaceID: historyWorkspaceID, Start: selectedRange.Start, End: selectedRange.End,
+		Limit: s.runs.HistoryLimit,
+	}
+	if historyScope.Namespace == "" {
+		historyScope.Namespace = namespace
+	}
+	if s.runs.History == nil && r.URL.Query().Has("cursor") {
+		writeScopedError(w, http.StatusServiceUnavailable, scope, "durable history is unavailable; cannot continue history pagination")
+		return
+	}
+	if s.runs.History != nil {
+		if err := s.decodeHistoryCursor(r.URL.Query(), "runs", &historyScope, &selectedRange); err != nil {
+			writeScopedError(w, http.StatusBadRequest, scope, err.Error())
+			return
+		}
+	}
 	snapshot, err := runs.Board(r.Context(), s.runs.Reader, runs.Options{
 		Namespace:         namespace,
 		Queue:             scope.LocalQueue,
 		ExperimentSurface: s.experimentSurface(scope),
 		History:           s.runs.History,
-		HistoryScope: runs.HistoryScope{
-			Table:       s.runs.HistoryTable,
-			Cluster:     historyCluster,
-			Namespace:   historyNamespace,
-			LocalQueue:  scope.LocalQueue,
-			WorkspaceID: historyWorkspaceID,
-			Limit:       s.runs.HistoryLimit,
-		},
+		HistoryScope:      historyScope,
 	})
 	if err != nil {
 		writeScopedError(w, http.StatusBadGateway, scope, err.Error())
+		return
+	}
+	snapshot.HistoryNextCursor, err = s.encodeHistoryCursor("runs", historyScope, selectedRange, snapshot.HistoryNext)
+	if err != nil {
+		writeScopedError(w, http.StatusInternalServerError, scope, err.Error())
 		return
 	}
 	s.annotateMultiKueueRuns(r.Context(), &snapshot, namespace)

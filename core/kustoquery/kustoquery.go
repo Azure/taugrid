@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/Azure/taugrid/core/expkusto"
+	"github.com/Azure/taugrid/core/internal/kql"
 )
 
 var ErrNoQueryCommand = errors.New("no kusto query command configured")
@@ -99,7 +100,7 @@ func expandArgs(args []string, endpoint, database, query string) ([]string, bool
 }
 
 func QuoteString(s string) string {
-	return "@'" + strings.ReplaceAll(s, "'", "''") + "'"
+	return kql.QuoteString(s)
 }
 
 func ParseRows(raw []byte) ([]Row, error) {

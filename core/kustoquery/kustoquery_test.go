@@ -215,6 +215,8 @@ func TestQuoteString(t *testing.T) {
 		"a'b'c":   "@'a''b''c'",
 		`node\`:   "@'node\\'",
 		`a\' | x`: "@'a\\'' | x'",
+		"a\nb":    `@'a' '\u000a' @'b'`,
+		"\x00":    `@'' '\u0000' @''`,
 	}
 	for in, want := range cases {
 		if got := QuoteString(in); got != want {

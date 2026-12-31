@@ -3,7 +3,10 @@
 
 package expstore
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 const (
 	SchemaVersion = "expstore.v5"
@@ -204,16 +207,19 @@ type EventRecord struct {
 }
 
 type RecordRunDataOptions struct {
-	Run             RunRecord
-	RunContext      *RunContextRecord
-	Configs         []ConfigRecord
-	Tags            []TagRecord
-	Artifacts       []ArtifactRecord
-	MetricFiles     []MetricFileRecord
-	MetricSummaries []MetricSummaryRecord
-	IdempotencyKey  string
-	Command         string
-	RequestHash     string
+	Run              RunRecord
+	RunContext       *RunContextRecord
+	Configs          []ConfigRecord
+	Tags             []TagRecord
+	Artifacts        []ArtifactRecord
+	MetricFiles      []MetricFileRecord
+	MetricSummaries  []MetricSummaryRecord
+	MetricRowsByFile map[string][]MetricRow `json:"-"`
+	IdempotencyKey   string
+	Command          string
+	RequestHash      string
+	// CreatedAtIsRegistration marks a generated creation timestamp on a newly inserted run.
+	CreatedAtIsRegistration bool `json:",omitempty"`
 }
 
 type RecordRunDataResult struct {
@@ -311,20 +317,34 @@ type RunSearchOptions struct {
 	Target            string
 	ExactExperimentID string
 	ExactRunID        string
-	Workspace         string
-	Query             string
-	Project           string
-	RunGroupID        string
-	State             string
-	Lifecycle         string
-	Tags              map[string]string
-	MetricNames       []string
-	MetricFilters     []MetricFilter
-	Since             string
-	Limit             int
-	MinStep           *int64
-	CursorAt          string
-	CursorID          string
+	// ExactRunGroupID distinguishes an omitted group from the empty legacy group.
+	ExactRunGroupID *string
+	// ExactRead resolves ExactRunID within the authorized scope without
+	// the source's implicit discovery lookback. It is for detail, metric
+	// catalog, and series reads of an already-selected run; it cannot be
+	// combined with time bounds or cursors.
+	ExactRead     bool
+	Workspace     string
+	Query         string
+	Project       string
+	RunGroupID    string
+	State         string
+	Lifecycle     string
+	Tags          map[string]string
+	MetricNames   []string
+	MetricFilters []MetricFilter
+	Since         string
+	Start         time.Time
+	End           time.Time
+	Window        time.Duration
+	Limit         int
+	ScanBudget    int
+	MinStep       *int64
+	CursorAt      string
+	CursorID      string
+
+	// Nil keeps the legacy cursor boundary; a pointer to "" selects the empty group.
+	CursorRunGroupID *string
 }
 
 type RunClassification struct {
@@ -341,6 +361,7 @@ type SuccessOptions struct {
 
 type RunSearchRun struct {
 	RunRecord
+	WorkspaceID    string                `json:"-"`
 	LifecycleState string                `json:"lifecycle_state"`
 	Successful     bool                  `json:"successful"`
 	SuccessReasons []string              `json:"success_reasons,omitempty"`
@@ -350,14 +371,19 @@ type RunSearchRun struct {
 }
 
 type RunSearchResult struct {
-	SchemaVersion string         `json:"schema_version"`
-	GeneratedAt   string         `json:"generated_at"`
-	StorePath     string         `json:"store_path"`
-	Target        string         `json:"target,omitempty"`
-	Total         int            `json:"total"`
-	Truncated     bool           `json:"truncated,omitempty"`
-	Runs          []RunSearchRun `json:"runs"`
-	Warnings      []string       `json:"warnings,omitempty"`
+	MeasurementIndexIncomplete bool           `json:"-"`
+	WindowCoverageIncomplete   bool           `json:"-"`
+	ScanLimited                bool           `json:"-"`
+	ContinuationAt             string         `json:"-"`
+	ContinuationID             string         `json:"-"`
+	SchemaVersion              string         `json:"schema_version"`
+	GeneratedAt                string         `json:"generated_at"`
+	StorePath                  string         `json:"store_path"`
+	Target                     string         `json:"target,omitempty"`
+	Total                      int            `json:"total"`
+	Truncated                  bool           `json:"truncated,omitempty"`
+	Runs                       []RunSearchRun `json:"runs"`
+	Warnings                   []string       `json:"warnings,omitempty"`
 }
 
 type ExperimentSearchOptions struct {
@@ -370,13 +396,19 @@ type ExperimentSearchOptions struct {
 	MetricNames   []string
 	MetricFilters []MetricFilter
 	Since         string
+	Start         time.Time
+	End           time.Time
+	Window        time.Duration
 	Limit         int
+	ScanBudget    int
+	ScanBatchSize int
 	CursorAt      string
 	CursorID      string
 }
 
 type ExperimentSummary struct {
 	ExperimentRecord
+	CatalogCursorAt string         `json:"-"`
 	RunCount        int            `json:"run_count"`
 	RunGroupCount   int            `json:"run_group_count"`
 	StateCounts     map[string]int `json:"state_counts,omitempty"`
@@ -386,13 +418,19 @@ type ExperimentSummary struct {
 }
 
 type ExperimentSearchResult struct {
-	SchemaVersion string              `json:"schema_version"`
-	GeneratedAt   string              `json:"generated_at"`
-	StorePath     string              `json:"store_path"`
-	Total         int                 `json:"total"`
-	Truncated     bool                `json:"truncated,omitempty"`
-	Experiments   []ExperimentSummary `json:"experiments"`
-	Warnings      []string            `json:"warnings,omitempty"`
+	MeasurementIndexIncomplete bool                `json:"-"`
+	WindowCoverageIncomplete   bool                `json:"-"`
+	CatalogOrder               bool                `json:"-"`
+	ScanLimited                bool                `json:"-"`
+	ContinuationAt             string              `json:"-"`
+	ContinuationID             string              `json:"-"`
+	SchemaVersion              string              `json:"schema_version"`
+	GeneratedAt                string              `json:"generated_at"`
+	StorePath                  string              `json:"store_path"`
+	Total                      int                 `json:"total"`
+	Truncated                  bool                `json:"truncated,omitempty"`
+	Experiments                []ExperimentSummary `json:"experiments"`
+	Warnings                   []string            `json:"warnings,omitempty"`
 }
 
 type QueryResult struct {

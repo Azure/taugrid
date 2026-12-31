@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/core/exptelemetry"
 	"github.com/Azure/taugrid/portal/internal/expstore"
 )
 
@@ -57,6 +58,9 @@ func withRunSource(result expstore.RunSearchResult, source string) runSearchResp
 }
 
 func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.RunSearchOptions) (runSearchResponse, error) {
+	if err := s.validateLegacyWindowMetricFilters(source, opts.Start, opts.MetricNames, opts.MetricFilters); err != nil {
+		return runSearchResponse{}, err
+	}
 	localSearch := func() (runSearchResponse, error) {
 		store, err := expstore.Open(ctx, s.storeRoot)
 		if err != nil {
@@ -67,7 +71,12 @@ func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.Ru
 		return withRunSource(result, "local"), err
 	}
 	kustoSearch := func() (runSearchResponse, error) {
-		result, err := s.baseKustoSource().SearchRuns(ctx, opts)
+		kusto := s.baseKustoSource()
+		search := kusto.SearchRuns
+		if source == "auto" {
+			search = kusto.SearchRunsForMerge
+		}
+		result, err := search(ctx, opts)
 		return withRunSource(result, "kusto"), err
 	}
 	switch source {
@@ -78,7 +87,7 @@ func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.Ru
 	case "auto":
 		result, warnings, err := searchAutoSources(ctx, s.hasKustoSource(), "run", localSearch, kustoSearch,
 			func(local, kusto runSearchResponse) runSearchResponse {
-				return mergeRunSearchResults(local, kusto, opts.Limit)
+				return mergeRunSearchResults(local, kusto, opts.Workspace, opts.Limit)
 			})
 		result.Warnings = append(result.Warnings, warnings...)
 		return result, err
@@ -87,7 +96,15 @@ func (s *Server) searchRuns(ctx context.Context, source string, opts expstore.Ru
 	}
 }
 
-func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchResponse {
+func (s *Server) validateLegacyWindowMetricFilters(source string, start time.Time, names []string, filters []expstore.MetricFilter) error {
+	if !start.IsZero() && (source == "kusto" || source == "auto") && s.hasKustoRemoteQuery() &&
+		(len(names) > 0 || len(filters) > 0) {
+		return fmt.Errorf("%w: legacy remote Stellar search does not support exact window metric filters; use the typed v2 API", expstore.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func mergeRunSearchResults(local, kusto runSearchResponse, localWorkspace string, limit int) runSearchResponse {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -95,9 +112,14 @@ func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchR
 		limit = 1000
 	}
 	runs := append([]sourcedRun{}, local.Runs...)
-	seen := make(map[string]bool, len(runs))
+	seen := make(map[runMergeIdentity]bool, len(runs))
 	for _, run := range runs {
-		seen[runSearchIdentity(run)] = true
+		key := runSearchIdentity(run)
+		if key.workspace == "" {
+			// Workspace-scoped local search already admits runs without a workspace tag.
+			key.workspace = localWorkspace
+		}
+		seen[key] = true
 	}
 	added, duplicates := 0, 0
 	for _, run := range kusto.Runs {
@@ -147,6 +169,19 @@ func mergeRunSearchResults(local, kusto runSearchResponse, limit int) runSearchR
 	}
 }
 
-func runSearchIdentity(run sourcedRun) string {
-	return strings.TrimSpace(run.Project) + "\x00" + strings.TrimSpace(run.RunID)
+type runMergeIdentity struct {
+	workspace, project, experiment, group, runID string
+}
+
+func runSearchIdentity(run sourcedRun) runMergeIdentity {
+	workspace := strings.TrimSpace(run.WorkspaceID)
+	if workspace == "" {
+		workspace = strings.TrimSpace(run.Tags[exptelemetry.TauWorkspaceTag])
+	}
+	group := strings.TrimSpace(run.RunGroupID)
+	experimentID := strings.TrimSpace(run.ExperimentID)
+	if experimentID == "" {
+		experimentID = group
+	}
+	return runMergeIdentity{workspace: workspace, project: strings.TrimSpace(run.Project), experiment: experimentID, group: group, runID: strings.TrimSpace(run.RunID)}
 }

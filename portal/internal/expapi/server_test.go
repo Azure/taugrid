@@ -166,18 +166,24 @@ func TestDashboardShapedAndAliasRoutesAdvertiseDeprecation(t *testing.T) {
 }
 
 type stubV2CatalogSource struct {
-	experimentCalls int
-	experiments     []expstore.ExperimentSummary
-	experimentErr   error
-	runs            runSearchResponse
-	runErr          error
-	lastRunOpts     expstore.RunSearchOptions
+	experimentCalls    int
+	experiments        []expstore.ExperimentSummary
+	experimentResult   *v2ExperimentCatalogResult
+	experimentErr      error
+	lastExperimentOpts expstore.ExperimentSearchOptions
+	runs               runSearchResponse
+	runErr             error
+	lastRunOpts        expstore.RunSearchOptions
 }
 
 func (s *stubV2CatalogSource) searchExperiments(_ context.Context, source string, opts expstore.ExperimentSearchOptions) (v2ExperimentCatalogResult, error) {
 	s.experimentCalls++
+	s.lastExperimentOpts = opts
 	if s.experimentErr != nil {
 		return v2ExperimentCatalogResult{}, s.experimentErr
+	}
+	if s.experimentResult != nil {
+		return *s.experimentResult, nil
 	}
 	if s.experiments != nil {
 		return v2ExperimentCatalogResult{
@@ -199,6 +205,50 @@ func (s *stubV2CatalogSource) searchExperiments(_ context.Context, source string
 	}, nil
 }
 
+func TestV2LocalScanContinuationPreservesCoverageWarnings(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{
+		experimentResult: &v2ExperimentCatalogResult{
+			ServedSources: []string{"local"},
+			Result: expstore.ExperimentSearchResult{
+				Truncated: true, ScanLimited: true, ContinuationAt: "2026-09-10T18:05:00Z",
+				ContinuationID: "project-alpha\x00exp-1", Warnings: []string{"index unavailable"},
+			},
+		},
+		runs: runSearchResponse{
+			RunSearchResult: expstore.RunSearchResult{
+				Truncated: true, ScanLimited: true, ContinuationAt: "2026-09-10T18:05:00Z",
+				ContinuationID: "project-alpha\x00run-1", Warnings: []string{"index unavailable"},
+			},
+			Runs: []sourcedRun{},
+		},
+	}
+	server.v2Catalog = catalog
+	for _, path := range []string{
+		"/api/v2/stellar/experiments/search?project=project-alpha",
+		"/api/v2/stellar/experiments/exp-1/runs?project=project-alpha",
+	} {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", path, rec.Code, rec.Body.String())
+		}
+		var page struct {
+			Metadata   v2Metadata `json:"metadata"`
+			NextCursor string     `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.NextCursor == "" || !page.Metadata.Partial || page.Metadata.ContinuationReason != "scan_budget" || len(page.Metadata.Warnings) == 0 {
+			t.Fatalf("%s: unexpected continuation metadata: %+v", path, page)
+		}
+	}
+}
+
 func (s *stubV2CatalogSource) searchRuns(_ context.Context, _ string, opts expstore.RunSearchOptions) (runSearchResponse, error) {
 	s.lastRunOpts = opts
 	if s.runErr != nil {
@@ -216,6 +266,50 @@ func (s *stubV2CatalogSource) searchRuns(_ context.Context, _ string, opts expst
 		filtered.Runs = append(filtered.Runs, run)
 	}
 	return filtered, nil
+}
+
+func TestV2KustoRunPaginationPartialMetadata(t *testing.T) {
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs := make([]sourcedRun, 1000)
+	for i := range runs {
+		runs[i] = sourcedRun{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{
+			Project: "project-a", ExperimentID: "experiment-a", RunID: fmt.Sprintf("run-%04d", i),
+			CreatedAt: "2026-09-18T12:00:00Z",
+		}}, Source: "kusto"}
+	}
+	source := &stubV2CatalogSource{runs: runSearchResponse{
+		RunSearchResult: expstore.RunSearchResult{Truncated: true}, Runs: runs,
+	}}
+	server.v2Catalog = source
+	request := func() v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/v2/stellar/experiments/experiment-a/runs?limit=50", nil))
+		var page v2RunListResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	page := request()
+	if len(page.Runs) != 50 || page.NextCursor == "" || page.Metadata.Partial || page.Metadata.ContinuationReason != "page" {
+		t.Fatalf("normal continuation marked partial: %+v", page)
+	}
+	source.runs.WindowCoverageIncomplete = true
+	page = request()
+	if page.NextCursor == "" || !page.Metadata.Partial {
+		t.Fatalf("incomplete coverage not marked partial: %+v", page)
+	}
+	source.runs.WindowCoverageIncomplete = false
+	source.runs.Runs = runs[:1]
+	page = request()
+	if page.NextCursor != "" || !page.Metadata.Partial {
+		t.Fatalf("unrecoverable truncation not marked partial: %+v", page)
+	}
 }
 
 func TestV2PaginationOrdersFractionalSecondsChronologically(t *testing.T) {
@@ -308,6 +402,156 @@ func TestV2ExperimentSearchPaginatesWithValidatedOpaqueCursor(t *testing.T) {
 	}
 }
 
+func TestV2CursorsBindAbsoluteRangesAndPreserveNoRangeCompatibility(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/api/v2/stellar/experiments/search"
+	runPath := "/api/v2/stellar/experiments/experiment-alpha/runs"
+	absolute := "?start=2026-09-18T10:00:00Z&end=2026-09-18T11:00:00Z"
+	other := "?start=2026-09-18T11:00:00Z&end=2026-09-18T12:00:00Z"
+	for _, path := range []string{base, runPath} {
+		t.Run(path, func(t *testing.T) {
+			first := httptest.NewRequest(http.MethodGet, path+absolute, nil)
+			otherRequest := httptest.NewRequest(http.MethodGet, path+other, nil)
+			none := httptest.NewRequest(http.MethodGet, path, nil)
+			since := httptest.NewRequest(http.MethodGet, path+"?since=1d", nil)
+			var hashes []string
+			for _, request := range []*http.Request{first, otherRequest, none, since} {
+				if path == base {
+					opts, err := experimentSearchOptionsFromRequest(request, DefaultWorkspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hashes = append(hashes, v2ExperimentFilterHash("local", DefaultWorkspace, opts))
+				} else {
+					opts, err := runSearchOptionsFromRequest(request, DefaultWorkspace)
+					if err != nil {
+						t.Fatal(err)
+					}
+					hashes = append(hashes, v2RunFilterHash("local", DefaultWorkspace, opts))
+				}
+			}
+			for i := 1; i < len(hashes); i++ {
+				if hashes[0] == hashes[i] {
+					t.Fatalf("absolute range shared cursor identity with request %d: %s", i, hashes[0])
+				}
+			}
+			token, err := server.encodeV2Cursor(v2CursorPayload{
+				Version: 2, FilterHash: hashes[0], SortAt: "2026-09-18T12:00:00Z", ItemID: "item",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := server.decodeV2Cursor(token, hashes[0]); err != nil {
+				t.Fatalf("same range cursor rejected: %v", err)
+			}
+			if _, err := server.decodeV2Cursor(token, hashes[1]); err == nil {
+				t.Fatal("a cursor was reused across different absolute ranges")
+			}
+			emptyToken, err := server.encodeV2Cursor(v2CursorPayload{
+				Version: 2, FilterHash: hashes[2], SortAt: "2026-09-18T12:00:00Z", ItemID: "item",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := server.decodeV2Cursor(emptyToken, hashes[2]); err != nil {
+				t.Fatalf("no-range cursor rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestV2RangeCursorMismatchReturnsInvalidCursor(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{
+		experiments: []expstore.ExperimentSummary{
+			{ExperimentRecord: expstore.ExperimentRecord{ExperimentID: "a", UpdatedAt: "2026-09-18T12:00:00Z"}},
+			{ExperimentRecord: expstore.ExperimentRecord{ExperimentID: "b", UpdatedAt: "2026-09-18T11:00:00Z"}},
+		},
+		runs: runSearchResponse{
+			RunSearchResult: expstore.RunSearchResult{Total: 2},
+			Runs: []sourcedRun{
+				{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{RunID: "a", ExperimentID: "experiment-alpha", CreatedAt: "2026-09-18T12:00:00Z"}}, Source: "local"},
+				{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{RunID: "b", ExperimentID: "experiment-alpha", CreatedAt: "2026-09-18T11:00:00Z"}}, Source: "local"},
+			},
+		},
+	}
+	server.v2Catalog = catalog
+	for _, path := range []string{"/api/v2/stellar/experiments/search", "/api/v2/stellar/experiments/experiment-alpha/runs"} {
+		t.Run(path, func(t *testing.T) {
+			request := func(query string) *httptest.ResponseRecorder {
+				recorder := httptest.NewRecorder()
+				server.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path+"?"+query, nil))
+				return recorder
+			}
+			bounds := "start=2026-09-18T10:00:00Z&end=2026-09-18T11:00:00Z"
+			first := request(bounds + "&limit=1")
+			var page struct {
+				NextCursor string `json:"next_cursor"`
+			}
+			if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+				t.Fatalf("initial page: %d %s", first.Code, first.Body.String())
+			}
+			same := request(bounds + "&limit=1&cursor=" + url.QueryEscape(page.NextCursor))
+			if same.Code != http.StatusOK {
+				t.Fatalf("same-range cursor: %d %s", same.Code, same.Body.String())
+			}
+			for _, changed := range []string{
+				"start=2026-09-18T11:00:00Z&end=2026-09-18T12:00:00Z",
+				"start=2026-09-18T10:00:00Z&end=2026-09-18T12:00:00Z",
+				"since=1d",
+				"",
+			} {
+				result := request(changed + "&limit=1&cursor=" + url.QueryEscape(page.NextCursor))
+				var envelope v2ErrorEnvelope
+				if result.Code != http.StatusBadRequest || json.Unmarshal(result.Body.Bytes(), &envelope) != nil || envelope.Error.Code != "INVALID_CURSOR" {
+					t.Fatalf("changed range %q: %d %s", changed, result.Code, result.Body.String())
+				}
+			}
+			t.Run("relative window", func(t *testing.T) {
+				getBounds := func() (time.Time, time.Time) {
+					if strings.HasSuffix(path, "/runs") {
+						return catalog.lastRunOpts.Start, catalog.lastRunOpts.End
+					}
+					return catalog.lastExperimentOpts.Start, catalog.lastExperimentOpts.End
+				}
+				first := request("window=168h&limit=1")
+				var page struct {
+					NextCursor string `json:"next_cursor"`
+				}
+				if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+					t.Fatalf("first window page: %d %s", first.Code, first.Body.String())
+				}
+				start, end := getBounds()
+				if end.Sub(start) != 168*time.Hour {
+					t.Fatalf("window duration = %v", end.Sub(start))
+				}
+				cursor := "&limit=1&cursor=" + url.QueryEscape(page.NextCursor)
+				next := request("window=168h0m" + cursor)
+				if next.Code != http.StatusOK {
+					t.Fatalf("next window page: %d %s", next.Code, next.Body.String())
+				}
+				nextStart, nextEnd := getBounds()
+				if !start.Equal(nextStart) || !end.Equal(nextEnd) {
+					t.Fatalf("window advanced during paging: (%v, %v) -> (%v, %v)", start, end, nextStart, nextEnd)
+				}
+				for _, changed := range []string{"window=24h", bounds, "since=1d", ""} {
+					result := request(changed + cursor)
+					var envelope v2ErrorEnvelope
+					if result.Code != http.StatusBadRequest || json.Unmarshal(result.Body.Bytes(), &envelope) != nil || envelope.Error.Code != "INVALID_CURSOR" {
+						t.Fatalf("changed window %q: %d %s", changed, result.Code, result.Body.String())
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestV2CursorRejectsPublicDerivedAndMalformedTokens(t *testing.T) {
 	privateKey := []byte("0123456789abcdef0123456789abcdef")
 	server, err := NewServer(Options{
@@ -377,6 +621,18 @@ func TestV2CursorRejectsPublicDerivedAndMalformedTokens(t *testing.T) {
 		t.Fatalf("legacy cursor was accepted: status=%d calls=%d body=%s",
 			rec.Code, catalog.experimentCalls, rec.Body.String())
 	}
+	payload.Version = 3
+	previous, err := server.encodeV2Cursor(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(
+		http.MethodGet, "/api/v2/stellar/experiments/search?cursor="+url.QueryEscape(previous), nil))
+	if rec.Code != http.StatusBadRequest || catalog.experimentCalls != 0 {
+		t.Fatalf("previous ordering cursor was accepted: status=%d calls=%d body=%s",
+			rec.Code, catalog.experimentCalls, rec.Body.String())
+	}
 }
 
 func TestNewServerRejectsShortCursorSigningKey(t *testing.T) {
@@ -384,6 +640,32 @@ func TestNewServerRejectsShortCursorSigningKey(t *testing.T) {
 		StorePath: seedExpAPIStore(t, 1), CursorSigningKey: []byte("too-short"),
 	}); err == nil || !strings.Contains(err.Error(), "at least 32 bytes") {
 		t.Fatalf("short cursor signing key error = %v", err)
+	}
+}
+
+func TestV2CursorRemainsCompatibleWithExistingSignature(t *testing.T) {
+	key := []byte("0123456789abcdef0123456789abcdef")
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 1), CursorSigningKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := v2CursorPayload{
+		Version: 2, FilterHash: strings.Repeat("a", sha256.Size*2), SortAt: "2026-09-18T12:00:00Z",
+		Project: "project-a", ItemID: "run-a",
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(body)
+	existing := base64.RawURLEncoding.EncodeToString(append(body, mac.Sum(nil)...))
+	decoded, err := server.decodeV2Cursor(existing, payload.FilterHash)
+	if err != nil || decoded == nil || decoded.ItemID != payload.ItemID {
+		t.Fatalf("existing v2 cursor = %+v, %v", decoded, err)
+	}
+	if _, err := server.DecodeScopedCursor("tau.portal.history.v2", existing); err == nil {
+		t.Fatal("v2 cursor accepted in history domain")
 	}
 }
 
@@ -422,6 +704,226 @@ func TestV2ExperimentCursorKeepsSameIDAcrossProjectsReachable(t *testing.T) {
 	}
 }
 
+func TestV2ExperimentSearchCapsResultsAcrossPages(t *testing.T) {
+	testV2ExperimentResultLimit(t, 1001, "result_limit")
+}
+
+func TestV2ExperimentSearchDoesNotClaimMoreAtExactResultLimit(t *testing.T) {
+	testV2ExperimentResultLimit(t, 1000, "")
+}
+
+func testV2ExperimentResultLimit(t *testing.T, count int, expectedTermination string) {
+	t.Helper()
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	experiments := make([]expstore.ExperimentSummary, count)
+	for i := range experiments {
+		experiments[i].ExperimentRecord = expstore.ExperimentRecord{
+			Project: "project-a", ExperimentID: fmt.Sprintf("exp-%04d", i), UpdatedAt: "2026-09-18T12:00:00Z",
+		}
+	}
+	server.v2Catalog = &stubV2CatalogSource{experiments: experiments}
+	cursor := ""
+	total := 0
+	for page := 0; page < 20; page++ {
+		path := "/api/v2/stellar/experiments/search?limit=50"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var result v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("page %d: status=%d body=%s", page, rec.Code, rec.Body.String())
+		}
+		total += len(result.Experiments)
+		cursor = result.NextCursor
+		if page < 19 && (cursor == "" || result.Metadata.TerminationReason != "") {
+			t.Fatalf("page %d ended early: %+v", page, result.Metadata)
+		}
+		if page == 19 && (cursor != "" || result.Metadata.TerminationReason != expectedTermination ||
+			result.Metadata.Partial != (expectedTermination != "")) {
+			t.Fatalf("unexpected final page metadata: %+v", result.Metadata)
+		}
+	}
+	if total != 1000 {
+		t.Fatalf("returned %d experiments, want 1000", total)
+	}
+}
+
+func TestV2KustoExperimentScanBudgetIsExplicit(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		ServedSources: []string{"kusto"},
+		Result: expstore.ExperimentSearchResult{
+			Truncated: true, ScanLimited: true, Warnings: []string{"narrow the search"},
+		},
+	}}
+	server.v2Catalog = catalog
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/experiments/search?source=kusto", nil))
+	var result v2ExperimentSearchResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+		result.Metadata.TerminationReason != "scan_budget" || !result.Metadata.Partial || result.NextCursor != "" {
+		t.Fatalf("unexpected budget response: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if catalog.lastExperimentOpts.Limit != 51 || catalog.lastExperimentOpts.ScanBudget != 2000 ||
+		catalog.lastExperimentOpts.ScanBatchSize != 128 {
+		t.Fatalf("unexpected source limits: %+v", catalog.lastExperimentOpts)
+	}
+}
+
+func TestV2KustoCatalogOrderAndResumableBudget(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		ServedSources: []string{"kusto"},
+		Result: expstore.ExperimentSearchResult{
+			CatalogOrder: true, Truncated: true, ScanLimited: true,
+			ContinuationAt: "2026-09-28T09:00:00Z", ContinuationID: "p\x00scanned",
+			Experiments: []expstore.ExperimentSummary{
+				{ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "b"}, LatestRunAt: "2026-09-28T10:40:00Z", CatalogCursorAt: "2026-09-28T10:40:00Z"},
+				{ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "a"}, LatestRunAt: "2026-09-28T10:10:00Z", CatalogCursorAt: "2026-09-28T12:00:00Z"},
+			},
+		},
+	}}
+	server.v2Catalog = catalog
+	request := func(cursor string) v2ExperimentSearchResponse {
+		t.Helper()
+		path := "/api/v2/stellar/experiments/search?source=kusto&window=24h&limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var result v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return result
+	}
+	first := request("")
+	if len(first.Experiments) != 1 || first.Experiments[0].ExperimentID != "a" ||
+		first.Experiments[0].LatestRunAt != "2026-09-28T10:10:00Z" || first.NextCursor == "" ||
+		catalog.lastExperimentOpts.ScanBatchSize != 64 {
+		t.Fatalf("catalog ordering was not preserved: %+v", first)
+	}
+	catalog.experimentResult.Result = expstore.ExperimentSearchResult{
+		CatalogOrder: true, Truncated: true, ScanLimited: true,
+		ContinuationAt: "2026-09-28T11:00:00Z", ContinuationID: "p\x00scanned",
+	}
+	empty := request(first.NextCursor)
+	if catalog.lastExperimentOpts.CursorAt != "2026-09-28T12:00:00Z" ||
+		catalog.lastExperimentOpts.CursorID != "p\x00a" || len(empty.Experiments) != 0 ||
+		empty.NextCursor == "" || empty.Metadata.ContinuationReason != "scan_budget" || !empty.Metadata.Partial {
+		t.Fatalf("unsafe empty-page continuation: %+v", empty)
+	}
+	catalog.experimentResult.Result = expstore.ExperimentSearchResult{
+		CatalogOrder: true, Experiments: []expstore.ExperimentSummary{{
+			ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "b"},
+			LatestRunAt:      "2026-09-28T10:40:00Z", CatalogCursorAt: "2026-09-28T10:40:00Z",
+		}},
+	}
+	last := request(empty.NextCursor)
+	if catalog.lastExperimentOpts.CursorAt != "2026-09-28T11:00:00Z" ||
+		catalog.lastExperimentOpts.CursorID != "p\x00scanned" ||
+		len(last.Experiments) != 1 || last.Experiments[0].ExperimentID != "b" || last.NextCursor != "" {
+		t.Fatalf("match after empty page was skipped: %+v", last)
+	}
+}
+
+func TestV2ExperimentRejectsChangedSourceOrder(t *testing.T) {
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &stubV2CatalogSource{experimentResult: &v2ExperimentCatalogResult{
+		Result: expstore.ExperimentSearchResult{
+			CatalogOrder: true, Truncated: true,
+			Experiments: []expstore.ExperimentSummary{{
+				ExperimentRecord: expstore.ExperimentRecord{Project: "p", ExperimentID: "a"},
+				CatalogCursorAt:  "2026-09-28T12:00:00Z",
+			}},
+		},
+	}}
+	server.v2Catalog = catalog
+	path := "/api/v2/stellar/experiments/search?source=kusto&window=24h&limit=1"
+	first := httptest.NewRecorder()
+	server.Handler().ServeHTTP(first, httptest.NewRequest(http.MethodGet, path, nil))
+	var page v2ExperimentSearchResponse
+	if first.Code != http.StatusOK || json.Unmarshal(first.Body.Bytes(), &page) != nil || page.NextCursor == "" {
+		t.Fatalf("first page: %d %s", first.Code, first.Body.String())
+	}
+	catalog.experimentResult.Result.CatalogOrder = false
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(page.NextCursor), nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "INVALID_CURSOR") {
+		t.Fatalf("changed source order must invalidate cursor: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestV2KustoSparseSearchResumesAfterCandidateBudget(t *testing.T) {
+	catalogCalls := 0
+	source := func(_ context.Context, query string) (string, error) {
+		if strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"(") ||
+			strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") {
+			return `[]`, nil
+		}
+		catalogCalls++
+		start, count := 0, 0
+		switch catalogCalls {
+		case 1:
+			start, count = 0, 64
+		case 2:
+			start, count = 64, 1000
+		case 3:
+			start, count = 1064, 936
+		case 4:
+			if !strings.Contains(query, "'exp-1999'") {
+				t.Fatalf("next request did not resume after last scanned candidate: %s", query)
+			}
+			return `[{"workspace_id":"default","project":"fixture","experiment_id":"needle","run_id":"needle","created_time":"2026-09-28T10:00:00Z","latest_activity_at":"2026-09-28T10:00:00Z"}]`, nil
+		default:
+			t.Fatalf("unexpected catalog query %d", catalogCalls)
+		}
+		var rows []string
+		for i := start; i < start+count; i++ {
+			rows = append(rows, fmt.Sprintf(`{"workspace_id":"default","project":"fixture","experiment_id":"exp-%04d","run_id":"run-%04d","created_time":"2026-09-28T10:00:00Z","latest_activity_at":"2026-09-28T10:00:00Z"}`, i, i))
+		}
+		return "[" + strings.Join(rows, ",") + "]", nil
+	}
+	server, err := NewServer(Options{StorePath: seedExpAPIStore(t, 0), KustoNativeQuery: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v2/stellar/experiments/search?source=kusto&project=fixture&q=needle&start=2026-09-28T09:00:00Z&end=2026-09-28T11:00:00Z&limit=1"
+	request := func(path string) v2ExperimentSearchResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		var page v2ExperimentSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	first := request(path)
+	if len(first.Experiments) != 0 || first.NextCursor == "" || first.Metadata.ContinuationReason != "scan_budget" || catalogCalls != 3 {
+		t.Fatalf("budget-limited first page: %+v calls=%d", first, catalogCalls)
+	}
+	next := request(path + "&cursor=" + url.QueryEscape(first.NextCursor))
+	if len(next.Experiments) != 1 || next.Experiments[0].ExperimentID != "needle" || next.NextCursor != "" || catalogCalls != 4 {
+		t.Fatalf("resumed matching page: %+v calls=%d", next, catalogCalls)
+	}
+}
+
 func TestV2ErrorsDistinguishClientDependencyConflictAndInternalFailures(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -435,6 +937,7 @@ func TestV2ErrorsDistinguishClientDependencyConflictAndInternalFailures(t *testi
 		{name: "conflict", err: expstore.ErrConflict, wantStatus: http.StatusConflict, wantCode: "CONFLICT", classification: "client"},
 		{name: "unavailable", err: errors.New("Kusto endpoint is not configured"), wantStatus: http.StatusServiceUnavailable, wantCode: "SOURCE_UNAVAILABLE", classification: "dependency"},
 		{name: "upstream", err: errors.New("Kusto query response reported errors"), wantStatus: http.StatusBadGateway, wantCode: "UPSTREAM_FAILURE", classification: "dependency"},
+		{name: "timeout", path: "/api/v2/stellar/experiments/search?window=24h", err: context.DeadlineExceeded, wantStatus: http.StatusGatewayTimeout, wantCode: "UPSTREAM_TIMEOUT", classification: "dependency"},
 		{name: "internal", err: errors.New("sqlite scan failed"), wantStatus: http.StatusInternalServerError, wantCode: "INTERNAL", classification: "internal"},
 	}
 	for _, test := range tests {
@@ -461,6 +964,9 @@ func TestV2ErrorsDistinguishClientDependencyConflictAndInternalFailures(t *testi
 			}
 			if envelope.Error.Code != test.wantCode || envelope.Error.Classification != test.classification {
 				t.Fatalf("unexpected error: %+v", envelope.Error)
+			}
+			if test.name == "timeout" && !strings.Contains(envelope.Error.Message, "narrow the time range or project") {
+				t.Fatalf("timeout must explain how to narrow the search: %+v", envelope.Error)
 			}
 		})
 	}
@@ -516,6 +1022,449 @@ func TestV2CatalogFunctionsSurfaceFailure(t *testing.T) {
 	}
 	if !strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()") {
 		t.Fatalf("function-backed discovery did not query the stable run catalog:\n%s", query)
+	}
+}
+
+func TestV2LocalMeasurementCoverageIsPartial(t *testing.T) {
+	ctx := t.Context()
+	root := filepath.Join(t.TempDir(), "local-history")
+	store, _, err := expstore.Init(ctx, root, expstore.InitOptions{Name: "initial", Project: "research", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.RecordRunData(ctx, expstore.RecordRunDataOptions{
+		Run: expstore.RunRecord{
+			RunID: "run-a", ExperimentID: "experiment-a", Project: "research", RunGroupID: "batch",
+			CreatedAt: "2025-07-17T15:00:00Z", State: "succeeded",
+		},
+		MetricFiles: []expstore.MetricFileRecord{{
+			FileID: "needs-index", RunID: "run-a", Format: "parquet", SchemaVersion: expstore.MetricSchemaVersion,
+			Path: "unused.parquet", CreatedAt: "2025-07-17T15:00:00Z", RowCount: 1,
+		}},
+	})
+	closeErr := store.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("prepare old packet: %v, %v", err, closeErr)
+	}
+	server, err := NewServer(Options{Source: "local", StorePath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		"/api/v2/stellar/experiments/search",
+		"/api/v2/stellar/experiments/experiment-a/runs",
+	} {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?start=2025-07-17T18:00:00Z&end=2025-07-17T19:00:00Z", nil))
+		var envelope struct {
+			Metadata v2Metadata `json:"metadata"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &envelope) != nil ||
+			!envelope.Metadata.Partial || !strings.Contains(rec.Body.String(), "index-measurements") {
+			t.Fatalf("expected incomplete coverage for %s, got %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestV2ADXWindowCoverageIsIndependentOfPagination(t *testing.T) {
+	const complete = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"complete","has_lifecycle":true,"created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const missing = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"missing","has_metrics":true,"first_metric_at":"2026-09-28T10:10:00Z","latest_activity_at":"2026-09-28T10:10:00Z"}`
+	const ambiguous = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"ambiguous","cluster":"a","ambiguous_cluster":true,"created_time":"2026-09-28T10:40:00Z","latest_activity_at":"2026-09-28T10:40:00Z"}`
+	for _, test := range []struct {
+		name, extra, warning string
+		wantRuns             int
+	}{
+		{name: "complete", wantRuns: 1},
+		{name: "missing samples", extra: missing, warning: "window metric coverage is incomplete", wantRuns: 2},
+		{name: "ambiguous cluster", extra: ambiguous, warning: "omitted ambiguous run identities", wantRuns: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidates := complete
+			if test.extra != "" {
+				candidates += "," + test.extra
+			}
+			server, err := NewServer(Options{
+				Source: "kusto", Workspace: "workspace-a",
+				KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+					switch {
+					case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+						return "[" + candidates + "]", nil
+					case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("),
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+						return `[]`, nil
+					default:
+						return "", fmt.Errorf("unexpected catalog query: %s", query)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{
+				"/api/v2/stellar/experiments/search",
+				"/api/v2/stellar/experiments/exp-a/runs",
+			} {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+					path+"?project=project-a&start=2026-09-28T10:00:00Z&end=2026-09-28T11:00:00Z", nil))
+				var result struct {
+					Metadata    v2Metadata     `json:"metadata"`
+					NextCursor  string         `json:"next_cursor"`
+					Runs        []v2Run        `json:"runs"`
+					Experiments []v2Experiment `json:"experiments"`
+				}
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+					result.Metadata.Partial != (test.warning != "") || result.NextCursor != "" ||
+					(test.warning == "" && len(result.Metadata.Warnings) != 0) ||
+					(test.warning != "" && !strings.Contains(strings.Join(result.Metadata.Warnings, " "), test.warning)) {
+					t.Fatalf("%s: unexpected response %d %s", path, rec.Code, rec.Body.String())
+				}
+				if strings.HasSuffix(path, "/runs") {
+					if len(result.Runs) != test.wantRuns {
+						t.Fatalf("%s changed run membership: %s", path, rec.Body.String())
+					}
+				} else if len(result.Experiments) != 1 || result.Experiments[0].RunCount != test.wantRuns {
+					t.Fatalf("%s changed experiment membership: %s", path, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestV2ADXRunPaginationBeyondFormerScanBudget(t *testing.T) {
+	const candidate = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"candidate-%05d","run_group_id":"g0","created_time":"2026-09-28T12:00:00Z","first_activity_at":"2026-09-28T09:00:00Z","latest_activity_at":"2026-09-28T12:00:00Z","has_metrics":true}`
+	const groupA = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"shared","run_group_id":"g1","created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const groupB = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"shared","run_group_id":"g2","created_time":"2026-09-28T10:30:00Z","latest_activity_at":"2026-09-28T10:30:00Z"}`
+	const older = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_id":"older","run_group_id":"g3","created_time":"2026-09-28T10:20:00Z","latest_activity_at":"2026-09-28T10:20:00Z"}`
+	sourcePages := make([]string, 10)
+	for page := range sourcePages {
+		batch := make([]string, 1000)
+		for i := range batch {
+			batch[i] = fmt.Sprintf(candidate, page*len(batch)+i)
+		}
+		sourcePages[page] = "[" + strings.Join(batch, ",") + "]"
+	}
+	lastPage := "[" + groupA + "," + groupB + "," + older + "]"
+
+	for _, test := range []struct {
+		name       string
+		timeoutAt  int
+		wantGroups []string
+	}{
+		{name: "all pages", wantGroups: []string{"g1", "g2", "g3"}},
+		{name: "timeout after sparse batches", timeoutAt: 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			previousGroup := ""
+			server, err := NewServer(Options{
+				Source: "kusto", Workspace: "workspace-a",
+				KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+					switch {
+					case strings.Contains(query, exptelemetry.WindowMetricEventRowsFunction+"("),
+						strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()"):
+						return `[]`, nil
+					case !strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+						return "", fmt.Errorf("unexpected catalog query: %s", query)
+					}
+					calls++
+					if previousGroup != "" {
+						if calls != 1 || !strings.Contains(query, "cursor_sort_at < todatetime('2026-09-28T10:30:00Z')") ||
+							!strings.Contains(query, "run_id == 'shared'") || !strings.Contains(query, "'"+previousGroup+"'") {
+							t.Fatalf("next public page lost its group boundary: %s", query)
+						}
+						if previousGroup == "g1" {
+							return "[" + groupB + "," + older + "]", nil
+						}
+						return "[" + older + "]", nil
+					}
+					if calls > 1 && (!strings.Contains(query, "cursor_sort_at < todatetime('2026-09-28T12:00:00Z')") ||
+						!strings.Contains(query, fmt.Sprintf("'candidate-%05d'", (calls-1)*1000-1)) || !strings.Contains(query, "'g0'")) {
+						t.Fatalf("batch %d did not advance past the last raw candidate: %s", calls, query)
+					}
+					if calls == test.timeoutAt {
+						return "", context.DeadlineExceeded
+					}
+					if calls <= len(sourcePages) {
+						return sourcePages[calls-1], nil
+					}
+					if calls != len(sourcePages)+1 {
+						t.Fatal("queried past exhaustion")
+					}
+					return lastPage, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const path = "/api/v2/stellar/experiments/exp-a/runs?project=project-a&start=2026-09-28T10:00:00Z&end=2026-09-28T11:00:00Z&limit=1"
+			get := func(cursor string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(cursor), nil))
+				return rec
+			}
+			if test.timeoutAt != 0 {
+				rec := get("")
+				var result v2ErrorEnvelope
+				if calls != test.timeoutAt || rec.Code != http.StatusGatewayTimeout ||
+					json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Error.Code != "UPSTREAM_TIMEOUT" {
+					t.Fatalf("want a timeout, got %d %s after %d source batches", rec.Code, rec.Body.String(), calls)
+				}
+				return
+			}
+			cursor := ""
+			for i, wantGroup := range test.wantGroups {
+				calls = 0
+				rec := get(cursor)
+				var result v2RunListResponse
+				if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil ||
+					len(result.Runs) != 1 || result.Runs[0].RunGroupID != wantGroup || result.Metadata.Partial ||
+					(result.NextCursor != "") != (i < len(test.wantGroups)-1) {
+					t.Fatalf("page %d: want group %q, got %d %s after %d source batches", i+1, wantGroup, rec.Code, rec.Body.String(), calls)
+				}
+				cursor = result.NextCursor
+				previousGroup = wantGroup
+			}
+		})
+	}
+}
+
+func TestV2DiscoveryRangeLimitReturnsClientError(t *testing.T) {
+	calls := 0
+	server, err := NewServer(Options{
+		Source: "kusto", Workspace: "workspace-a", KustoMaxDiscoverySince: "1h",
+		KustoNativeQuery: func(context.Context, string) (string, error) {
+			calls++
+			return "[]", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"since=2h", "window=2h", "start=2026-09-18T10:00:00Z&end=2026-09-18T12:00:00Z",
+	} {
+		t.Run(query, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v2/stellar/experiments/search?"+query, nil))
+			var body v2ErrorEnvelope
+			if rec.Code != http.StatusBadRequest || json.Unmarshal(rec.Body.Bytes(), &body) != nil ||
+				body.Error.Code != "INVALID_ARGUMENT" || body.Error.Retryable || calls != 0 {
+				t.Fatalf("expected a non-retryable error before querying ADX: %d %s (%d calls)", rec.Code, rec.Body.String(), calls)
+			}
+		})
+	}
+}
+
+func TestKustoFileSearchSeparatesExperimentRunIdentities(t *testing.T) {
+	metricsFile := filepath.Join(t.TempDir(), "shared-run.jsonl")
+	if err := os.WriteFile(metricsFile, []byte(
+		`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g","run_id":"shared","metric_name":"loss","step":10,"wall_time":"2026-09-18T12:00:00Z","value":0.25}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g","run_id":"shared","metric_name":"tau/run_status","step":10,"wall_time":"2026-09-18T12:00:01Z","value":1,"tags":"{\"tau.status.state\":\"succeeded\"}"}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-b","run_group_id":"g","run_id":"shared","metric_name":"accuracy","step":20,"wall_time":"2026-09-18T12:00:00Z","value":0.75}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a", KustoMetricsFile: metricsFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	const bounds = "?start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"
+	for _, test := range []struct{ experiment, metric string }{{"exp-a", "loss"}, {"exp-b", "accuracy"}} {
+		t.Run(test.experiment, func(t *testing.T) {
+			rec := get("/api/v2/stellar/experiments/" + test.experiment + "/runs" + bounds)
+			var page v2RunListResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil ||
+				len(page.Runs) != 1 || page.Runs[0].RunID != "shared" ||
+				len(page.Runs[0].MetricNames) != 1 || page.Runs[0].MetricNames[0] != test.metric ||
+				(page.Runs[0].LifecycleState == "succeeded") != (test.experiment == "exp-a") {
+				t.Fatalf("unexpected scoped run list: %d %s", rec.Code, rec.Body.String())
+			}
+			detail := get("/api/v2/stellar/runs/shared?target=" + test.experiment + "&project=project-a")
+			var result v2RunDetailResponse
+			if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &result) != nil || result.Run.ExperimentID != test.experiment {
+				t.Fatalf("unexpected run detail: %d %s", detail.Code, detail.Body.String())
+			}
+		})
+	}
+	ambiguous := get("/api/v2/stellar/runs/shared?project=project-a")
+	if ambiguous.Code != http.StatusConflict || !strings.Contains(ambiguous.Body.String(), "experiment") {
+		t.Errorf("expected an experiment-specific conflict: %d %s", ambiguous.Code, ambiguous.Body.String())
+	}
+	broad := get("/api/stellar/runs" + bounds)
+	var result runSearchResponse
+	if broad.Code != http.StatusOK || json.Unmarshal(broad.Body.Bytes(), &result) != nil ||
+		len(result.Runs) != 2 || result.Runs[0].ExperimentID == result.Runs[1].ExperimentID {
+		t.Fatalf("unexpected broad run list: %d %s", broad.Code, broad.Body.String())
+	}
+	wantValues := map[string]float64{"exp-a": 0.25, "exp-b": 0.75}
+	for _, run := range result.Runs {
+		if len(run.Metrics) != 1 || run.Metrics[0].LatestValue != wantValues[run.ExperimentID] {
+			t.Fatalf("incorrect metric summary for %q: %+v", run.ExperimentID, run.Metrics)
+		}
+	}
+}
+
+func TestAutoSearchDeduplicatesOnlyTheSameExperimentRun(t *testing.T) {
+	run := func(experiment, source string) sourcedRun {
+		return sourcedRun{RunSearchRun: expstore.RunSearchRun{RunRecord: expstore.RunRecord{
+			Project: "project-a", ExperimentID: experiment, RunID: "shared",
+		}}, Source: source}
+	}
+	result := mergeRunSearchResults(
+		runSearchResponse{Runs: []sourcedRun{run("exp-a", "local")}},
+		runSearchResponse{Runs: []sourcedRun{run("exp-a", "kusto"), run("exp-b", "kusto")}}, "", 10)
+	if len(result.Runs) != 2 || result.Runs[0].Source != "local" || result.Runs[1].ExperimentID != "exp-b" {
+		t.Fatalf("lost distinct experiment or local precedence: %+v", result.Runs)
+	}
+}
+
+func TestAutoRangedRunSearchDeduplicatesOnlyFullIdentity(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "local", Project: "project-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	metricsFile := filepath.Join(t.TempDir(), "auto-ranged.jsonl")
+	if err := os.WriteFile(metricsFile, []byte(
+		`{"project":"project-a","experiment_id":"exp-a","run_group_id":"g1","run_id":"shared","metric_name":"one","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1,"tags":"{\"tau_workspace\":\"workspace-a\"}"}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"exp-a","run_group_id":"g2","run_id":"shared","metric_name":"two","step":1,"wall_time":"2026-09-18T12:00:00Z","value":2,"tags":"{\"tau_workspace\":\"workspace-b\"}"}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "auto", StorePath: store.Root, KustoMetricsFile: metricsFile, Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bounds = "&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"
+	assertRuns := func(t *testing.T, dateQuery string, want map[string]int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/stellar/runs?project=project-a"+dateQuery, nil))
+		var result runSearchResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("run search returned %d: %s", rec.Code, rec.Body.String())
+		}
+		got := make(map[string]int)
+		for _, run := range result.Runs {
+			got[run.Source+"/"+run.RunGroupID+"/"+strings.Join(run.MetricNames, ",")]++
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("run search returned %v, want %v", got, want)
+		}
+	}
+	t.Run("empty local store", func(t *testing.T) {
+		want := map[string]int{"kusto/g1/one": 1, "kusto/g2/two": 1}
+		assertRuns(t, bounds, want)
+		assertRuns(t, "", want)
+	})
+	t.Run("prefer local only for a complete duplicate", func(t *testing.T) {
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{
+			Run: expstore.RunRecord{
+				RunID: "shared", Project: "project-a", ExperimentID: "exp-a", RunGroupID: "g1",
+				CreatedAt: "2026-09-18T12:00:00Z",
+			},
+			Tags: []expstore.TagRecord{{ScopeType: "run", ScopeID: "shared", Key: exptelemetry.TauWorkspaceTag, Value: "workspace-a"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]int{"local/g1/": 1, "kusto/g2/two": 1}
+		assertRuns(t, bounds, want)
+		assertRuns(t, "", want)
+	})
+	t.Run("workspace is part of the key", func(t *testing.T) {
+		run := func(workspace, source string) sourcedRun {
+			return sourcedRun{RunSearchRun: expstore.RunSearchRun{
+				RunRecord: expstore.RunRecord{Project: "project-a", ExperimentID: "exp-a", RunGroupID: "g1", RunID: "shared"},
+				Tags:      map[string]string{exptelemetry.TauWorkspaceTag: workspace},
+			}, Source: source}
+		}
+		local, remote := run("workspace-a", "local"), run("workspace-b", "kusto")
+		result := mergeRunSearchResults(runSearchResponse{Runs: []sourcedRun{local}}, runSearchResponse{Runs: []sourcedRun{remote}}, "workspace-a", 10)
+		if len(result.Runs) != 2 {
+			t.Fatalf("merge retained %d runs across distinct workspaces, want 2", len(result.Runs))
+		}
+	})
+}
+
+func TestAutoSearchKeepsVisibleTaglessLocalRecord(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+		RunID: "shared", Project: "fixture", ExperimentID: "exp-a", RunGroupID: "group-a",
+		CreatedAt: "2026-09-18T12:00:00Z",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "adx.jsonl")
+	if err := os.WriteFile(file, []byte(
+		`{"workspace_id":"workspace-a","project":"fixture","experiment_id":"exp-a","run_group_id":"group-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1}`+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "auto", StorePath: store.Root, KustoMetricsFile: file, Workspace: "workspace-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, query string
+	}{
+		{"no range", ""},
+		{"date window", "&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stellar/runs?project=fixture"+tt.query, nil))
+			var out runSearchResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+				t.Fatalf("unexpected run search: %d %s", rec.Code, rec.Body.String())
+			}
+			got := make(map[string]int)
+			for _, run := range out.Runs {
+				got[run.Source+"/"+run.RunGroupID]++
+			}
+			if len(out.Runs) != 1 || got["local/group-a"] != 1 {
+				t.Fatalf("run identities = %v, want only local/group-a", got)
+			}
+		})
+	}
+}
+
+func TestLegacyRemoteWindowMetricFiltersFailBeforeAutoFallback(t *testing.T) {
+	calls := 0
+	server, err := NewServer(Options{
+		StorePath: seedExpAPIStore(t, 1), Workspace: "workspace-a",
+		KustoNativeQuery: func(context.Context, string) (string, error) {
+			calls++
+			return "[]", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range []string{"runs", "experiments"} {
+		for _, source := range []string{"kusto", "auto"} {
+			t.Run(resource+"/"+source, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stellar/"+resource+
+					"?source="+source+"&start=2026-09-18T11:00:00Z&end=2026-09-18T13:00:00Z&metric_filter=loss%3C1", nil))
+				if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "does not support exact window metric") || calls != 0 {
+					t.Fatalf("expected a capability error before querying remote or falling back, got %d %s (%d calls)", rec.Code, rec.Body.String(), calls)
+				}
+			})
+		}
 	}
 }
 
@@ -644,6 +1593,162 @@ func TestV2RunListPaginatesWithValidatedOpaqueCursor(t *testing.T) {
 	}
 	if envelope.Error.Code != "INVALID_CURSOR" || envelope.Error.Classification != "client" || envelope.Error.Retryable {
 		t.Fatalf("unexpected cursor error: %+v", envelope.Error)
+	}
+}
+
+func TestV2LocalRunSearchContinuesAfterEmptyBudgetPage(t *testing.T) {
+	ctx := t.Context()
+	root := seedExpAPIStore(t, 0)
+	store, err := expstore.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= v2LocalScanBudget; i++ {
+		state := "failed"
+		if i == v2LocalScanBudget {
+			state = "succeeded"
+		}
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+			RunID: fmt.Sprintf("budget-%03d", i), Project: "project-alpha", RunGroupID: "reference-group",
+			State: state, CreatedAt: "2026-09-10T18:05:00Z",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{StorePath: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v2/stellar/experiments/experiment-alpha/runs?project=project-alpha&lifecycle=succeeded&limit=1"
+	request := func(path string) v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+		}
+		var result v2RunListResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	first := request(path)
+	if len(first.Runs) != 0 || first.NextCursor == "" || first.Metadata.Partial || first.Metadata.ContinuationReason != "scan_budget" {
+		t.Fatalf("unexpected first page: %+v", first)
+	}
+	second := request(path + "&cursor=" + url.QueryEscape(first.NextCursor))
+	if len(second.Runs) != 1 || second.Runs[0].RunID != fmt.Sprintf("budget-%03d", v2LocalScanBudget) || second.NextCursor != "" {
+		t.Fatalf("unexpected second page: %+v", second)
+	}
+}
+
+func TestV2RangedFileRunPaginationDistinguishesGroups(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "metrics.jsonl")
+	if err := os.WriteFile(file, []byte(
+		`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-b","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":2}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":1}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_group_id":"experiment-a","run_id":"shared","metric_name":"loss","step":1,"wall_time":"2026-09-18T12:00:00Z","value":9}`+"\n"+
+			`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-c","run_id":"older","metric_name":"loss","step":1,"wall_time":"2026-09-18T11:00:00Z","value":3}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Options{Source: "kusto", Workspace: "workspace-a", KustoMetricsFile: file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/v2/stellar/experiments/experiment-a/runs?project=project-a&start=2026-09-18T00:00:00Z&end=2026-09-19T00:00:00Z&limit=1"
+	get := func(cursor string) v2RunListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"&cursor="+url.QueryEscape(cursor), nil))
+		var page v2RunListResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &page) != nil || len(page.Runs) != 1 {
+			t.Fatalf("unexpected page: status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return page
+	}
+	cursor := ""
+	for i, group := range []string{"", "group-b", "group-c"} {
+		page := get(cursor)
+		if page.Runs[0].RunGroupID != group || (page.NextCursor == "") != (i == 2) {
+			t.Fatalf("page %d: want group %q, got %+v", i+1, group, page)
+		}
+		cursor = page.NextCursor
+	}
+	opts, err := runSearchOptionsFromRequest(httptest.NewRequest(http.MethodGet, path, nil), "workspace-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Target, opts.ExactExperimentID = "experiment-a", "experiment-a"
+	legacy, err := server.encodeV2Cursor(v2CursorPayload{
+		Version: 2, Project: "project-a", ItemID: "shared", SortAt: "2026-09-18T12:00:00Z",
+		FilterHash: v2RunFilterHash("kusto", "workspace-a", opts),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page := get(legacy); page.Runs[0].RunID != "older" || page.NextCursor != "" {
+		t.Fatalf("legacy cursor did not resume at its original boundary: %+v", page)
+	}
+
+	getRun := func(suffix string, groups ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		query := url.Values{"project": {"project-a"}, "target": {"experiment-a"}, "metric": {"loss"}}
+		for _, group := range groups {
+			query.Add("group", group)
+		}
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+			"/api/v2/stellar/runs/shared"+suffix+"?"+query.Encode(), nil))
+		return rec
+	}
+	for _, read := range []struct {
+		suffix string
+		check  func(*testing.T, []byte, string, float64)
+	}{
+		{"", func(t *testing.T, data []byte, group string, _ float64) {
+			var body v2RunDetailResponse
+			if err := json.Unmarshal(data, &body); err != nil || body.Run.RunGroupID != group {
+				t.Fatalf("detail group %q: %s (%v)", group, data, err)
+			}
+		}},
+		{"/metrics", func(t *testing.T, data []byte, _ string, value float64) {
+			var body v2MetricCatalogResponse
+			if err := json.Unmarshal(data, &body); err != nil || len(body.Metrics) != 1 ||
+				body.Metrics[0].LatestValue == nil || *body.Metrics[0].LatestValue != value {
+				t.Fatalf("catalog value %g: %s (%v)", value, data, err)
+			}
+		}},
+		{"/series", func(t *testing.T, data []byte, _ string, value float64) {
+			var body v2SeriesResponse
+			if err := json.Unmarshal(data, &body); err != nil || len(body.Points) != 1 || body.Points[0].Value != value {
+				t.Fatalf("series value %g: %s (%v)", value, data, err)
+			}
+		}},
+	} {
+		name := strings.TrimPrefix(read.suffix, "/")
+		if name == "" {
+			name = "detail"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				groups []string
+				status int
+				value  float64
+			}{{nil, 409, 0}, {[]string{"missing"}, 404, 0}, {[]string{"experiment-a"}, 404, 0},
+				{[]string{"group-b", ""}, 400, 0}, {[]string{""}, 200, 1}, {[]string{"group-b"}, 200, 2}} {
+				rec := getRun(read.suffix, tc.groups...)
+				if rec.Code != tc.status {
+					t.Errorf("groups %q: status=%d want %d: %s", tc.groups, rec.Code, tc.status, rec.Body.String())
+				} else if rec.Code == http.StatusOK {
+					read.check(t, rec.Body.Bytes(), tc.groups[0], tc.value)
+				}
+			}
+		})
 	}
 }
 
@@ -3541,4 +4646,127 @@ func containsWarning(warnings []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// TestV2ExactReadsOpenRunsOlderThanTheDiscoveryLookback follows one run from a
+// historical list into detail, metric catalog, and a step-bounded chart. The
+// fake transport filters like ADX: any relative lookback excludes the run, so
+// each exact read must query by resolved identity without a date predicate.
+func TestV2ExactReadsOpenRunsOlderThanTheDiscoveryLookback(t *testing.T) {
+	const oldRun = `{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","created_time":"2024-03-01T10:00:00Z","first_activity_at":"2024-03-01T10:00:00Z","latest_activity_at":"2024-03-01T11:00:00Z","state":"succeeded","has_lifecycle":true,"has_metrics":true}`
+	var queries []string
+	server, err := NewServer(Options{
+		Source: "kusto", Workspace: "workspace-a", KustoAllowedProjects: []string{"project-a"}, KustoTargetSince: "90d",
+		KustoNativeQuery: func(_ context.Context, query string) (string, error) {
+			queries = append(queries, query)
+			if strings.Contains(query, "ago(") || !strings.Contains(query, "'project-a'") {
+				return `[]`, nil
+			}
+			switch {
+			case strings.Contains(query, exptelemetry.RunCatalogRowsFunction+"()"):
+				rows := []string{}
+				if strings.Contains(query, "'old-run'") || strings.Contains(query, "todatetime('2024-03-01T00:00:00Z')") {
+					rows = append(rows, oldRun)
+				}
+				if strings.Contains(query, "'dup-run'") {
+					rows = append(rows,
+						`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"dup-run","created_time":"2024-03-01T10:00:00Z","state":"succeeded","has_lifecycle":true}`,
+						`{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-b","run_group_id":"group-b","run_id":"dup-run","created_time":"2024-03-01T10:00:00Z","state":"succeeded","has_lifecycle":true}`)
+				}
+				return "[" + strings.Join(rows, ",") + "]", nil
+			case strings.Contains(query, exptelemetry.MetricEventRowsFunction+"()"):
+				return `[
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":10,"wall_time":"2024-03-01T10:10:00Z","value":0.9},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":20,"wall_time":"2024-03-01T10:20:00Z","value":0.7},
+					{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-other","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","step":15,"wall_time":"2024-03-01T10:15:00Z","value":99}
+				]`, nil
+			case strings.Contains(query, exptelemetry.SeriesCatalogRowsFunction+"()") && strings.Contains(query, "'old-run'"):
+				return `[{"workspace_id":"workspace-a","project":"project-a","experiment_id":"experiment-a","run_group_id":"group-a","run_id":"old-run","metric_name":"loss","latest_step":30,"latest_value":0.5}]`, nil
+			}
+			return `[]`, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		queries = nil
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	assertExactQueries := func(name string) {
+		t.Helper()
+		if len(queries) == 0 {
+			t.Fatalf("%s issued no source query", name)
+		}
+		for _, query := range queries {
+			if strings.Contains(query, "ago(") {
+				t.Fatalf("%s kept an implicit lookback:\n%s", name, query)
+			}
+			for _, want := range []string{"run_id in ('old-run')", "'project-a'", "workspace_id == 'workspace-a'"} {
+				if !strings.Contains(query, want) {
+					t.Fatalf("%s query missing exact identity predicate %q:\n%s", name, want, query)
+				}
+			}
+		}
+	}
+
+	list := get("/api/v2/stellar/experiments/experiment-a/runs?project=project-a&start=2024-03-01T00:00:00Z&end=2024-03-02T00:00:00Z")
+	var listed v2RunListResponse
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &listed) != nil || len(listed.Runs) != 1 || listed.Runs[0].RunID != "old-run" {
+		t.Fatalf("historical list status=%d body=%s", list.Code, list.Body.String())
+	}
+
+	detail := get("/api/v2/stellar/runs/old-run?project=project-a&target=experiment-a")
+	var detailed v2RunDetailResponse
+	if detail.Code != http.StatusOK || json.Unmarshal(detail.Body.Bytes(), &detailed) != nil || detailed.Run.ExperimentID != "experiment-a" {
+		t.Fatalf("detail status=%d body=%s", detail.Code, detail.Body.String())
+	}
+	assertExactQueries("detail")
+
+	catalog := get("/api/v2/stellar/runs/old-run/metrics?project=project-a&target=experiment-a")
+	var metrics v2MetricCatalogResponse
+	if catalog.Code != http.StatusOK || json.Unmarshal(catalog.Body.Bytes(), &metrics) != nil || len(metrics.Metrics) != 1 || metrics.Metrics[0].Name != "loss" {
+		t.Fatalf("metric catalog status=%d body=%s", catalog.Code, catalog.Body.String())
+	}
+	assertExactQueries("metric catalog")
+
+	chart := get("/api/v2/stellar/runs/old-run/series?project=project-a&target=group-a&metric=loss&start_step=10&end_step=20")
+	var series v2SeriesResponse
+	if chart.Code != http.StatusOK || json.Unmarshal(chart.Body.Bytes(), &series) != nil {
+		t.Fatalf("series status=%d body=%s", chart.Code, chart.Body.String())
+	}
+	assertExactQueries("series")
+	if got := fmt.Sprint(series.Points); got != "[{10 0.9} {20 0.7}]" {
+		t.Fatalf("series points = %s; want only the resolved identity within the step bounds", got)
+	}
+	seriesQuery := queries[len(queries)-1]
+	for _, want := range []string{"== 'experiment-a'", "step >= 10", "step <= 20"} {
+		if !strings.Contains(seriesQuery, want) {
+			t.Fatalf("series query missing %q (looser target alias must not widen the read):\n%s", want, seriesQuery)
+		}
+	}
+
+	for name, test := range map[string]struct {
+		path string
+		code int
+	}{
+		"missing":            {"/api/v2/stellar/runs/ghost?project=project-a", http.StatusNotFound},
+		"ambiguous":          {"/api/v2/stellar/runs/dup-run?project=project-a", http.StatusConflict},
+		"mismatched project": {"/api/v2/stellar/runs/old-run?project=project-b&target=experiment-a", http.StatusNotFound},
+		"foreign workspace":  {"/api/v2/stellar/runs/old-run?workspace=workspace-b&project=project-a", http.StatusForbidden},
+	} {
+		if rec := get(test.path); rec.Code != test.code {
+			t.Fatalf("%s: status=%d want %d body=%s", name, rec.Code, test.code, rec.Body.String())
+		}
+	}
+
+	if broad := get("/api/v2/stellar/experiments/experiment-a/runs?project=project-a"); broad.Code != http.StatusOK {
+		t.Fatalf("broad list status=%d body=%s", broad.Code, broad.Body.String())
+	}
+	if len(queries) == 0 || !strings.Contains(queries[0], "ago(90d)") {
+		t.Fatalf("broad discovery lost its configured lookback: %q", queries)
+	}
 }

@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { APIError, useBoard, useScopedURL, useWorkspace } from './data';
 import { BoardResult, Empty, Note, PageTitle, ProfileReadiness, ScopedLink, Subtabs, Table, measured, n1, text } from './components';
+import { HistoryRangeControl, useHistoryRange } from './HistoryRangeControl';
 import type { Cost, CostCoverage, Jobs } from './types';
 import { StellarWorkspace } from './stellar/Workspace';
 
@@ -56,10 +57,12 @@ function idleCoverage(snapshot: Cost) {
   return `${partial ? 'Partial: ' : ''}${coverage.eligibleGPUs} / ${coverage.observedGPUs} observed GPUs have enough samples · ${coverage.measuredGPUs} measured GPUs · ${coverage.validSamples} / ${coverage.observedSamples} valid readings. Unobserved GPUs are unknown.`;
 }
 export function CostBoard() {
-  const query = useBoard<Cost>('/api/portal/cost');
+  const historyRange = useHistoryRange('168h');
+  const query = useBoard<Cost>(historyRange.path('/api/portal/cost'));
   return <><PageTitle title="Cost">Allocation-based GPU-hours and estimated cost by TauGrid workspace, via /api/portal/cost. Utilization is shown as an efficiency signal and does not determine cost.</PageTitle>
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="168h" utcHourAligned/>
     <BoardResult query={query} label="Cost board" hint=" — start the portal with a --kusto-query-command.">{snap => <>
-      <Note>window: {text(snap.window)} · total GPU-hours: {n1(snap.gpuHoursAvailable ? snap.totalGPUHours : null)} · estimated cost: {snap.costAvailable ? '$' + snap.totalEstimatedCostUSD.toFixed(2) : '—'}</Note>
+      <Note>window: {text(snap.window)}{snap.start && snap.end ? ` · ${snap.start} to ${snap.end}` : ''} · total GPU-hours: {n1(snap.gpuHoursAvailable ? snap.totalGPUHours : null)} · estimated cost: {snap.costAvailable ? '$' + snap.totalEstimatedCostUSD.toFixed(2) : '—'}</Note>
       <Note>GPU-hours: {allocationCoverage(snap.costCoverage, 'gpuHoursSamples')} · cost: {allocationCoverage(snap.costCoverage, 'costSamples')}. Availability means observed samples, not complete window coverage.</Note>
       {!snap.workspaces?.length ? <Empty>No workspace GPU allocations in the window.</Empty> : <><h3>Cost by workspace</h3>
         <Table headers={['Workspace', 'Namespace', '#GPU-hours', '#Est. cost', '#Peak GPUs', '#Avg util %', 'Coverage']} rows={snap.workspaces.map(w => [text(w.workspace), text(w.namespace), n1(w.gpuHoursAvailable ? w.gpuHours : null), w.costAvailable ? '$' + w.estimatedCostUSD.toFixed(2) : '—', w.peakGPUs.toLocaleString(undefined, { maximumFractionDigits: 2 }), n1(w.avgUtilPct),

@@ -184,6 +184,8 @@ functions:
   items:
     tauExpMetricEventRows:
       enabled: true
+    tauExpWindowMetricEventRows:
+      enabled: true
     tauExpSeriesCatalogRows:
       enabled: true
     tauExpRunCatalogRows:
@@ -207,6 +209,7 @@ kubectl -n <adx-mon-namespace> get managementcommand \
 .show tables | where TableName in ("TauExpMetricEventsV1", "TauExpRunLifecycle")
 .show functions | where Name in (
   "TauExpMetricEventRows",
+  "TauExpWindowMetricEventRows",
   "TauExpSeriesCatalogRows",
   "TauExpRunCatalogRows"
 )

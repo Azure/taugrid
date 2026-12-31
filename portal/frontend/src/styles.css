@@ -120,6 +120,18 @@
   .btn { border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--accent); padding: 6px 10px; font: inherit; cursor: pointer; }
   .btn:hover { background: var(--hover); }
   .btn:disabled { color: var(--muted); cursor: wait; }
+  .history-range {
+    display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; margin: 12px 0;
+  }
+  .history-range label {
+    display: grid; gap: 4px; color: var(--muted); font-size: 12px; font-weight: 650;
+  }
+  .history-range select, .history-range input {
+    min-height: 34px; border: 1px solid var(--line); border-radius: 6px;
+    background: #fff; color: var(--text); padding: 6px 9px; font: inherit;
+  }
+  .history-range-error { flex-basis: 100%; color: var(--warn); font-size: 12px; }
+  .history-range-hint { align-self: center; color: var(--muted); font-size: 12px; }
   .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
   .note { color: var(--muted); font-size: 13px; }
   code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; }

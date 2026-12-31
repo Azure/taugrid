@@ -4,11 +4,193 @@
 package expkusto
 
 import (
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/taugrid/core/exptelemetry"
+	"github.com/Azure/taugrid/core/internal/kql"
 )
+
+func TestKustoQueryLiteralsEscapeBackslashesAndQuotes(t *testing.T) {
+	for _, value := range []string{`metric\') or true //`, `metric\`, `metric'name`, "指标\\'\t\nname"} {
+		literal := kql.QuoteString(value)
+		for _, test := range []struct {
+			name  string
+			build func() (string, error)
+			want  string
+		}{
+			{"typed metrics", func() (string, error) {
+				return BuildTypedMetricsQuery(MetricsQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"experiment catalog", func() (string, error) {
+				return BuildExperimentCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"run catalog", func() (string, error) {
+				return BuildRunCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"series catalog", func() (string, error) {
+				return BuildSeriesCatalogQuery(CatalogQueryOptions{MetricNames: []string{value}})
+			}, "metric_name in (" + literal + ")"},
+			{"history scope", func() (string, error) {
+				return BuildRunHistoryQuery(RunHistoryQueryOptions{WorkspaceID: value})
+			}, "workspace_id == " + literal},
+			{"timeline identity", func() (string, error) {
+				return BuildRunHistoryTimelineQuery(RunHistoryQueryOptions{}, value)
+			}, "resource_uid == " + literal},
+		} {
+			t.Run(test.name+"/"+strconv.Quote(value), func(t *testing.T) {
+				query, err := test.build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(query, test.want) {
+					t.Fatalf("query does not encode the supplied value as a Kusto literal:\n%s", query)
+				}
+			})
+		}
+	}
+}
+
+func TestKQLStringEscapesControlCharacters(t *testing.T) {
+	if got, want := kqlString("metric\nname"), `@'metric' '\u000a' @'name'`; got != want {
+		t.Fatalf("KQL string literal = %q, want %q", got, want)
+	}
+}
+
+func TestBuildRangedExperimentSearchDoesNotClipRetainedStatus(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for _, ingestion := range []string{"projection", "remote-write"} {
+		t.Run(ingestion, func(t *testing.T) {
+			query, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+				WorkspaceID: "workspace-a", Project: "project-a", Start: start, End: start.Add(time.Hour), Ingestion: ingestion,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			membership, evidence, found := strings.Cut(query, "let page_runs =")
+			if !found || !strings.Contains(membership, kqlDateTime(start)) || strings.Contains(evidence, kqlDateTime(start)) {
+				t.Fatalf("only membership may be bounded by the range start:\n%s", query)
+			}
+			if !strings.Contains(evidence, kqlDateTime(start.Add(time.Hour))) {
+				t.Fatalf("freshness evidence lost its post-range bound:\n%s", evidence)
+			}
+		})
+	}
+}
+
+func TestExactMetricsQueryScopesExplicitEmptyGroupBeforeDownsampling(t *testing.T) {
+	group := ""
+	opts := MetricsQueryOptions{
+		WorkspaceID: "workspace-a", Project: "project-a", Target: "experiment-b", ExactExperimentID: "experiment-a",
+		RunIDs: []string{"shared"}, MetricNames: []string{"loss"}, ExactRun: true, ExactRunGroupID: &group,
+	}
+	for _, transport := range []struct {
+		name  string
+		build func(MetricsQueryOptions) (string, error)
+	}{
+		{"projection", BuildMetricsQuery},
+		{"remote-write", func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "remote-write"
+			return BuildMetricsQuery(opts)
+		}},
+		{"typed", BuildTypedMetricsQuery},
+	} {
+		t.Run(transport.name, func(t *testing.T) {
+			query, err := transport.build(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scoped, _, _ := strings.Cut(query, ");\n")
+			if !strings.Contains(scoped, "| where run_group_id == ''") ||
+				!strings.Contains(scoped, "tostring(column_ifexists('question_id', '')), tostring(run_group_id)) == 'experiment-a'") ||
+				strings.Contains(query, "experiment-b") || strings.Contains(query, "ago(") {
+				t.Errorf("missing resolved group in exact query scope:\n%s", query)
+			}
+		})
+	}
+}
+
+func TestBuildRunHistoryQuerySelectsInRangeMembershipBeforeLatestState(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildRunHistoryQuery(RunHistoryQueryOptions{Start: start, End: end, Limit: 25})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retained, afterRetained, ok := strings.Cut(query, ");\nlet eligible = retained\n")
+	if !ok || strings.Contains(retained, "| where observed_at") {
+		t.Fatalf("range must select identities without truncating retained lifecycle evidence:\n%s", query)
+	}
+	for _, want := range []string{
+		"| where observed_at >= datetime(2026-09-16T10:00:00Z) and observed_at < datetime(2026-09-16T11:00:00Z)",
+		"| distinct cluster, namespace, durable_identity;",
+		"let scoped = materialize(\nretained\n| join kind=leftsemi eligible on cluster, namespace, durable_identity",
+		"| summarize arg_max(terminal_rank, *) by cluster, namespace, durable_identity",
+	} {
+		if !strings.Contains(afterRetained, want) {
+			t.Fatalf("range history query missing %q:\n%s", want, query)
+		}
+	}
+}
+
+func TestBuildRunHistoryQueryPaginatesAfterTerminalSelection(t *testing.T) {
+	observed := time.Date(2026, 9, 18, 18, 10, 0, 123, time.UTC)
+	query, err := BuildRunHistoryQuery(RunHistoryQueryOptions{
+		After: &RunHistoryCursor{ObservedAt: observed, Cluster: `cluster\'a`, Namespace: "ns", DurableID: "id-1"},
+		Limit: 51,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := strings.Index(query, "| summarize arg_max(terminal_rank, *)")
+	boundary := strings.Index(query, "| where observed_at < ")
+	order := strings.Index(query, "| order by observed_at desc")
+	if selection < 0 || boundary <= selection || order <= boundary {
+		t.Fatalf("cursor must follow terminal selection and precede ordering:\n%s", query)
+	}
+	for _, want := range []string{
+		"observed_at < todatetime('2026-09-18T18:10:00.000000123Z')",
+		"strcmp(cluster, @'cluster\\''a') > 0",
+		"cluster == @'cluster\\''a'",
+		"strcmp(namespace, 'ns') > 0",
+		"namespace == 'ns'",
+		"strcmp(durable_id, 'id-1') > 0",
+		"| take 51",
+	} {
+		if !strings.Contains(query, want) {
+			t.Errorf("history cursor query missing %q:\n%s", want, query)
+		}
+	}
+	for _, invalid := range []RunHistoryCursor{
+		{DurableID: "id"}, {ObservedAt: observed},
+	} {
+		if _, err := BuildRunHistoryQuery(RunHistoryQueryOptions{After: &invalid}); err == nil {
+			t.Fatalf("invalid cursor was accepted: %+v", invalid)
+		}
+		query, err = BuildRunHistoryQuery(RunHistoryQueryOptions{Limit: 1000, FetchExtra: true})
+		if err != nil || !strings.Contains(query, "| take 1001\n") {
+			t.Fatalf("fetch-extra must retain one sentinel beyond the maximum page: %v\n%s", err, query)
+		}
+	}
+}
+
+func TestBuildRunHistoryTimelineQueryAppliesHalfOpenRangeBeforeLimit(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildRunHistoryTimelineQuery(RunHistoryQueryOptions{
+		Start: start, End: end, Limit: 25,
+	}, "uid-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeIndex := strings.Index(query, "| where observed_at >= datetime(2026-09-16T10:00:00Z) and observed_at < datetime(2026-09-16T11:00:00Z)")
+	takeIndex := strings.Index(query, "| take 25")
+	if rangeIndex < 0 || takeIndex < 0 || rangeIndex > takeIndex {
+		t.Fatalf("timeline range must be applied before the limit:\n%s", query)
+	}
+}
 
 func TestBuildMetricsQueryScopesAndDownsamples(t *testing.T) {
 	query, err := BuildMetricsQuery(MetricsQueryOptions{
@@ -44,6 +226,49 @@ func TestBuildMetricsQueryScopesAndDownsamples(t *testing.T) {
 		if !strings.Contains(query, want) {
 			t.Fatalf("query missing %q:\n%s", want, query)
 		}
+	}
+}
+
+func TestBuildExperimentSearchQueryAppliesCustomHalfOpenRange(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	for _, ingestion := range []string{"projection", "remote-write"} {
+		t.Run(ingestion, func(t *testing.T) {
+			query, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+				Start: start, End: end, Ingestion: ingestion, Limit: 25,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			timeColumn := "wall_time"
+			if ingestion == "remote-write" {
+				timeColumn = "Timestamp"
+			}
+			if !strings.Contains(query, timeColumn+" >= todatetime('2026-09-16T10:00:00Z') and "+timeColumn+" < todatetime('2026-09-16T11:00:00Z')") {
+				t.Fatalf("query missing custom half-open range:\n%s", query)
+			}
+			if strings.Contains(query, "ago(7d)") {
+				t.Fatalf("custom range was narrowed to the default lookback:\n%s", query)
+			}
+		})
+	}
+	if _, err := BuildExperimentSearchQuery(MetricsQueryOptions{
+		Since: "1d", Start: start, End: end,
+	}); err == nil {
+		t.Fatal("expected since/custom range conflict")
+	}
+}
+
+func TestBuildMetricsQueryConvertsProjectionWallTimeForCustomRange(t *testing.T) {
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	query, err := BuildMetricsQuery(MetricsQueryOptions{Start: start, End: end, Ingestion: "projection"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const predicate = "| where todatetime(wall_time) >= todatetime('2026-09-16T10:00:00Z') and todatetime(wall_time) < todatetime('2026-09-16T11:00:00Z')"
+	if !strings.Contains(query, predicate) {
+		t.Fatalf("projection raw wall_time must be converted before range comparison:\n%s", query)
 	}
 }
 
@@ -374,7 +599,7 @@ func TestBuildRunHistoryQueryScopesBeforeDedupe(t *testing.T) {
 	}
 	const want = `let scoped = materialize(
 TauExpRunLifecycle
-| where cluster == 'west''us'
+| where cluster == @'west''us'
 | where namespace == 'research'
 | where local_queue == 'gpu-priority'
 | where workspace_id == 'sample'
@@ -676,7 +901,7 @@ func TestRunLifecycleIngestionMappingKQLIsSchemaOwnedAndIdempotent(t *testing.T)
 }
 
 func TestKQLStringLiteralEscapesSingleQuotes(t *testing.T) {
-	if got, want := kqlStringLiteral(`a'b`), `'a''b'`; got != want {
+	if got, want := kqlStringLiteral(`a'b`), `@'a''b'`; got != want {
 		t.Fatalf("KQL string literal = %q, want %q", got, want)
 	}
 }
@@ -713,5 +938,57 @@ func TestTelemetryNameConstantsPreserveKustoContracts(t *testing.T) {
 	}
 	if strings.Contains(projection, defaultRemoteWriteMetricName) {
 		t.Fatalf("projection schema must not name hosted remote-write metric %q:\n%s", defaultRemoteWriteMetricName, projection)
+	}
+}
+
+func TestExactRunMetricReadsOmitOnlyTheImplicitLookback(t *testing.T) {
+	startStep, endStep := int64(100), int64(200)
+	base := MetricsQueryOptions{
+		WorkspaceID: "workspace-a", Projects: []string{"project-a"}, Target: "experiment-a", TargetType: "experiment",
+		RunIDs: []string{"needle"}, MetricNames: []string{"train/loss"}, StartStep: &startStep, EndStep: &endStep,
+		TargetPoints: MinTargetPoints, ExactRun: true,
+	}
+	builders := map[string]func(MetricsQueryOptions) (string, error){
+		"typed": BuildTypedMetricsQuery,
+		"projection": func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "projection"
+			return BuildMetricsQuery(opts)
+		},
+		"remote-write": func(opts MetricsQueryOptions) (string, error) {
+			opts.Ingestion = "remote-write"
+			return BuildMetricsQuery(opts)
+		},
+	}
+	start := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	for name, build := range builders {
+		query, err := build(base)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(query, "ago(") || strings.Contains(query, ">= todatetime(") {
+			t.Fatalf("%s exact read kept a time predicate:\n%s", name, query)
+		}
+		for _, want := range []string{"run_id in ('needle')", "== 'experiment-a'", "step >= 100", "step <= 200", "workspace_id == 'workspace-a'"} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("%s exact read missing %q:\n%s", name, want, query)
+			}
+		}
+		broad := base
+		broad.ExactRun = false
+		if query, err := build(broad); err != nil || !strings.Contains(query, "ago(7d)") {
+			t.Fatalf("%s non-exact read lost its default lookback (err=%v):\n%s", name, err, query)
+		}
+		for reason, mutate := range map[string]func(*MetricsQueryOptions){
+			"missing run": func(opts *MetricsQueryOptions) { opts.RunIDs = nil },
+			"blank run":   func(opts *MetricsQueryOptions) { opts.RunIDs = []string{""} },
+			"since":       func(opts *MetricsQueryOptions) { opts.Since = "30d" },
+			"absolute":    func(opts *MetricsQueryOptions) { opts.Start, opts.End = start, start.Add(time.Hour) },
+		} {
+			opts := base
+			mutate(&opts)
+			if _, err := build(opts); err == nil {
+				t.Fatalf("%s %s: exact metric read was accepted", name, reason)
+			}
+		}
 	}
 }

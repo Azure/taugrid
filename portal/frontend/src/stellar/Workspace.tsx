@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { boardScopeKey, experimentsAPI, useWorkspace } from '../data';
 import { Empty, PageTitle } from '../components';
+import { HistoryRangeControl, useHistoryRange } from '../HistoryRangeControl';
 import type { MetricCatalogEntry, ResponseMeta, RunSummary, SeriesPoint } from './contracts';
 import {
   useExperimentsQuery, useLegacyExperimentResolverQuery, useMetricCatalogQuery, useMetricSeriesQuery,
@@ -51,13 +52,15 @@ export function StellarWorkspace() {
 
 function ExperimentDashboard() {
   const { state, update } = useExperimentURLState();
+  const historyRange = useHistoryRange('168h');
   const unresolvedRun = !state.experiment ? state.run : '';
   return <div className="thin-dashboard">
+    <HistoryRangeControl value={historyRange.value} onApply={historyRange.apply} defaultWindow="168h"/>
     <RefreshExperimentData/>
-    <ExperimentSearch/>
+    <ExperimentSearch range={historyRange.params} cursor={historyRange.cursor}/>
     {state.target ? <LegacyTargetResolver targetID={state.target}/> : unresolvedRun ? <RunTargetResolver runID={unresolvedRun}/> : <>
-      {state.experiment && <RunsTable key={`${state.project}:${state.experiment}`} experiment={state.experiment}/>}
-      {state.experiment && state.run && <RunDetailPanel key={`${state.project}:${state.experiment}:${state.run}`} experiment={state.experiment} runID={state.run}/>}
+      {state.experiment && <RunsTable key={`${state.project}:${state.experiment}`} experiment={state.experiment} range={historyRange.params} cursor={historyRange.cursor}/>}
+      {state.experiment && state.run && <RunDetailPanel key={JSON.stringify([state.project, state.experiment, state.run, state.runGroup])} experiment={state.experiment} runID={state.run}/>}
       {!state.experiment && <div className="stellar-state">Choose an experiment to load runs.</div>}
     </>}
     {state.experiment && <button className="stellar-clear" type="button" onClick={() => update({ experiment: '' }, false)}>Clear experiment selection</button>}
@@ -106,7 +109,7 @@ function LegacyTargetResolver({ targetID }: { targetID: string }) {
     if (!resolveRun) return;
     const detail = run.data?.run;
     if (!detail?.experiment_id) return;
-    update({ target: '', project: detail.project, experiment: detail.experiment_id, run: detail.run_id }, true, true);
+    update({ target: '', project: detail.project, experiment: detail.experiment_id, run: detail.run_id, runGroup: detail.run_group_id }, true, true);
   }, [resolveRun, run.data, update]);
   if (exact.length > 1) {
     return <div className="stellar-state error" role="alert">Experiment ID {targetID} exists in multiple projects; specify a project.</div>;
@@ -121,7 +124,7 @@ function LegacyTargetResolver({ targetID }: { targetID: string }) {
 
 function RunTargetResolver({ runID }: { runID: string }) {
   const { state } = useExperimentURLState();
-  const query = useRunResolverQuery(runID, state.project);
+  const query = useRunResolverQuery(runID, state.project, true, state.runGroup);
   return <ResolvedRunTarget runID={runID} query={query}/>;
 }
 
@@ -138,6 +141,7 @@ function ResolvedRunTarget({ runID, query }: {
       project: run.project,
       experiment: run.experiment_id,
       run: run.run_id,
+      runGroup: run.run_group_id,
     }, true, true);
   }, [query.data, update]);
   if (query.data && !query.data.run.experiment_id) {
@@ -148,7 +152,7 @@ function ResolvedRunTarget({ runID, query }: {
   }</QueryState>;
 }
 
-function ExperimentSearch() {
+function ExperimentSearch({ range, cursor }: { range: URLSearchParams; cursor: string }) {
   const { state, update } = useExperimentURLState();
   const [draft, setDraft] = useState(state.q);
   const [draftProject, setDraftProject] = useState(state.project);
@@ -161,7 +165,8 @@ function ExperimentSearch() {
   const query = useExperimentsQuery({
     q: state.q,
     project: queryProject,
-    cursor: state.experiment ? '' : state.cursor,
+    cursor: state.experiment ? '' : cursor,
+    range,
   });
   return <section className="thin-panel" aria-labelledby="experiment-search-title">
     <h2 id="experiment-search-title">1. Experiment search</h2>
@@ -177,7 +182,7 @@ function ExperimentSearch() {
     <QueryState name="Experiment search" query={query}>{() => {
       const data = query.data!;
       return <><DataState meta={data}/>
-        {!data.experiments.length ? <Empty>No experiments match this search.</Empty> :
+        {!data.experiments.length ? <Empty>{data.termination_reason ? 'Search incomplete; narrow the time range or project.' : data.next_cursor ? 'No matches in this batch; continue searching.' : 'No experiments match this search.'}</Empty> :
           <ul className="thin-experiment-list">{data.experiments.map(experiment => <li key={`${experiment.project}:${experiment.experiment_id}`}>
             <button type="button" aria-pressed={state.experiment === experiment.experiment_id && state.project === experiment.project}
               onClick={() => update({ target: '', experiment: experiment.experiment_id, project: experiment.project, cursor: '' }, false)}>
@@ -191,11 +196,11 @@ function ExperimentSearch() {
   </section>;
 }
 
-function RunsTable({ experiment }: { experiment: string }) {
+function RunsTable({ experiment, range, cursor }: { experiment: string; range: URLSearchParams; cursor: string }) {
   const { state, update } = useExperimentURLState();
   const [draft, setDraft] = useState(state.filter);
   useEffect(() => setDraft(state.filter), [state.filter]);
-  const query = useRunsQuery(experiment, { project: state.project, filter: state.filter, cursor: state.cursor });
+  const query = useRunsQuery(experiment, { project: state.project, filter: state.filter, cursor, range });
   return <section className="thin-panel" aria-labelledby="runs-title">
     <h2 id="runs-title">2. Runs</h2>
     <p className="thin-context">{experiment}</p>
@@ -206,9 +211,11 @@ function RunsTable({ experiment }: { experiment: string }) {
     <QueryState name="Runs" query={query}>{() => {
       const data = query.data!;
       return <><DataState meta={data}/>
-        {!data.runs.length ? <Empty>No runs match this experiment and filter.</Empty> :
+        {!data.runs.length ? <Empty>{data.next_cursor ? 'No matches in this batch; continue searching.' : 'No runs match this experiment and filter.'}</Empty> :
           <table className="thin-table"><thead><tr><th>Run</th><th>State</th><th>Owner</th><th>Updated</th><th>Metrics</th></tr></thead>
-            <tbody>{data.runs.map(run => <RunRow key={run.run_id} run={run} selected={state.run === run.run_id} select={() => update({ run: run.run_id }, false)}/>)}</tbody>
+            <tbody>{data.runs.map(run => <RunRow key={JSON.stringify([run.project, run.experiment_id, run.run_id, run.run_group_id])} run={run}
+              selected={state.run === run.run_id && state.runGroup === run.run_group_id}
+              select={() => update({ run: run.run_id, runGroup: run.run_group_id }, false)}/>)}</tbody>
           </table>}
         {data.next_cursor && <button type="button" onClick={() => update({ cursor: data.next_cursor! }, false)}>Next runs</button>}
       </>;
@@ -218,15 +225,16 @@ function RunsTable({ experiment }: { experiment: string }) {
 
 function RunRow({ run, selected, select }: { run: RunSummary; selected: boolean; select: () => void }) {
   return <tr className={selected ? 'selected' : ''}>
-    <td><button className="stellar-link" type="button" aria-pressed={selected} onClick={select}>{run.run_id}</button></td>
+    <td><button className="stellar-link" type="button" aria-description={run.run_group_id ? `Run group: ${run.run_group_id}` : 'No run group'} aria-pressed={selected} onClick={select}>{run.run_id}</button>
+      {run.run_group_id && <> <small>{run.run_group_id}</small></>}</td>
     <td>{run.lifecycle_state || run.state}</td><td>{run.owner || '—'}</td><td>{run.completed_at || run.started_at || run.created_at || '—'}</td><td>{run.metric_names.length || '—'}</td>
   </tr>;
 }
 
 function RunDetailPanel({ experiment, runID }: { experiment: string; runID: string }) {
   const { state } = useExperimentURLState();
-  const query = useRunDetailQuery(experiment, runID, state.project);
-  const catalogQuery = useMetricCatalogQuery(experiment, runID, state.project);
+  const query = useRunDetailQuery(experiment, runID, state.project, state.runGroup);
+  const catalogQuery = useMetricCatalogQuery(experiment, runID, state.project, state.runGroup);
   return <section className="thin-panel" aria-labelledby="run-detail-title">
     <h2 id="run-detail-title">3. Run detail</h2>
     <QueryState name="Run detail" query={query}>{() => {
@@ -257,7 +265,7 @@ function MetricPanel({ experiment, runID, catalog }: { experiment: string; runID
   const selected = catalog.some(metric => metric.name === state.metric) ? state.metric : '';
   const query = useMetricSeriesQuery(experiment, runID, selected, state.project, {
     startStep: state.startStep, endStep: state.endStep, stepInterval: state.stepInterval, maxPoints: state.maxPoints,
-  });
+  }, state.runGroup);
   return <div className="thin-metrics">
     <h2>4. Metrics and chart</h2>
     {!catalog.length ? <Empty>No metrics are available for this run.</Empty> : <>

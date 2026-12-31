@@ -1,0 +1,22 @@
+{{- if and .Values.functions.enabled .Values.functions.items.tauExpWindowMetricEventRows.enabled }}
+apiVersion: adx-mon.azure.com/v1
+kind: Function
+metadata:
+  name: {{ include "adx-mon.fullname" . }}-tau-exp-window-metric-event-rows
+  namespace: {{ include "adx-mon.namespace" . }}
+  labels:
+    {{- include "adx-mon.labels" . | nindent 4 }}
+    app.kubernetes.io/component: function
+spec:
+  database: {{ .Values.functions.items.tauExpWindowMetricEventRows.database | quote }}
+  body: |
+    .create-or-alter function with (folder = 'Tau/experiments', docstring = 'Scoped and deduplicated v1 metric events in a half-open observation window.', skipvalidation = 'true') TauExpWindowMetricEventRows(scope_workspaces:dynamic, scope_projects:dynamic, scope_keys:dynamic, lo:datetime, hi:datetime)
+    {
+      let selected = print keys=scope_keys | mv-expand keys | project lookup_key=tostring(keys);
+      TauExpMetricEventsV1
+      | where workspace_id in (scope_workspaces) and ['project'] in (scope_projects) and wall_time >= lo and wall_time < hi
+      | where tostring(pack_array(workspace_id, ['project'], experiment_id, run_group_id, run_id)) in (selected)
+      | where isnotempty(event_id)
+      | summarize arg_max(exported_at, workspace_id, ['project'], experiment_id, run_group_id, run_id, metric_name, step, wall_time, value, cluster, source_store_id) by event_id
+    }
+{{- end }}

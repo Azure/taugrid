@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -179,6 +180,7 @@ var additiveColumnMigrations = []struct {
 	definition string
 }{
 	{"runs", "experiment_id", "experiment_id TEXT NOT NULL DEFAULT ''"},
+	{"runs", "created_at_is_registration", "created_at_is_registration INTEGER NOT NULL DEFAULT 0"},
 	{"artifacts", "preview", "preview TEXT"},
 	{"artifacts", "external_ref", "external_ref TEXT"},
 	{"artifacts", "caption", "caption TEXT"},
@@ -996,9 +998,20 @@ func defaultManifestPaths(manifest Manifest) Manifest {
 func openDB(path string) (*sql.DB, error) {
 	registerTimestampCollationOnce.Do(func() {
 		registerTimestampCollationErr = sqlite.RegisterCollationUtf8(timestampCollation, compareRFC3339Nano)
+		if registerTimestampCollationErr == nil {
+			registerTimestampCollationErr = sqlite.RegisterDeterministicScalarFunction("tau_valid_timestamp", 1,
+				func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+					value, ok := args[0].(string)
+					if !ok {
+						return false, nil
+					}
+					_, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+					return err == nil, nil
+				})
+		}
 	})
 	if registerTimestampCollationErr != nil {
-		return nil, fmt.Errorf("register timestamp collation: %w", registerTimestampCollationErr)
+		return nil, fmt.Errorf("register SQLite timestamp helpers: %w", registerTimestampCollationErr)
 	}
 	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
 	if err != nil {

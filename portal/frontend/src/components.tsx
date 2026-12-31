@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { experimentPageURL, nativeExperimentURL, readableQuery, staleReadMessage, useScopedURL, useWorkspace } from './data';
+import { historyRangeURL } from './HistoryRangeControl';
 import type { GPU, Profiles, Tracking } from './types';
 
 export const measured = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
@@ -111,7 +112,9 @@ export function ProfileReadiness({ state }: { state?: Profiles }) {
     : <><Note>TauCluster generation {state.tauClusterGeneration ?? '—'} · profileSetHash {state.profileSetHash || '—'} · read-only readiness; profile selection is not available in Portal.</Note>
       {!state.readyProfiles?.length ? <Empty>No ready workload profiles authorize this namespace/team.</Empty> : <Table headers={['Profile', 'Execution target', 'Placement', 'Queue']} rows={state.readyProfiles.map(p => [text(p.name), text(p.executionTarget), text(p.placement), text(p.defaultLocalQueue)])}/>}</>}</>;
 }
-export function TrackingLink({ run, label = 'open ↗' }: { run: Tracking; label?: string }) {
+export function TrackingLink({ run, label = 'open ↗', historyRange }: {
+  run: Tracking; label?: string; historyRange?: URLSearchParams;
+}) {
   const { scope, managed } = useWorkspace();
   const path = run.experimentPath ? new URL(nativeExperimentURL(run.experimentPath), window.location.origin) : undefined;
   if (path && !path.searchParams.has('target') && run.runId) path.searchParams.set('target', run.runId);
@@ -119,9 +122,11 @@ export function TrackingLink({ run, label = 'open ↗' }: { run: Tracking; label
     path.searchParams.set('run', path.searchParams.get('target')!);
     path.searchParams.delete('target');
   }
-  return path ? <ScopedLink to={experimentPageURL(scope, managed, path.search)! + path.hash} className="back" title={run.runId}>{label}</ScopedLink>
+  return path ? <ScopedLink to={historyRange
+    ? historyRangeURL(experimentPageURL(scope, managed, path.search)! + path.hash, historyRange)
+    : experimentPageURL(scope, managed, path.search)! + path.hash} className="back" title={run.runId}>{label}</ScopedLink>
     : run.experimentTracking === 'available' && scope.experimentsUrl
-      ? <ScopedLink to="/portal/experiments" className="back">available ↗</ScopedLink>
+      ? <ScopedLink to={historyRange ? historyRangeURL('/portal/experiments', historyRange) : '/portal/experiments'} className="back">available ↗</ScopedLink>
       : <span className="muted">{run.experimentTracking || 'untracked'}</span>;
 }
 export function Stat({ href, label, value, of, sub, dot, tone, bar, unavailable }: {

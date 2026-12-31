@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 
 const RunSearchSchemaVersion = "tau.exp.run_search.v0"
 const runSearchLifecycleBatchSize = 200
+const runSearchCursorPredicate = `(r.created_at COLLATE tau_rfc3339_nano < ? COLLATE tau_rfc3339_nano OR (r.created_at COLLATE tau_rfc3339_nano = ? COLLATE tau_rfc3339_nano AND (r.project > ? OR (r.project = ? AND r.run_id > ?))))`
 
 var failureMetricTokens = []string{
 	"collapse_bad_steps",
@@ -43,8 +45,14 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	opts.CursorID = strings.TrimSpace(opts.CursorID)
 	opts.State = normalizeRunState(opts.State)
 	opts.Lifecycle = normalizeLifecycle(opts.Lifecycle)
+	if err := validateSearchRange(opts.Since, opts.Start, opts.End); err != nil {
+		return RunSearchResult{}, err
+	}
 	if opts.Limit < 0 {
 		return RunSearchResult{}, fmt.Errorf("limit must be non-negative")
+	}
+	if opts.ScanBudget < 0 {
+		return RunSearchResult{}, fmt.Errorf("scan budget must be non-negative")
 	}
 	if opts.Limit == 0 {
 		opts.Limit = 200
@@ -52,16 +60,32 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 	if opts.Limit > 1000 {
 		opts.Limit = 1000
 	}
-	backfill, err := s.EnsureMetricSummaries(ctx)
-	if err != nil {
-		return RunSearchResult{}, err
+	var backfill MetricSummaryBackfillResult
+	var incomplete bool
+	if opts.Start.IsZero() {
+		var err error
+		backfill, err = s.EnsureMetricSummaries(ctx)
+		if err != nil {
+			return RunSearchResult{}, err
+		}
+	} else {
+		var err error
+		incomplete, err = s.measurementIndexIncomplete(ctx, opts.Workspace, opts.Project, opts.ExactExperimentID)
+		if err != nil {
+			return RunSearchResult{}, fmt.Errorf("check measurement index coverage: %w", err)
+		}
+		if incomplete {
+			backfill.Warnings = append(backfill.Warnings, measurementIndexWarning)
+		}
 	}
 	where, args, err := s.runSearchWhere(ctx, opts)
 	if err != nil {
 		return RunSearchResult{}, err
 	}
-	if opts.Lifecycle != "" {
-		return s.searchRunsByLifecycle(ctx, opts, where, args, backfill)
+	if opts.Lifecycle != "" || (!opts.Start.IsZero() && (len(opts.MetricNames) > 0 || len(opts.MetricFilters) > 0)) {
+		result, err := s.searchFilteredRuns(ctx, opts, where, args, backfill)
+		result.MeasurementIndexIncomplete = incomplete
+		return result, err
 	}
 	sqlLimit := opts.Limit + 1
 	runs, err := s.runRecordsWhere(ctx, where, args, sqlLimit)
@@ -83,35 +107,44 @@ func (s *Store) SearchRuns(ctx context.Context, opts RunSearchOptions) (RunSearc
 		total = len(runs)
 	}
 	return RunSearchResult{
-		SchemaVersion: RunSearchSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		StorePath:     s.Root,
-		Target:        strings.TrimSpace(opts.Target),
-		Total:         total,
-		Truncated:     truncated,
-		Runs:          searchRuns,
-		Warnings:      backfill.Warnings,
+		MeasurementIndexIncomplete: incomplete,
+		SchemaVersion:              RunSearchSchemaVersion,
+		GeneratedAt:                time.Now().UTC().Format(time.RFC3339),
+		StorePath:                  s.Root,
+		Target:                     strings.TrimSpace(opts.Target),
+		Total:                      total,
+		Truncated:                  truncated,
+		Runs:                       searchRuns,
+		Warnings:                   backfill.Warnings,
 	}, nil
 }
 
-func (s *Store) searchRunsByLifecycle(ctx context.Context, opts RunSearchOptions, where string, args []any, backfill MetricSummaryBackfillResult) (RunSearchResult, error) {
-	offset := 0
+func (s *Store) searchFilteredRuns(ctx context.Context, opts RunSearchOptions, where string, args []any, backfill MetricSummaryBackfillResult) (RunSearchResult, error) {
+	pageWhere := where
+	pageArgs := args
 	searchRuns := []RunSearchRun{}
 	truncated := false
+	var scanned int
+	var continuationAt, continuationID string
 	for {
-		runs, err := s.runRecordsWherePage(ctx, where, args, runSearchLifecycleBatchSize, offset)
+		pageSize := runSearchLifecycleBatchSize
+		if opts.ScanBudget > 0 {
+			pageSize = min(pageSize, opts.ScanBudget-scanned)
+		}
+		runs, err := s.runRecordsWhere(ctx, pageWhere, pageArgs, pageSize)
 		if err != nil {
 			return RunSearchResult{}, err
 		}
 		if len(runs) == 0 {
 			break
 		}
+		scanned += len(runs)
 		batchRuns, err := s.searchRunRecords(ctx, runs, opts)
 		if err != nil {
 			return RunSearchResult{}, err
 		}
 		for _, run := range batchRuns {
-			if run.LifecycleState != opts.Lifecycle {
+			if opts.Lifecycle != "" && run.LifecycleState != opts.Lifecycle {
 				continue
 			}
 			searchRuns = append(searchRuns, run)
@@ -120,24 +153,38 @@ func (s *Store) searchRunsByLifecycle(ctx context.Context, opts RunSearchOptions
 				break
 			}
 		}
-		if truncated || len(runs) < runSearchLifecycleBatchSize {
+		if truncated || len(runs) < pageSize {
 			break
 		}
-		offset += len(runs)
+		last := runs[len(runs)-1]
+		if opts.ScanBudget > 0 && scanned >= opts.ScanBudget {
+			continuationAt, continuationID = last.CreatedAt, last.Project+"\x00"+last.RunID
+			truncated = true
+			break
+		}
+		join := " AND "
+		if where == "" {
+			join = "WHERE "
+		}
+		pageWhere = where + join + runSearchCursorPredicate
+		pageArgs = append(append([]any(nil), args...), last.CreatedAt, last.CreatedAt, last.Project, last.Project, last.RunID)
 	}
 	total := len(searchRuns)
 	if total > opts.Limit {
 		searchRuns = searchRuns[:opts.Limit]
 	}
 	return RunSearchResult{
-		SchemaVersion: RunSearchSchemaVersion,
-		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
-		StorePath:     s.Root,
-		Target:        strings.TrimSpace(opts.Target),
-		Total:         total,
-		Truncated:     truncated,
-		Runs:          searchRuns,
-		Warnings:      backfill.Warnings,
+		ScanLimited:    continuationAt != "",
+		ContinuationAt: continuationAt,
+		ContinuationID: continuationID,
+		SchemaVersion:  RunSearchSchemaVersion,
+		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
+		StorePath:      s.Root,
+		Target:         strings.TrimSpace(opts.Target),
+		Total:          total,
+		Truncated:      truncated,
+		Runs:           searchRuns,
+		Warnings:       backfill.Warnings,
 	}, nil
 }
 
@@ -151,13 +198,25 @@ func (s *Store) searchRunRecords(ctx context.Context, runs []RunRecord, opts Run
 	if err != nil {
 		return nil, err
 	}
+	listed, successFilters := summaries, opts.MetricFilters
+	if !opts.Start.IsZero() {
+		listed, err = s.windowMetricSummariesByRun(ctx, runIDs, opts.Start, opts.End)
+		if err != nil {
+			return nil, err
+		}
+		successFilters = nil
+	}
 	searchRuns := make([]RunSearchRun, 0, len(runs))
 	for _, run := range runs {
 		runTags := tags[run.RunID]
-		runSummaries := summaries[run.RunID]
-		classification := ClassifyRun(run, runTags, runSummaries, SuccessOptions{
+		runSummaries := listed[run.RunID]
+		names := metricSummaryNames(runSummaries)
+		if !opts.Start.IsZero() && !matchesWindowMetrics(runSummaries, names, opts.MetricNames, opts.MetricFilters) {
+			continue
+		}
+		classification := ClassifyRun(run, runTags, summaries[run.RunID], SuccessOptions{
 			Tags:          runTags,
-			MetricFilters: opts.MetricFilters,
+			MetricFilters: successFilters,
 			MinStep:       opts.MinStep,
 		})
 		searchRuns = append(searchRuns, RunSearchRun{
@@ -166,11 +225,25 @@ func (s *Store) searchRunRecords(ctx context.Context, runs []RunRecord, opts Run
 			Successful:     classification.Successful,
 			SuccessReasons: classification.Reasons,
 			Tags:           runTags,
-			MetricNames:    metricSummaryNames(runSummaries),
+			MetricNames:    names,
 			Metrics:        runSummaries,
 		})
 	}
 	return searchRuns, nil
+}
+
+func matchesWindowMetrics(summaries []MetricSummaryRecord, names, required []string, filters []MetricFilter) bool {
+	for _, name := range required {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(names, name) {
+			return false
+		}
+	}
+	for _, filter := range filters {
+		if !metricFilterMatches(summaries, filter) {
+			return false
+		}
+	}
+	return true
 }
 
 func ParseMetricFilter(spec string) (MetricFilter, error) {
@@ -289,7 +362,10 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		clauses = append(clauses, "r.project = ?")
 		args = append(args, opts.Project)
 	}
-	if opts.RunGroupID != "" {
+	if opts.ExactRunGroupID != nil {
+		clauses = append(clauses, "r.run_group_id = ?")
+		args = append(args, *opts.ExactRunGroupID)
+	} else if opts.RunGroupID != "" {
 		clauses = append(clauses, "r.run_group_id = ?")
 		args = append(args, opts.RunGroupID)
 	}
@@ -304,23 +380,36 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		}
 		clauses = append(clauses, "r.created_at >= ?")
 		args = append(args, since)
+	} else if !opts.Start.IsZero() {
+		predicate, rangeArgs := runTimeRangePredicate(opts.Start, opts.End)
+		clauses = append(clauses, predicate)
+		args = append(args, rangeArgs...)
 	}
 	if opts.CursorAt != "" || opts.CursorID != "" {
 		project, runID, err := searchCursorParts(opts.CursorAt, opts.CursorID)
 		if err != nil {
 			return "", nil, err
 		}
-		clauses = append(clauses, `(r.created_at COLLATE tau_rfc3339_nano < ? COLLATE tau_rfc3339_nano OR (r.created_at COLLATE tau_rfc3339_nano = ? COLLATE tau_rfc3339_nano AND (r.project > ? OR (r.project = ? AND r.run_id > ?))))`)
+		clauses = append(clauses, runSearchCursorPredicate)
 		args = append(args, opts.CursorAt, opts.CursorAt, project, project, runID)
 	}
 	if opts.Query != "" {
 		like := "%" + strings.ToLower(opts.Query) + "%"
+		metricText := "SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND lower(ms.metric_name) LIKE ?"
+		if !opts.Start.IsZero() {
+			metricText = `SELECT 1 FROM metric_window_samples s
+WHERE s.run_id = r.run_id AND s.wall_time_us >= ? AND s.wall_time_us < ? AND lower(s.metric_name) LIKE ?
+AND NOT EXISTS (SELECT 1 FROM metric_files pending WHERE pending.run_id = r.run_id
+  AND NOT EXISTS (SELECT 1 FROM metric_window_files covered WHERE covered.file_id = pending.file_id))`
+		}
 		clauses = append(clauses, `(lower(r.run_id) LIKE ? OR lower(r.project) LIKE ? OR lower(r.run_group_id) LIKE ? OR lower(coalesce(r.owner, '')) LIKE ? OR lower(coalesce(r.result_uri, '')) LIKE ? OR lower(coalesce(g.name, '')) LIKE ? OR EXISTS (
   SELECT 1 FROM tags t WHERE t.scope_type = 'run' AND t.scope_id = r.run_id AND (lower(t.key) LIKE ? OR lower(t.value) LIKE ?)
-) OR EXISTS (
-  SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND lower(ms.metric_name) LIKE ?
-))`)
-		args = append(args, like, like, like, like, like, like, like, like, like)
+) OR EXISTS (`+metricText+`))`)
+		args = append(args, like, like, like, like, like, like, like, like)
+		if !opts.Start.IsZero() {
+			args = append(args, ceilUnixMicro(opts.Start), ceilUnixMicro(opts.End))
+		}
+		args = append(args, like)
 	}
 	if opts.Workspace != "" {
 		clauses = append(clauses, workspaceRunClause)
@@ -334,7 +423,7 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 	}
 	for _, metricName := range opts.MetricNames {
 		metricName = strings.TrimSpace(metricName)
-		if metricName == "" {
+		if metricName == "" || !opts.Start.IsZero() {
 			continue
 		}
 		clauses = append(clauses, `EXISTS (
@@ -350,6 +439,9 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 		if filter.MetricName == "" {
 			return "", nil, fmt.Errorf("metric filter metric name is required")
 		}
+		if !opts.Start.IsZero() {
+			continue
+		}
 		clauses = append(clauses, fmt.Sprintf(`EXISTS (
   SELECT 1 FROM metric_summaries ms WHERE ms.run_id = r.run_id AND ms.metric_name = ? AND %s %s ?
 )`, column, sqliteMetricOperator(filter.Op)))
@@ -362,10 +454,6 @@ func (s *Store) runSearchWhere(ctx context.Context, opts RunSearchOptions) (stri
 }
 
 func (s *Store) runRecordsWhere(ctx context.Context, where string, args []any, limit int) ([]RunRecord, error) {
-	return s.runRecordsWherePage(ctx, where, args, limit, 0)
-}
-
-func (s *Store) runRecordsWherePage(ctx context.Context, where string, args []any, limit, offset int) ([]RunRecord, error) {
 	query := `
 SELECT r.run_id, r.project, r.experiment_id, r.run_group_id,
        coalesce(r.parent_run_id, ''), r.state, coalesce(r.owner, ''), r.created_at, coalesce(r.started_at, ''),
@@ -377,9 +465,6 @@ LEFT JOIN run_groups g ON g.run_group_id = r.run_group_id
 ORDER BY r.created_at COLLATE tau_rfc3339_nano DESC, r.project ASC, r.run_id ASC`
 	if limit > 0 {
 		query += " LIMIT " + strconv.Itoa(limit)
-		if offset > 0 {
-			query += " OFFSET " + strconv.Itoa(offset)
-		}
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -460,6 +460,9 @@ functions:
     tauExpMetricEventRows:
       enabled: false
       database: Metrics
+    tauExpWindowMetricEventRows:
+      enabled: false
+      database: Metrics
     tauExpSeriesCatalogRows:
       enabled: false
       database: Metrics

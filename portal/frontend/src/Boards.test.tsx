@@ -5,7 +5,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Overview } from './Boards';
+import { CostBoard, Overview } from './Boards';
 import { TrackingLink } from './components';
 import { WorkspaceProvider, createPortalQueryClient } from './data';
 import type { WorkspaceScope } from './types';
@@ -28,6 +28,39 @@ afterEach(() => {
 });
 
 describe('Platform overview', () => {
+  it('sends and displays the selected Cost history range', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      return Promise.resolve(json({
+        window: '1h0m0s', start: '2026-09-16T10:00:00Z', end: '2026-09-16T11:00:00Z',
+        totalGPUHours: 1, totalEstimatedCostUSD: 2, costAvailable: true, gpuHoursAvailable: true,
+        costCoverage: { observedSamples: 1, gpuHoursSamples: 1, costSamples: 1, utilizationSamples: 1 },
+        idleAvailable: false,
+        idleCoverage: { observedGPUs: 0, measuredGPUs: 0, eligibleGPUs: 0, observedSamples: 0, validSamples: 0 },
+        workspaces: [], idleGPUs: [],
+      }));
+    }));
+    const client = createPortalQueryClient();
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/portal/cost?window=168h&cursor=stale']}>
+      <WorkspaceProvider scope={scope} managed={false}><CostBoard/></WorkspaceProvider>
+    </MemoryRouter></QueryClientProvider>);
+
+    await screen.findByText(/2026-09-16T10:00:00Z to 2026-09-16T11:00:00Z/);
+    const user = userEvent.setup();
+    await user.selectOptions(screen.getByLabelText('History window'), 'custom');
+    await user.type(screen.getByLabelText('Start time'), '2026-09-16T10:00');
+    await user.type(screen.getByLabelText('End time'), '2026-09-16T11:00');
+    await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+
+    const start = encodeURIComponent(new Date('2026-09-16T10:00').toISOString());
+    const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
+    await waitFor(() => expect(requests.some(url => url.includes('/api/portal/cost') &&
+      url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+    expect(screen.getByLabelText('History window')).toHaveValue('custom');
+  });
+
   it('shows GPU topology with allocated and available capacity', async () => {
     const fetchMock = vi.fn((input: string | URL | Request) => {
       const url = String(input);

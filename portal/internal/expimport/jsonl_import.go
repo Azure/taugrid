@@ -179,14 +179,16 @@ func ImportJSONL(ctx context.Context, store *expstore.Store, opts JSONLImportOpt
 		}
 	}
 	record, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{
-		Run:             run,
-		Tags:            jsonlRunTags(opts),
-		Artifacts:       artifacts,
-		MetricFiles:     []expstore.MetricFileRecord{metricFile},
-		MetricSummaries: expstore.SummarizeMetricRows(metricFile, rows),
-		IdempotencyKey:  opts.IdempotencyKey,
-		Command:         "exp import jsonl",
-		RequestHash:     requestHash,
+		Run:                     run,
+		Tags:                    jsonlRunTags(opts),
+		Artifacts:               artifacts,
+		MetricFiles:             []expstore.MetricFileRecord{metricFile},
+		MetricSummaries:         expstore.SummarizeMetricRows(metricFile, rows),
+		MetricRowsByFile:        map[string][]expstore.MetricRow{metricFile.FileID: rows},
+		IdempotencyKey:          opts.IdempotencyKey,
+		Command:                 "exp import jsonl",
+		RequestHash:             requestHash,
+		CreatedAtIsRegistration: true,
 	})
 	if err != nil {
 		if cleanupErr := cleanupImportFiles(writtenFiles); cleanupErr != nil {

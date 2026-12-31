@@ -779,7 +779,7 @@ func TestSearchRunsLifecycleFilterScansPastFirstPage(t *testing.T) {
 				Project:    "tau",
 				RunGroupID: "baseline",
 				State:      "failed",
-				CreatedAt:  fmt.Sprintf("2026-06-10T17:%02d:%02dZ", i/60, i%60),
+				CreatedAt:  "2026-06-10T17:00:00Z",
 			},
 		}); err != nil {
 			t.Fatal(err)
@@ -791,7 +791,7 @@ func TestSearchRunsLifecycleFilterScansPastFirstPage(t *testing.T) {
 			Project:    "tau",
 			RunGroupID: "baseline",
 			State:      "succeeded",
-			CreatedAt:  "2026-06-09T17:00:00Z",
+			CreatedAt:  "2026-06-10T17:00:00Z",
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -803,6 +803,33 @@ func TestSearchRunsLifecycleFilterScansPastFirstPage(t *testing.T) {
 	}
 	if len(result.Runs) != 1 || result.Runs[0].RunID != "older-success" {
 		t.Fatalf("lifecycle search should scan beyond first page: %+v", result.Runs)
+	}
+	plan, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+SELECT r.run_id FROM runs r
+WHERE `+runSearchCursorPredicate+`
+ORDER BY r.created_at COLLATE tau_rfc3339_nano DESC, r.project ASC, r.run_id ASC
+LIMIT 200`, "2026-06-10T17:00:00Z", "2026-06-10T17:00:00Z", "tau", "tau", "failed-100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Close()
+	indexed := false
+	for plan.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := plan.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		indexed = indexed || strings.Contains(detail, "USING COVERING INDEX idx_runs_history_cursor")
+		if strings.Contains(detail, "USE TEMP B-TREE FOR ORDER BY") {
+			t.Fatalf("history cursor requires a temporary sort: %s", detail)
+		}
+	}
+	if err := plan.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !indexed {
+		t.Fatal("history cursor did not use the ordered run index")
 	}
 }
 

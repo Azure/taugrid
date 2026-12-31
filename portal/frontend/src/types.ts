@@ -15,7 +15,7 @@ export interface Profiles {
 }
 export interface Tracking { experimentPath?: string; experimentTracking?: string; runId?: string; project?: string; experiment?: string }
 export interface Run extends Tracking { name: string; namespace?: string; kind: string; status: string; age: string; resourceUid?: string }
-export interface Runs extends Scoped { namespace?: string; total: number; historyState?: string; historyDiagnostic?: string; runs: Run[] }
+export interface Runs extends Scoped { namespace?: string; total: number; historyState?: string; historyDiagnostic?: string; historyNextCursor?: string; runs: Run[] }
 export interface Overview extends Scoped {
   workloadProfiles?: Profiles; activeUnavailable?: string; runningUnavailable?: string;
   pending: {
@@ -116,7 +116,7 @@ export interface CostCoverage {
   observedSamples: number; gpuHoursSamples: number; costSamples: number; utilizationSamples: number;
 }
 export interface Cost extends Scoped {
-  window: string; totalGPUHours: number; totalEstimatedCostUSD: number;
+  window: string; start?: string; end?: string; totalGPUHours: number; totalEstimatedCostUSD: number;
   costAvailable: boolean; gpuHoursAvailable: boolean; costCoverage: CostCoverage; idleAvailable: boolean;
   idleCoverage: { observedGPUs: number; measuredGPUs: number; eligibleGPUs: number; observedSamples: number; validSamples: number };
   workspaces: {
@@ -126,7 +126,7 @@ export interface Cost extends Scoped {
   idleGPUs: { instance: string; gpu: string; modelName?: string; namespace?: string; pod?: string; avgUtilPct: number; samples: number }[];
 }
 export interface Ray extends Scoped {
-  total: number; namespace?: string; historyState?: string; historyDiagnostic?: string; history?: Run[];
+  total: number; namespace?: string; historyState?: string; historyDiagnostic?: string; historyNextCursor?: string; history?: Run[];
   clusters: { name: string; namespace: string; service: string; type?: string; proxyPath?: string; available: boolean }[];
 }
 export interface Lifecycle {

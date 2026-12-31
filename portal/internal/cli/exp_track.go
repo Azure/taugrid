@@ -163,6 +163,7 @@ func newExpTrackCmd(storePath *string) *cobra.Command {
 			if metricFile != nil {
 				recordOpts.MetricFiles = []expstore.MetricFileRecord{*metricFile}
 				recordOpts.MetricSummaries = expstore.SummarizeMetricRows(*metricFile, metricRows)
+				recordOpts.MetricRowsByFile = map[string][]expstore.MetricRow{metricFile.FileID: metricRows}
 			}
 			record, err := store.RecordRunData(cmd.Context(), recordOpts)
 			if err != nil {

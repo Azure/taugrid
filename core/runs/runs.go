@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/taugrid/core/expkusto"
 	"github.com/Azure/taugrid/core/workloadmeta"
 )
 
@@ -63,14 +64,17 @@ type Run struct {
 	ExperimentTracking string    `json:"experimentTracking"`
 	ExperimentPath     string    `json:"experimentPath,omitempty"`
 	ExecutionTarget    string    `json:"executionTarget,omitempty"`
+	historyObservedAt  time.Time
 }
 
 type Snapshot struct {
-	Namespace         string `json:"namespace,omitempty"`
-	Total             int    `json:"total"`
-	Runs              []Run  `json:"runs"`
-	HistoryState      string `json:"historyState"`
-	HistoryDiagnostic string `json:"historyDiagnostic,omitempty"`
+	Namespace         string                     `json:"namespace,omitempty"`
+	Total             int                        `json:"total"`
+	Runs              []Run                      `json:"runs"`
+	HistoryState      string                     `json:"historyState"`
+	HistoryDiagnostic string                     `json:"historyDiagnostic,omitempty"`
+	HistoryNextCursor string                     `json:"historyNextCursor,omitempty"`
+	HistoryNext       *expkusto.RunHistoryCursor `json:"-"`
 }
 
 func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
@@ -113,11 +117,24 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 	if historyScope.LocalQueue == "" {
 		historyScope.LocalQueue = opts.Queue
 	}
-	history, err := opts.History.ListHistory(ctx, historyScope)
+	var history []Run
+	var err error
+	if paged, ok := opts.History.(PagedHistoryReader); ok {
+		var page HistoryPage
+		page, err = paged.ListHistoryPage(ctx, historyScope)
+		history, snap.HistoryNext = page.Runs, page.Next
+	} else if historyScope.After != nil {
+		return snap, fmt.Errorf("durable history source does not support pagination")
+	} else {
+		history, err = opts.History.ListHistory(ctx, historyScope)
+	}
 	if err != nil {
 		snap.HistoryState = historyStateUnavailable
 		snap.HistoryDiagnostic = "durable run history query failed"
 		snap.Total = len(snap.Runs)
+		if historyScope.After != nil {
+			return snap, fmt.Errorf("list durable history page: %w", err)
+		}
 		if liveUnavailable {
 			return snap, fmt.Errorf("list live and durable runs: jobs: %v; rayjobs: %v; history: %w", jobsErr, rayErr, err)
 		}
@@ -129,7 +146,12 @@ func Board(ctx context.Context, r Reader, opts Options) (Snapshot, error) {
 			history[i].Source = "tau"
 		}
 	}
-	snap.Runs = mergeHistory(snap.Runs, filterQueue(history, opts.Queue))
+	history = filterQueue(history, opts.Queue)
+	if historyScope.After != nil {
+		snap.Runs = excludeLiveHistory(history, snap.Runs)
+	} else {
+		snap.Runs = mergeHistory(snap.Runs, history)
+	}
 	snap.HistoryState = historyStateAvailable
 	snap.Total = len(snap.Runs)
 	return snap, nil

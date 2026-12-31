@@ -3,7 +3,7 @@
 import { QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPortalQueryClient, WorkspaceProvider } from '../data';
 import type { WorkspaceScope } from '../types';
@@ -49,15 +49,17 @@ function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-function LocationView() {
+function LocationView({historyControl = false}: {historyControl?: boolean}) {
   const location = useLocation();
-  return <output aria-label="location">{location.pathname + location.search}</output>;
+  const navigate = useNavigate();
+  return <><output aria-label="location">{location.pathname + location.search}</output>
+    {historyControl && <button type="button" onClick={() => navigate(-1)}>Browser back</button>}</>;
 }
 
-function renderWorkspace(initialEntry = '/portal/experiments', scope = baseScope) {
+function renderWorkspace(initialEntry = '/portal/experiments', scope = baseScope, historyControl = false) {
   const client = createPortalQueryClient();
   return render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[initialEntry]}>
-    <WorkspaceProvider scope={scope} managed={scope.managed}><StellarWorkspace/><LocationView/></WorkspaceProvider>
+    <WorkspaceProvider scope={scope} managed={scope.managed}><StellarWorkspace/><LocationView historyControl={historyControl}/></WorkspaceProvider>
   </MemoryRouter></QueryClientProvider>);
 }
 
@@ -67,6 +69,116 @@ afterEach(() => {
 });
 
 describe('typed experiment dashboard', () => {
+  it('does not present a budget-limited search as no matches', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(json({
+      metadata: {...metadata('partial', ['Narrow the search.']), termination_reason: 'scan_budget'},
+      experiments: [],
+    }))));
+    renderWorkspace();
+    expect(await screen.findByText('Search incomplete; narrow the time range or project.')).toBeVisible();
+    expect(screen.queryByText('No experiments match this search.')).not.toBeInTheDocument();
+  });
+
+  it('offers continuation instead of claiming an empty budget-limited search is complete', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      const next = url.searchParams.has('cursor');
+      return Promise.resolve(json({
+        metadata: {...metadata(), continuation_reason: next ? undefined : 'scan_budget'},
+        experiments: next ? [experiment('exp-one', 'vision', 'One')] : [],
+        next_cursor: next ? undefined : 'next',
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    expect(await screen.findByText('No matches in this batch; continue searching.')).toBeVisible();
+    await user.click(screen.getByRole('button', {name: 'Next experiments'}));
+    expect(await screen.findByText('One')).toBeVisible();
+  });
+
+  it.each([
+    ['/portal/experiments?q=one&cursor=old', '/experiments/search'],
+    ['/portal/experiments?experiment=exp-one&project=vision&cursor=old', '/experiments/exp-one/runs'],
+  ])('starts a fresh default page for the legacy bookmark %s', async (bookmark, route) => {
+    const queries: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      if (url.pathname.endsWith(route)) queries.push(url.searchParams);
+      return Promise.resolve(json(url.pathname.endsWith('/runs') ? {
+        metadata: metadata(), target: 'exp-one', runs: [], next_cursor: 'fresh',
+      } : {metadata: metadata(), experiments: [], next_cursor: 'fresh'}));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace(bookmark);
+    const next = await screen.findByRole('button', {name: /^Next (experiments|runs)$/});
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries.every(query => query.get('window') === '168h' && !query.has('cursor'))).toBe(true);
+    expect(screen.getByLabelText('location')).not.toHaveTextContent('cursor=');
+    await user.click(next);
+    await waitFor(() => expect(queries.at(-1)?.get('cursor')).toBe('fresh'));
+    expect(queries.at(-1)?.get('window')).toBe('168h');
+  });
+
+  it('reports conflicting bookmarked ranges and recovers when a preset is applied', async () => {
+    const requests: URLSearchParams[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const query = new URL(String(input), 'https://portal.example').searchParams;
+      requests.push(query);
+      if (query.has('start')) {
+        return Promise.resolve(json({ error: { code: 'INVALID_ARGUMENT', message: 'start must be specified exactly once' } }, 400));
+      }
+      return Promise.resolve(json({
+        metadata: metadata(), experiments: [experiment('exp-one', 'vision', 'One')],
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?window=168h&start=&start=bad&cursor=stale');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('start must be specified exactly once');
+    expect(requests).toHaveLength(1);
+    expect(requests[0].getAll('start')).toEqual(['', 'bad']);
+    expect(requests[0].get('window')).toBe('168h');
+    expect(requests[0].get('cursor')).toBe('stale');
+
+    await user.selectOptions(screen.getByLabelText('History window'), '168h');
+    await user.click(screen.getByRole('button', {name: 'Apply time range'}));
+    expect(await screen.findByRole('button', {name: /One/})).toBeVisible();
+    expect(requests[1].has('start')).toBe(false);
+    expect(requests[1].has('cursor')).toBe(false);
+  });
+
+  it('applies an absolute range to experiment and run searches and clears stale cursors', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = String(input);
+      requests.push(url);
+      if (url.includes('/experiments/exp-one/runs')) return Promise.resolve(json({
+        metadata: metadata(), target: 'exp-one', runs: [run('run-1', 'vision')],
+      }));
+      return Promise.resolve(json({
+        metadata: metadata(), experiments: [experiment('exp-one', 'vision', 'One')],
+      }));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?q=one&cursor=stale&window=168h');
+
+    await screen.findByRole('button', { name: /One/ });
+    await user.selectOptions(screen.getByLabelText('History window'), 'custom');
+    await user.type(screen.getByLabelText('Start time'), '2026-09-16T10:00');
+    await user.type(screen.getByLabelText('End time'), '2026-09-16T11:00');
+    await user.click(screen.getByRole('button', { name: 'Apply time range' }));
+
+    const start = encodeURIComponent(new Date('2026-09-16T10:00').toISOString());
+    const end = encodeURIComponent(new Date('2026-09-16T11:00').toISOString());
+    await waitFor(() => expect(requests.some(url => url.includes('/experiments/search') &&
+      url.includes(`start=${start}`) && url.includes(`end=${end}`) && !url.includes('cursor='))).toBe(true));
+    expect(screen.getByLabelText('location').textContent).not.toContain('cursor=');
+
+    await user.click(await screen.findByRole('button', { name: /One/ }));
+    await waitFor(() => expect(requests.some(url => url.includes('/experiments/exp-one/runs') &&
+      url.includes(`start=${start}`) && url.includes(`end=${end}`))).toBe(true));
+  });
+
   it('navigates through the canonical endpoints within a five-request budget', async () => {
     const requests: string[] = [];
     vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
@@ -110,6 +222,54 @@ describe('typed experiment dashboard', () => {
     expect(screen.getByLabelText('location')).toHaveTextContent('experiment=exp-one');
     expect(screen.getByLabelText('location')).toHaveTextContent('run=run-1');
     expect(screen.getByLabelText('location')).toHaveTextContent('metric=train%2Floss');
+  });
+
+  it('opens the two groups of a same-ID run after paging without sharing chart data', async () => {
+    const requests: URL[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), 'https://portal.example');
+      requests.push(url);
+      const path = url.pathname;
+      const group = url.searchParams.get('group');
+      const value = group === 'group-b' ? 2 : 1;
+      if (path.endsWith('/experiments/search')) return Promise.resolve(json({metadata: metadata(), experiments: []}));
+      if (path.endsWith('/exp-one/runs')) {
+        const second = url.searchParams.has('cursor');
+        return Promise.resolve(json({metadata: metadata(), target: 'exp-one',
+          runs: [{...run('shared', 'vision'), run_group_id: second ? 'group-b' : ''}],
+          next_cursor: second ? undefined : 'second-page',
+        }));
+      }
+      if (path.endsWith('/metrics')) return Promise.resolve(json({
+        metadata: metadata(), run_id: 'shared', metrics: [{name: 'train/loss', latest_value: value}],
+      }));
+      if (path.endsWith('/series')) return Promise.resolve(json({
+        metadata: metadata(), target: 'exp-one', run_id: 'shared', metric: 'train/loss',
+        max_points: 500, source_points: 1, returned_points: 1, points: [{step: value, value}],
+      }));
+      return Promise.resolve(json({metadata: metadata(), run: {...run('shared', 'vision'), run_group_id: group ?? ''}}));
+    }));
+    const user = userEvent.setup();
+    renderWorkspace('/portal/experiments?experiment=exp-one&project=vision&window=168h', baseScope, true);
+    await user.click(await screen.findByRole('button', {name: 'shared'}));
+    await user.selectOptions(await screen.findByLabelText('Metric'), 'train/loss');
+    expect(await screen.findByText('value 1.000–1.000')).toBeVisible();
+    await user.click(screen.getByRole('button', {name: 'Next runs'}));
+    await screen.findByText('group-b', {selector: 'small'});
+    await user.click(screen.getByRole('button', {name: 'shared'}));
+    expect((await screen.findByLabelText<HTMLSelectElement>('Metric')).value).toBe('');
+    await user.selectOptions(screen.getByLabelText('Metric'), 'train/loss');
+    expect(await screen.findByText('value 2.000–2.000')).toBeVisible();
+    for (const route of ['/shared', '/shared/metrics', '/shared/series']) {
+      const matches = requests.filter(url => url.pathname.endsWith(route));
+      expect(matches.map(url => url.searchParams.get('group'))).toEqual(['', 'group-b']);
+      expect(matches.every(url => !url.searchParams.has('window'))).toBe(true);
+    }
+    expect(screen.getByLabelText('location')).toHaveTextContent('group=group-b');
+    expect(screen.getByLabelText('location')).toHaveTextContent('window=168h');
+    await user.click(screen.getByRole('button', {name: 'Browser back'}));
+    expect(await screen.findByText('value 1.000–1.000')).toBeVisible();
+    expect(screen.getByLabelText('location')).not.toHaveTextContent('group=group-b');
   });
 
   it('honors deep-linked filters and bounded series controls', async () => {
@@ -234,6 +394,25 @@ describe('typed experiment dashboard', () => {
 
     expect(await screen.findByText('No runs match this experiment and filter.')).toBeVisible();
     expect(requests.some(url => url.includes('cursor=page-2'))).toBe(true);
+    expect(requests.some(url => url.includes('/runs/experiment-7'))).toBe(false);
+  });
+
+  it('does not resolve a legacy link as a run after an incomplete experiment search', async () => {
+    const requests: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => {
+      const url = new URL(String(input), window.location.origin);
+      requests.push(url.pathname + url.search);
+      if (url.pathname.endsWith('/experiments/search') && url.searchParams.get('q') === 'experiment-7') {
+        return Promise.resolve(json({
+          metadata: {...metadata('partial'), termination_reason: 'scan_budget'}, experiments: [],
+        }));
+      }
+      return Promise.resolve(json({metadata: metadata(), experiments: []}));
+    }));
+
+    renderWorkspace('/portal/experiments?target=experiment-7&project=vision');
+
+    expect(await screen.findByText('Experiment search was incomplete; narrow the time range or project before resolving this link.')).toBeVisible();
     expect(requests.some(url => url.includes('/runs/experiment-7'))).toBe(false);
   });
 

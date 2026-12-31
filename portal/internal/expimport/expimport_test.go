@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,143 @@ import (
 
 	"github.com/Azure/taugrid/portal/internal/expstore"
 )
+
+func TestDelayedJSONLMeasurementsDriveHistoricalMembership(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "initial", Project: "research", Group: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	start := time.Date(2025, 7, 17, 18, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		id        string
+		timestamp time.Time
+	}{
+		{"match", start.Add(time.Second)},
+		{"gap", start.Add(time.Hour)},
+	} {
+		_, err := store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+			RunID: test.id, ExperimentID: test.id, Project: "research", RunGroupID: "batch",
+			CreatedAt: "2025-07-17T15:00:00Z", State: "succeeded",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := filepath.Join(t.TempDir(), "history.jsonl")
+		writeJSONLLines(t, history,
+			fmt.Sprintf(`{"_step":100,"_timestamp":%d,"loss":0.4}`, start.Add(-time.Hour).Unix()),
+			fmt.Sprintf(`{"_step":10,"_timestamp":%d,"loss":0.2}`, test.timestamp.Unix()))
+		_, err = ImportJSONL(ctx, store, JSONLImportOptions{
+			RunID: test.id, ExperimentID: test.id, Project: "research", RunGroupID: "batch", History: []string{history}, SkipArtifacts: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := start.Add(2 * time.Second)
+	runs, err := store.SearchRuns(ctx, expstore.RunSearchOptions{Project: "research", Start: start, End: end, Limit: 1})
+	if err != nil || len(runs.Runs) != 1 || runs.Runs[0].RunID != "match" || runs.Truncated {
+		t.Fatalf("historical runs: %+v, %v", runs, err)
+	}
+	experiments, err := store.SearchExperiments(ctx, expstore.ExperimentSearchOptions{Project: "research", Start: start, End: end, Limit: 1})
+	if err != nil || len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "match" || experiments.Truncated {
+		t.Fatalf("historical experiments: %+v, %v", experiments, err)
+	}
+
+	// The import itself is a write, not observed activity: a range around the
+	// import time must not include the imported experiments or their runs.
+	importStart := time.Now().UTC().Add(-time.Hour)
+	importEnd := importStart.Add(2 * time.Hour)
+	runs, err = store.SearchRuns(ctx, expstore.RunSearchOptions{Project: "research", Start: importStart, End: importEnd})
+	if err != nil || len(runs.Runs) != 0 {
+		t.Fatalf("import-time runs: %+v, %v", runs, err)
+	}
+	experiments, err = store.SearchExperiments(ctx, expstore.ExperimentSearchOptions{Project: "research", Start: importStart, End: importEnd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Init creates an empty "initial" experiment now, which legitimately
+	// matches by creation time; only the populated imports must stay out.
+	if len(experiments.Experiments) != 1 || experiments.Experiments[0].ExperimentID != "initial" {
+		t.Fatalf("import-time experiments: %+v", experiments.Experiments)
+	}
+}
+
+func TestFirstJSONLRegistrationDoesNotCountAsHistoricalActivity(t *testing.T) {
+	ctx := t.Context()
+	store, _, err := expstore.Init(ctx, filepath.Join(t.TempDir(), "store"), expstore.InitOptions{Name: "local", Project: "research"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	sample := time.Date(2025, 7, 17, 18, 0, 0, 0, time.UTC)
+	history := filepath.Join(t.TempDir(), "history.jsonl")
+	writeJSONLLines(t, history, fmt.Sprintf(`{"_step":1,"_timestamp":%d,"loss":0.4}`, sample.Unix()))
+	untimed := filepath.Join(t.TempDir(), "untimed.jsonl")
+	writeJSONLLines(t, untimed, `{"_step":1,"loss":0.4}`, `{"_step":2,"_timestamp":"not a timestamp","loss":0.2}`)
+	importRun := func(id, path string) JSONLImportResult {
+		t.Helper()
+		result, err := ImportJSONL(ctx, store, JSONLImportOptions{RunID: id, ExperimentID: id, History: []string{path}, SkipArtifacts: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	search := func(id string, start, end time.Time) []expstore.RunSearchRun {
+		t.Helper()
+		result, err := store.SearchRuns(ctx, expstore.RunSearchOptions{ExactRunID: id, Start: start, End: end})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Runs
+	}
+	registration := func(id string) time.Time {
+		t.Helper()
+		runs := search(id, time.Time{}, time.Time{})
+		if len(runs) != 1 {
+			t.Fatalf("unbounded search for %q returned %d runs, want 1", id, len(runs))
+		}
+		at, err := time.Parse(time.RFC3339Nano, runs[0].CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	importRun("imported", history)
+	registeredAt := registration("imported")
+	if reused := importRun("imported", history).Reused; !reused || !registration("imported").Equal(registeredAt) {
+		t.Fatal("re-import did not preserve the original run")
+	}
+	if runs := search("imported", sample, sample.Add(time.Second)); len(runs) != 1 {
+		t.Errorf("sample window returned %d runs, want 1", len(runs))
+	}
+	if runs := search("imported", registeredAt, registeredAt.Add(time.Second)); len(runs) != 0 {
+		t.Errorf("registration window returned %d imported runs, want 0", len(runs))
+	}
+	experiments, err := store.SearchExperiments(ctx, expstore.ExperimentSearchOptions{
+		Query: "imported", Start: registeredAt, End: registeredAt.Add(time.Second),
+	})
+	if err != nil || len(experiments.Experiments) != 0 {
+		t.Errorf("registration window returned %d imported experiments, want 0 (err=%v)", len(experiments.Experiments), err)
+	}
+
+	importRun("untimed", untimed)
+	untimedAt := registration("untimed")
+	if runs := search("untimed", untimedAt, untimedAt.Add(time.Second)); len(runs) != 0 {
+		t.Errorf("registration window returned %d runs without valid sample times, want 0", len(runs))
+	}
+	_, err = store.RecordRunData(ctx, expstore.RecordRunDataOptions{Run: expstore.RunRecord{
+		RunID: "manual", ExperimentID: "manual", CreatedAt: registeredAt.Format(time.RFC3339Nano),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	importRun("manual", untimed)
+	if runs := search("manual", registeredAt, registeredAt.Add(time.Second)); len(runs) != 1 || !registration("manual").Equal(registeredAt) {
+		t.Errorf("adding metrics to a preexisting run did not preserve its creation evidence: %d runs, want 1", len(runs))
+	}
+}
 
 func TestImportJSONLWritesResearchMetricHistory(t *testing.T) {
 	ctx := context.Background()

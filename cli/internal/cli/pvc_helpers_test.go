@@ -1497,6 +1497,94 @@ func TestPVCStreamHelperRetriesAfterDelayedBlobFuseVisibility(t *testing.T) {
 	assertErr(t, err, "result directory not found")
 }
 
+func TestPVCStreamHelperTeardownWithPendingHeartbeatRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell and FIFO test")
+	}
+	realMV, err := exec.LookPath("mv")
+	must(t, err)
+	realRM, err := exec.LookPath("rm")
+	must(t, err)
+	realTar, err := exec.LookPath("tar")
+	must(t, err)
+	for _, test := range []struct {
+		name string
+		exit int
+	}{{"success", 0}, {"error", 17}, {"signal", 143}} {
+		t.Run(test.name, func(t *testing.T) {
+			root, binDir, stateDir := t.TempDir(), t.TempDir(), t.TempDir()
+			lockFile := filepath.Join(stateDir, "stream.active")
+			mustWriteFile(t, filepath.Join(root, "sample.txt"), []byte("stream bytes"), 0o600)
+			for _, name := range []string{"ready", "release", "done"} {
+				out, err := exec.Command("mkfifo", filepath.Join(binDir, name)).CombinedOutput()
+				if err != nil {
+					t.Fatalf("mkfifo: %v: %s", err, out)
+				}
+			}
+			// Park a real rename after the heartbeat has written its temporary file.
+			// Release it immediately after cleanup unlinks the first of its two paths.
+			mustWriteFile(t, filepath.Join(binDir, "mv"), []byte(`#!/bin/sh
+case "$2" in
+  "$TAU_TEST_LOCK".hb.*)
+    printf 'ready\n' >"$TAU_TEST_BIN/ready"
+    read -r _ <"$TAU_TEST_BIN/release"
+    "$TAU_TEST_MV" "$@"
+    printf 'done\n' >"$TAU_TEST_BIN/done"
+    ;;
+  *) exec "$TAU_TEST_MV" "$@" ;;
+esac
+`), 0o700)
+			mustWriteFile(t, filepath.Join(binDir, "rm"), []byte(`#!/bin/sh
+for arg do
+  [ "$arg" != -f ] || continue
+  "$TAU_TEST_RM" -f "$arg" || exit
+  case "$arg" in
+    "$TAU_TEST_LOCK"|"$TAU_TEST_LOCK".hb.*)
+      if [ ! -e "$TAU_TEST_BIN/interleaved" ]; then
+        : >"$TAU_TEST_BIN/interleaved"
+        printf 'release\n' >"$TAU_TEST_BIN/release"
+        read -r _ <"$TAU_TEST_BIN/done"
+      fi ;;
+  esac
+done
+`), 0o700)
+			mustWriteFile(t, filepath.Join(binDir, "tar"), []byte(`#!/bin/sh
+read -r _ <"$TAU_TEST_BIN/ready"
+case "$TAU_TEST_MODE" in
+  error) exit 17 ;;
+  signal) read -r main_pid _ <"$TAU_TEST_LOCK"; kill -TERM "$main_pid" ;;
+  *) exec "$TAU_TEST_TAR" "$@" ;;
+esac
+`), 0o700)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", pvcStreamHelperScript(), "helper", root, "0", lockFile)
+			cmd.Stdin = strings.NewReader("\n")
+			cmd.Env = append(os.Environ(), "COPYFILE_DISABLE=1", "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"TAU_TEST_LOCK="+lockFile, "TAU_TEST_BIN="+binDir, "TAU_TEST_MODE="+test.name,
+				"TAU_TEST_MV="+realMV, "TAU_TEST_RM="+realRM, "TAU_TEST_TAR="+realTar)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			cmd.WaitDelay = time.Second
+			output, err := cmd.Output()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != test.exit || (test.exit == 0 && err != nil) {
+				t.Fatalf("wanted exit %d, got %v (%v): %s", test.exit, cmd.ProcessState, err, &stderr)
+			}
+			if test.exit == 0 {
+				dest := filepath.Join(t.TempDir(), "output")
+				if files, total, err := extractTarStream(bytes.NewReader(output), dest); err != nil || files != 1 || total != 12 {
+					t.Fatalf("stream got (%d, %d, %v)", files, total, err)
+				}
+				assertFiles(t, map[string]string{filepath.Join(dest, "sample.txt"): "stream bytes"})
+			}
+			assertFiles(t, map[string]string{filepath.Join(binDir, "interleaved"): ""})
+			if entries, err := os.ReadDir(stateDir); err != nil || len(entries) != 0 {
+				t.Fatalf("stream state after teardown = %v, %v; want no lock, temporary publish, or probe", entries, err)
+			}
+		})
+	}
+}
+
 func TestExtractTarStreamFailureCollisionsRollbackAndPermissions(t *testing.T) {
 	// Truncated stream & non-zero remote tar preserve existing checkpoint.
 	dest := t.TempDir()

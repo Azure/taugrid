@@ -22,6 +22,9 @@ const idleMinSamples = 10
 
 type Options struct {
 	Window           time.Duration
+	Start            time.Time
+	End              time.Time
+	CustomRange      bool
 	IdleThresholdPct float64
 	CostDatabase     string
 	Namespace        string
@@ -67,6 +70,8 @@ type IdleGPU struct {
 
 type Snapshot struct {
 	Window                string          `json:"window"`
+	Start                 string          `json:"start,omitempty"`
+	End                   string          `json:"end,omitempty"`
 	TotalGPUHours         float64         `json:"totalGPUHours"`
 	TotalEstimatedCostUSD float64         `json:"totalEstimatedCostUSD"`
 	CostAvailable         bool            `json:"costAvailable"`
@@ -80,6 +85,16 @@ type Snapshot struct {
 
 func Board(ctx context.Context, q kustoquery.Querier, opts Options) (Snapshot, error) {
 	window := opts.Window
+	if opts.Start.IsZero() != opts.End.IsZero() || (!opts.Start.IsZero() && !opts.End.After(opts.Start)) {
+		return Snapshot{}, fmt.Errorf("cost range requires both bounds and end must be after start")
+	}
+	if opts.CustomRange && (!opts.Start.IsZero() &&
+		(!isHourBoundary(opts.Start) || !isHourBoundary(opts.End))) {
+		return Snapshot{}, fmt.Errorf("custom cost ranges must align to whole UTC hours")
+	}
+	if !opts.Start.IsZero() {
+		window = opts.End.Sub(opts.Start)
+	}
 	if window <= 0 {
 		window = DefaultWindow
 	}
@@ -88,15 +103,20 @@ func Board(ctx context.Context, q kustoquery.Querier, opts Options) (Snapshot, e
 		threshold = DefaultIdleThresholdPct
 	}
 
-	workspaceRows, err := q.Query(ctx, buildWorkspaceKQL(window, opts.CostDatabase, opts.Namespace, opts.Cluster))
+	workspaceRows, err := q.Query(ctx, buildWorkspaceKQLWithRange(window, opts.Start, opts.End, opts.CostDatabase, opts.Namespace, opts.Cluster))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("query allocation cost by workspace: %w", err)
 	}
-	idleRows, err := q.Query(ctx, buildIdleKQL(window, opts.Namespace, opts.Cluster))
+	idleRows, err := q.Query(ctx, buildIdleKQLWithRange(window, opts.Start, opts.End, opts.Namespace, opts.Cluster))
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("query idle gpus: %w", err)
 	}
-	return assemble(window, threshold, opts.Namespace, opts.Cluster, workspaceRows, idleRows), nil
+	snapshot := assemble(window, threshold, opts.Namespace, opts.Cluster, workspaceRows, idleRows)
+	if !opts.Start.IsZero() {
+		snapshot.Start = opts.Start.UTC().Format(time.RFC3339Nano)
+		snapshot.End = opts.End.UTC().Format(time.RFC3339Nano)
+	}
+	return snapshot, nil
 }
 
 func windowSeconds(window time.Duration) int64 {
@@ -104,12 +124,16 @@ func windowSeconds(window time.Duration) int64 {
 }
 
 func buildWorkspaceKQL(window time.Duration, database, namespace, cluster string) string {
+	return buildWorkspaceKQLWithRange(window, time.Time{}, time.Time{}, database, namespace, cluster)
+}
+
+func buildWorkspaceKQLWithRange(window time.Duration, start, end time.Time, database, namespace, cluster string) string {
 	if strings.TrimSpace(database) == "" {
 		database = "CostTracking"
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "let CostRows = materialize(database(%s).GpuCostHourly\n", kustoquery.QuoteString(database))
-	fmt.Fprintf(&b, "| where Timestamp > ago(%ds)\n", windowSeconds(window))
+	writeCostTimeFilter(&b, window, start, end)
 	if namespace != "" {
 		fmt.Fprintf(&b, "| where namespace == %s\n", kustoquery.QuoteString(namespace))
 	}
@@ -126,7 +150,7 @@ func buildWorkspaceKQL(window time.Duration, database, namespace, cluster string
 	b.WriteString("| summarize HourlyGpuHours=sum(ClusterGpuHours), HourlyCost=sum(ClusterCost), HourlyPeakGpus=sum(ClusterPeakGpus), ObservedSamples=sum(ObservedSamples), GPUHoursSamples=sum(GPUHoursSamples), CostSamples=sum(CostSamples) by Timestamp, workspace, namespace\n")
 	b.WriteString("| summarize GpuHours=round(sum(HourlyGpuHours), 1), EstimatedCostUSD=round(sum(HourlyCost), 2), PeakGpus=round(max(HourlyPeakGpus), 2), ObservedSamples=sum(ObservedSamples), GPUHoursSamples=sum(GPUHoursSamples), CostSamples=sum(CostSamples) by workspace, namespace;\n")
 	b.WriteString("let WorkspaceUtil = GpuHealth()\n")
-	fmt.Fprintf(&b, "| where Timestamp > ago(%ds)\n", windowSeconds(window))
+	writeCostTimeFilter(&b, window, start, end)
 	b.WriteString("| where metric == 'gpu_utilization'\n")
 	if cluster != "" {
 		fmt.Fprintf(&b, "| where Cluster == %s\n", kustoquery.QuoteString(cluster))
@@ -146,9 +170,13 @@ func buildWorkspaceKQL(window time.Duration, database, namespace, cluster string
 }
 
 func buildIdleKQL(window time.Duration, namespace, cluster string) string {
+	return buildIdleKQLWithRange(window, time.Time{}, time.Time{}, namespace, cluster)
+}
+
+func buildIdleKQLWithRange(window time.Duration, start, end time.Time, namespace, cluster string) string {
 	var b strings.Builder
 	b.WriteString("GpuHealth()\n")
-	fmt.Fprintf(&b, "| where Timestamp > ago(%ds)\n", windowSeconds(window))
+	writeCostTimeFilter(&b, window, start, end)
 	b.WriteString("| where metric == 'gpu_utilization'\n")
 	if cluster != "" {
 		fmt.Fprintf(&b, "| where Cluster == %s\n", kustoquery.QuoteString(cluster))
@@ -161,6 +189,20 @@ func buildIdleKQL(window time.Duration, namespace, cluster string) string {
 	b.WriteString("| project Cluster, instance, gpu, modelName, namespace, pod, AvgUtil, Samples, ObservedSamples\n")
 	b.WriteString("| order by AvgUtil asc")
 	return b.String()
+}
+
+func writeCostTimeFilter(b *strings.Builder, window time.Duration, start, end time.Time) {
+	if !start.IsZero() && !end.IsZero() {
+		fmt.Fprintf(b, "| where Timestamp >= datetime(%s) and Timestamp < datetime(%s)\n",
+			start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano))
+		return
+	}
+	fmt.Fprintf(b, "| where Timestamp > ago(%ds)\n", windowSeconds(window))
+}
+
+func isHourBoundary(value time.Time) bool {
+	value = value.UTC()
+	return value.Truncate(time.Hour).Equal(value)
 }
 
 func assemble(window time.Duration, threshold float64, namespace, cluster string, workspaceRows, idleRows []kustoquery.Row) Snapshot {

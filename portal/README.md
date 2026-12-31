@@ -139,6 +139,122 @@ The native UI uses only the narrow canonical reads:
 
 List reads use bounded limits and opaque query-bound cursors. Responses carry
 freshness, provenance, availability, partial-result warnings, and typed errors.
+Use `window` for a relative duration or `start` and `end` for an absolute
+half-open RFC3339 interval, up to 30 days. Keep the same range when following
+`next_cursor`; relative windows are anchored to the first page until a new
+search starts. Exact run and metric reads are independent of the list range
+and of the Kusto discovery lookback: they resolve one run within the
+authorized workspace and project. A `group` query parameter selects one exact
+run group in the detail, metric catalog, and series routes; `group=` explicitly
+selects the ungrouped run. With `group`, a supplied `target` must be the
+experiment ID. Without `group`, a unique legacy link still works and an
+ambiguous run returns HTTP 409. A group that does not match returns HTTP 404.
+For local filtered searches and time-ranged live ADX experiment searches,
+`metadata.continuation_reason` distinguishes ordinary pagination (`page`) from
+a candidate scan budget (`scan_budget`).
+A budget-limited page can be empty or shorter than the requested limit while
+still carrying `next_cursor`; clients must follow the cursor to continue the
+search. This budget limits candidate evaluation, not index initialization,
+SQLite query planning, or the number of runs within one experiment.
+Experiment search returns at most 1,000 experiments per cursor chain. When
+more results or unevaluated candidates may exist, `metadata.termination_reason` is
+`result_limit` and the response has no continuation; narrow the time range or
+project and start a new search. Live ADX experiment search evaluates at most
+2,000 catalog experiments per request. With a time range, results are ordered
+by the latest catalog activity of their candidate runs, while `latest_run_at`
+still describes verified runs; the two timestamps can differ. The opaque
+cursor resumes that catalog order, including after an empty budget-limited
+page. Without a time range, a budget-limited live ADX search may instead
+terminate with `termination_reason=scan_budget` and no continuation.
+This candidate budget does not bound the work of an individual ADX query or
+the number of runs in one experiment. The existing request deadline also
+applies. Experiment cursors created before the catalog-order change are
+rejected; restart the search to obtain a new cursor.
+See [Historical search design](HISTORY-SEARCH-DESIGN.md) for the rationale,
+trade-offs, validation requirements, and future options.
+A range decides which runs and experiments appear and which metric values they
+show. Lifecycle uses retained evidence for the selected run in its own group.
+Raw Kusto rows may identify their workspace with the legacy `tau_workspace`
+tag when `workspace_id` is blank. The same workspace in either format is
+treated as one identity; an explicit workspace takes precedence over the tag.
+Legacy `source=auto` run search prefers the local result only when the workspace,
+project, effective experiment, group, and run ID all match.
+A run with eligible in-range activity can match `lifecycle=succeeded` even
+when its latest status marker is before the start or at or after the end.
+In Stellar, retained series can also satisfy a configured success requirement
+such as `tau.success.min_step`. These series do not affect displayed metrics
+or satisfy explicit metric filters outside the list range.
+An out-of-range marker does not by itself add a run to the results.
+For raw Kusto runs, the chosen terminal marker supplies its result link; if
+it has no artifact or checkpoint URI, an older marker's link is not reused.
+Typed ADX date-window searches require the opt-in `TauExpWindowMetricEventRows`
+function from the adx-mon chart. Window metrics read scoped original events;
+retained success gates aggregate deduplicated retained events for selected
+successful runs. The series catalog supplies coverage bounds. If catalog evidence
+shows that original observations are missing from the selected window, the
+Portal reports partial coverage and does not use that run's partial statistics
+for exact filtering. If the same run identity is present in more than one
+cluster in the authorized catalog, the date search omits the ambiguous run
+and reports it as partial. Both v2 lists set `metadata.partial` for these
+coverage gaps even when there is no `next_cursor`. Coverage is checked per
+source store, so another store's samples cannot mask a known missing observation.
+The legacy live ADX endpoints, including `source=auto` backed by a live remote,
+reject exact window metric filters rather than falling back to a different source.
+Unscoped Kusto experiment discovery also honors the configured discovery
+limit. For a preset or an absolute range, the limit applies to the length
+of the selected interval, not its age. Historical ADX searches return a
+timeout instead of an incomplete last page if the request deadline is reached
+before the page can be verified.
+
+Local history uses recorded run activity and indexed measurement wall times, not
+metric import time. For a run first registered by a JSONL import, the timestamp
+is kept for compatibility but does not count as activity. Importing into an
+existing run leaves its creation evidence unchanged; older registrations with
+unknown provenance are not reclassified. An experiment matches through its
+runs; its creation time counts only when it has no runs. Experiment child filters,
+counts and pagination use only workspace-visible runs eligible for the selected
+range. For an existing local store, run
+`taugrid-portal experiment index-measurements --store /path/to/store`. Run another
+batch with `--after-file` set to the reported `next_file` until no continuation
+remains. Review any warnings, then retry without `--after-file` to recheck files
+that could not be indexed. Historical searches flag incomplete coverage until
+the local index is ready, and omit window statistics for runs with unindexed
+files. The command builds the observation-time and value indexes and restores
+missing retained summaries used for lifecycle classification. A file whose
+physical row count differs from the registered count is skipped with a warning
+by both index backfill and retained summary recovery. Neither changes the
+original metrics. Opening an existing store also creates an ordered run-history
+index when needed; creating it may delay the first open of a large store.
+
+Runs and RayJob history responses include `historyNextCursor` when another
+durable-history page is available. Pass it as `cursor` with the same workspace
+and range to request that page. Runs cursors also bind the effective historical
+namespace and queue. Relative windows stay fixed across pages.
+Durable page membership follows the selected observation and full durable
+identity; the Runs board groups its rows by status. Live workloads appear only
+on the first Runs page. A continuation page can be empty when its durable
+records match live workloads. The data is not a snapshot, so concurrent
+changes can affect subsequent pages. If durable history is unavailable, a
+continuation request fails instead of returning the live-only first page.
+
+Runs, RayJob, and Stellar cursors use the same signing key with separate token
+domains. Set `TAUGRID_STELLAR_CURSOR_SIGNING_KEY` to a secret of at least 32
+bytes shared by all Portal replicas. If unset, each process generates a key,
+so cursors cannot reliably cross replicas or survive a restart. Unsigned older
+Runs and RayJob cursors are rejected; restart the history search after upgrading.
+
+Opening a RayJob from the list, or bookmarking a detail URL without a time
+range, reads the retained timeline for that resource UID, subject to the
+existing result limit. The list range and page are restored when returning from
+a detail opened via the list. Explicit timeline ranges still apply; for a detail
+opened directly, its range is preserved when returning to the Ray list.
+
+The Cost endpoint (`GET /api/portal/cost`) accepts a positive `window` of up
+to 30 days or both `start` and `end` aligned to whole UTC hours. It returns
+HTTP 400 for an invalid window instead of substituting the default; values
+longer than 30 days are no longer accepted. Omitting the range still uses the
+default seven-day window.
+
 Canonical v2 reads are typed-only and fail closed. Experiment and run discovery
 call `TauExpSeriesCatalogRows()` and `TauExpRunCatalogRows()`; bounded series
 reads call `TauExpMetricEventRows()`. ADX and Function failures remain visible

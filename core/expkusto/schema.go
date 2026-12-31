@@ -104,7 +104,7 @@ func BuildRunLifecycleIngestionMappingKQL(opts SchemaOptions) (string, error) {
 }
 
 func kqlStringLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+	return kqlString(value)
 }
 
 func BuildRemoteWriteSchemaKQL(opts SchemaOptions) (string, error) {

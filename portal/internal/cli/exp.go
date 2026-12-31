@@ -51,12 +51,44 @@ a cluster-local team/project default.`,
 		newExpOffloadCmd(&storePath),
 		newExpKustoCmd(),
 		newExpExperimentsCmd(&storePath),
+		newExpIndexMeasurementsCmd(&storePath),
 		newExpSearchCmd(&storePath),
 		newExpListCmd(&storePath),
 		newExpStatusCmd(&storePath),
 		newExpSQLCmd(&storePath),
 		newExpExportCmd(&storePath),
 	)
+	return cmd
+}
+
+func newExpIndexMeasurementsCmd(storePath *string) *cobra.Command {
+	var after string
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "index-measurements",
+		Short: "Rebuild the local measurement time index in bounded batches",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			store, err := openExpStore(cmd.Context(), storePath)
+			if err != nil {
+				return err
+			}
+			defer store.Close()
+			result, err := store.BackfillMeasurements(cmd.Context(), after, limit)
+			if err != nil {
+				return err
+			}
+			if err := writeExpJSON(cmd.OutOrStdout(), result); err != nil {
+				return err
+			}
+			if len(result.Warnings) != 0 {
+				return fmt.Errorf("measurement index incomplete: %d files could not be indexed; see warnings", len(result.Warnings))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&after, "after-file", "", "resume using the previous next_file value")
+	cmd.Flags().IntVar(&limit, "limit", 16, "maximum pending files inspected per batch (1-100)")
 	return cmd
 }
 
