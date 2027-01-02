@@ -199,13 +199,31 @@ func (d *DB) QuerySamples(ctx context.Context, field string, gpu int, since time
 }
 
 func (d *DB) QueryLatestSamples(ctx context.Context, field string) ([]Sample, error) {
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT s.ts, s.gpu, s.field, s.value
-		FROM samples s
-		INNER JOIN (
-			SELECT gpu, MAX(ts) AS max_ts FROM samples WHERE field = ? GROUP BY gpu
-		) latest ON s.gpu = latest.gpu AND s.ts = latest.max_ts AND s.field = ?`,
-		field, field)
+	return d.QueryLatestSamplesSince(ctx, field, time.Time{})
+}
+
+func (d *DB) QueryLatestSamplesSince(ctx context.Context, field string, since time.Time) ([]Sample, error) {
+	var rows *sql.Rows
+	var err error
+	if !since.IsZero() {
+		rows, err = d.db.QueryContext(ctx, `
+			SELECT s.ts, s.gpu, s.field, s.value
+			FROM samples s
+			INNER JOIN (
+				SELECT gpu, MAX(ts) AS max_ts FROM samples WHERE field = ? AND ts >= ? GROUP BY gpu
+			) latest ON s.gpu = latest.gpu AND s.ts = latest.max_ts AND s.field = ?
+			ORDER BY s.gpu ASC`,
+			field, since.Unix(), field)
+	} else {
+		rows, err = d.db.QueryContext(ctx, `
+			SELECT s.ts, s.gpu, s.field, s.value
+			FROM samples s
+			INNER JOIN (
+				SELECT gpu, MAX(ts) AS max_ts FROM samples WHERE field = ? GROUP BY gpu
+			) latest ON s.gpu = latest.gpu AND s.ts = latest.max_ts AND s.field = ?
+			ORDER BY s.gpu ASC`,
+			field, field)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("query latest samples (field=%s): %w", field, err)
 	}
@@ -272,4 +290,26 @@ func (d *DB) LatestTimestamp() (int64, error) {
 		return 0, nil
 	}
 	return ts.Int64, nil
+}
+
+func (d *DB) LatestTimestampsByGPU(ctx context.Context) (map[int]int64, error) {
+	rows, err := d.db.QueryContext(ctx, "SELECT gpu, MAX(ts) FROM samples WHERE gpu >= 0 GROUP BY gpu")
+	if err != nil {
+		return nil, fmt.Errorf("query latest timestamps by gpu: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	result := make(map[int]int64)
+	for rows.Next() {
+		var gpu int
+		var ts int64
+		if err := rows.Scan(&gpu, &ts); err != nil {
+			return nil, fmt.Errorf("scan gpu timestamp: %w", err)
+		}
+		result[gpu] = ts
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate gpu timestamps: %w", err)
+	}
+	return result, nil
 }
