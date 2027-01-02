@@ -9,6 +9,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Azure/taugrid/monitoring/gpu-health-checker/internal/fieldnames"
 	"github.com/Azure/taugrid/monitoring/gpu-health-checker/internal/store"
 )
 
@@ -60,7 +61,7 @@ func checkGlobalStaleness(db *store.DB, nowUnix int64, maxAge time.Duration) *Re
 }
 
 func checkPerGPUStaleness(ctx context.Context, db *store.DB, expectedGPUs int, nowUnix int64, maxAge time.Duration, f *CheckFindings) error {
-	timestamps, err := db.LatestTimestampsByGPU(ctx)
+	timestamps, err := db.LatestCounterTimestampsByGPU(ctx, fieldnames.LinkStatusFields())
 	if err != nil {
 		return fmt.Errorf("check per-gpu staleness: %w", err)
 	}

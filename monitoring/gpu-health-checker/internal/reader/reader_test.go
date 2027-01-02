@@ -394,7 +394,7 @@ func TestQueryLatestFreshSamples_PerFieldStalenessAndCoverage(t *testing.T) {
 	}
 
 	f := newCheckFindings(now, 120*time.Second, 2)
-	temps, err := f.QueryLatestFreshSamples(ctx, db, "GPU_TEMP", true)
+	temps, err := f.QueryLatestFreshSamples(ctx, db, "GPU_TEMP", CoverageRequired)
 	if err != nil {
 		t.Fatalf("query GPU_TEMP: %v", err)
 	}
@@ -405,13 +405,13 @@ func TestQueryLatestFreshSamples_PerFieldStalenessAndCoverage(t *testing.T) {
 		t.Errorf("got stale=%v, want [1]", f.Stale)
 	}
 
-	_ = f.CheckFieldFreshness(ctx, db, "GPU_TEMP", true)
+	_ = f.CheckFieldFreshness(ctx, db, "GPU_TEMP", CoverageRequired)
 	if len(f.Stale) != 1 {
 		t.Errorf("expected deduplicated stale list, got %v", f.Stale)
 	}
 
 	fMissing := newCheckFindings(now, 120*time.Second, 2)
-	dbe, err := fMissing.QueryLatestFreshSamples(ctx, db, "ECC_DBE_VOL", true)
+	dbe, err := fMissing.QueryLatestFreshSamples(ctx, db, "ECC_DBE_VOL", CoverageRequired)
 	if err != nil {
 		t.Fatalf("query ECC_DBE_VOL: %v", err)
 	}
@@ -419,8 +419,26 @@ func TestQueryLatestFreshSamples_PerFieldStalenessAndCoverage(t *testing.T) {
 		t.Errorf("expected GPU 1 flagged missing for ECC_DBE_VOL, got dbe=%+v stale=%v", dbe, fMissing.Stale)
 	}
 
+	fZeroRows := newCheckFindings(now, 120*time.Second, 1)
+	missingZero, err := fZeroRows.QueryLatestFreshSamples(ctx, db, "MISSING_REQUIRED_FIELD", CoverageRequired)
+	if err != nil {
+		t.Fatalf("query zero-row required: %v", err)
+	}
+	if len(missingZero) != 0 || !reflect.DeepEqual(fZeroRows.Stale, []int{0}) {
+		t.Errorf("expected GPU 0 flagged missing on zero rows, got samples=%+v stale=%v", missingZero, fZeroRows.Stale)
+	}
+
+	fIfSupported := newCheckFindings(now, 120*time.Second, 1)
+	unsupportedZero, err := fIfSupported.QueryLatestFreshSamples(ctx, db, "MISSING_OPTIONAL_FIELD", CoverageIfSupported)
+	if err != nil {
+		t.Fatalf("query zero-row if-supported: %v", err)
+	}
+	if len(unsupportedZero) != 0 || len(fIfSupported.Stale) != 0 {
+		t.Errorf("zero-row if-supported field should not fail, got samples=%+v stale=%v", unsupportedZero, fIfSupported.Stale)
+	}
+
 	fOptional := newCheckFindings(now, 120*time.Second, 2)
-	cpu, err := fOptional.QueryLatestFreshSamples(ctx, db, "CPU_TEMP", false)
+	cpu, err := fOptional.QueryLatestFreshSamples(ctx, db, "CPU_TEMP", CoverageOptional)
 	if err != nil {
 		t.Fatalf("query CPU_TEMP: %v", err)
 	}
@@ -428,7 +446,7 @@ func TestQueryLatestFreshSamples_PerFieldStalenessAndCoverage(t *testing.T) {
 		t.Errorf("optional field missing row should not fail, got cpu=%+v stale=%v", cpu, fOptional.Stale)
 	}
 
-	sw, err := fOptional.QueryLatestFreshSamples(ctx, db, "NVSWITCH_ACTIVE_LINKS", false)
+	sw, err := fOptional.QueryLatestFreshSamples(ctx, db, "NVSWITCH_ACTIVE_LINKS", CoverageOptional)
 	if err != nil {
 		t.Fatalf("query NVSWITCH_ACTIVE_LINKS: %v", err)
 	}
@@ -437,5 +455,48 @@ func TestQueryLatestFreshSamples_PerFieldStalenessAndCoverage(t *testing.T) {
 	}
 	if !strings.Contains(fOptional.staleParts[0], "NVSwitch 0") {
 		t.Errorf("expected NVSwitch 0 label, got %q", fOptional.staleParts[0])
+	}
+}
+
+func TestRunChecks_LinkStatusDoesNotMaskCounterFailure(t *testing.T) {
+	ctx := context.Background()
+	cfg := testReaderConfig(2)
+	db := newReaderTestDB(t)
+	now := time.Now().Unix()
+	old := now - 300
+	if err := db.InsertSamples([]store.Sample{
+		{Timestamp: now, GPU: 0, Field: "GPU_TEMP", Value: 55},
+		{Timestamp: now, GPU: 0, Field: "NVLINK_ACTIVE_LINKS", Value: 18},
+		{Timestamp: now, GPU: 0, Field: "NVLINK_TOTAL_LINKS", Value: 18},
+		{Timestamp: old, GPU: 1, Field: "GPU_TEMP", Value: 55},
+		{Timestamp: now, GPU: 1, Field: "NVLINK_ACTIVE_LINKS", Value: 18},
+		{Timestamp: now, GPU: 1, Field: "NVLINK_TOTAL_LINKS", Value: 18},
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	params := ReadParams{
+		Name:    "test",
+		Enabled: true,
+		Checks:  func(*CheckFindings) []func() error { return nil },
+		OkMsg:   "ok",
+	}
+	res, err := RunChecks(ctx, db, cfg, params)
+	if err != nil {
+		t.Fatalf("RunChecks stale counter: %v", err)
+	}
+	if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{1}) {
+		t.Errorf("stale counter with fresh link status: got %+v, want ExitCode=1 FailedGPUs=[1]", res)
+	}
+
+	if err := db.Prune(4 * time.Minute); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	res, err = RunChecks(ctx, db, cfg, params)
+	if err != nil {
+		t.Fatalf("RunChecks pruned counter: %v", err)
+	}
+	if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{1}) {
+		t.Errorf("pruned counter with fresh link status: got %+v, want ExitCode=1 FailedGPUs=[1]", res)
 	}
 }

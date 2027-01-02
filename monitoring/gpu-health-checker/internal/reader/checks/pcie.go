@@ -33,7 +33,7 @@ func (r *PCIeReader) Read(ctx context.Context, db *store.DB, cfg *config.Config)
 }
 
 func (r *PCIeReader) checkReplayRate(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
-	if err := f.CheckFieldFreshness(ctx, db, fieldnames.PCIeReplay, true); err != nil {
+	if err := f.CheckFieldFreshness(ctx, db, fieldnames.PCIeReplay, reader.CoverageRequired); err != nil {
 		return fmt.Errorf("check PCIE_REPLAY freshness: %w", err)
 	}
 	window := cfg.Checks.PCIe.ReplayRateWindow

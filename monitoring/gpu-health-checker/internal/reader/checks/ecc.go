@@ -40,7 +40,7 @@ func (r *ECCReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) 
 }
 
 func (r *ECCReader) checkDBEVolatile(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	dbeVol, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ECCDBEVol, true)
+	dbeVol, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ECCDBEVol, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query ECC_DBE_VOL: %w", err)
 	}
@@ -53,7 +53,7 @@ func (r *ECCReader) checkDBEVolatile(ctx context.Context, db *store.DB, f *reade
 }
 
 func (r *ECCReader) checkDBEAggregate(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	dbeAgg, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ECCDBEAgg, true)
+	dbeAgg, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ECCDBEAgg, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query ECC_DBE_AGG: %w", err)
 	}
@@ -66,7 +66,7 @@ func (r *ECCReader) checkDBEAggregate(ctx context.Context, db *store.DB, f *read
 }
 
 func (r *ECCReader) checkRowRemapFailure(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	remapFail, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RowRemapFailure, true)
+	remapFail, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RowRemapFailure, reader.CoverageIfSupported)
 	if err != nil {
 		return fmt.Errorf("query ROW_REMAP_FAILURE: %w", err)
 	}
@@ -79,7 +79,7 @@ func (r *ECCReader) checkRowRemapFailure(ctx context.Context, db *store.DB, f *r
 }
 
 func (r *ECCReader) checkRetiredDBE(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	retiredDBE, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RetiredDBE, false)
+	retiredDBE, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RetiredDBE, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query RETIRED_DBE: %w", err)
 	}
@@ -92,7 +92,7 @@ func (r *ECCReader) checkRetiredDBE(ctx context.Context, db *store.DB, f *reader
 }
 
 func (r *ECCReader) checkRetiredSBE(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	retiredSBE, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RetiredSBE, false)
+	retiredSBE, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RetiredSBE, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query RETIRED_SBE: %w", err)
 	}
@@ -105,7 +105,7 @@ func (r *ECCReader) checkRetiredSBE(ctx context.Context, db *store.DB, f *reader
 }
 
 func (r *ECCReader) checkSBERate(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
-	if err := f.CheckFieldFreshness(ctx, db, fieldnames.ECCSBEVol, true); err != nil {
+	if err := f.CheckFieldFreshness(ctx, db, fieldnames.ECCSBEVol, reader.CoverageRequired); err != nil {
 		return fmt.Errorf("check ECC_SBE_VOL freshness: %w", err)
 	}
 	sbeWindow := cfg.Checks.ECC.SBERateWindow
@@ -121,7 +121,7 @@ func (r *ECCReader) checkSBERate(ctx context.Context, db *store.DB, cfg *config.
 }
 
 func (r *ECCReader) checkRowRemapPending(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	remapPend, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RowRemapPending, true)
+	remapPend, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.RowRemapPending, reader.CoverageIfSupported)
 	if err != nil {
 		return fmt.Errorf("query ROW_REMAP_PENDING: %w", err)
 	}

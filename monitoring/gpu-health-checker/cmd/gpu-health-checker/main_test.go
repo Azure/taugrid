@@ -169,3 +169,69 @@ func TestCLIRead_Issue465EndToEndLifecycle(t *testing.T) {
 		t.Fatalf("read all recovered: code=%d out=%q", code, out)
 	}
 }
+
+func TestCLIRead_LinkStatusAndZeroRowCoverage(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	dbPath := filepath.Join(dir, "health.db")
+	writeTestConfigFile(t, cfgPath)
+
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Now().Unix()
+	old := now - 300
+	insertCLIGPUSampleCycle(t, db, 0, old, 55)
+	insertCLIGPUSampleCycle(t, db, 1, old, 55)
+	insertCLIGPUSampleCycle(t, db, 0, now, 55)
+	if err := db.InsertSamples([]store.Sample{
+		{Timestamp: now, GPU: 1, Field: fieldnames.NVLinkActiveLinks, Value: 18},
+		{Timestamp: now, GPU: 1, Field: fieldnames.NVLinkTotalLinks, Value: 18},
+	}); err != nil {
+		t.Fatalf("insert link status: %v", err)
+	}
+
+	for _, chk := range []string{"xid", "health", "info", "all"} {
+		code, out := runCLISubprocess(t, "read", chk, "--config", cfgPath, "--db", dbPath)
+		if code != 1 || !strings.Contains(out, "GPU 1") {
+			t.Fatalf("read %s with link-only GPU 1: code=%d out=%q", chk, code, out)
+		}
+	}
+
+	if err := db.Prune(4 * time.Minute); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	code, out := runCLISubprocess(t, "read", "all", "--config", cfgPath, "--db", dbPath)
+	if code != 1 || !strings.Contains(out, "GPU 1") {
+		t.Fatalf("read all post-prune with link-only GPU 1: code=%d out=%q", code, out)
+	}
+
+	oneGPUCfg := filepath.Join(dir, "one-gpu.yaml")
+	writeTestConfigFile(t, oneGPUCfg)
+	raw, err := os.ReadFile(oneGPUCfg)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if err := os.WriteFile(oneGPUCfg, []byte(strings.Replace(string(raw), "expectedGPUs: 2", "expectedGPUs: 1", 1)), 0644); err != nil {
+		t.Fatalf("rewrite config: %v", err)
+	}
+
+	db1Path := filepath.Join(dir, "one-gpu.db")
+	db1, err := store.Open(db1Path)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	defer func() { _ = db1.Close() }()
+	if err := db1.InsertSamples([]store.Sample{
+		{Timestamp: now, GPU: 0, Field: fieldnames.PowerUsage, Value: 250},
+	}); err != nil {
+		t.Fatalf("insert power: %v", err)
+	}
+	code, out = runCLISubprocess(t, "read", "thermal", "--config", oneGPUCfg, "--db", db1Path)
+	if code != 1 || !strings.Contains(out, "missing fresh GPU_TEMP") {
+		t.Fatalf("1-GPU missing GPU_TEMP: code=%d out=%q", code, out)
+	}
+}

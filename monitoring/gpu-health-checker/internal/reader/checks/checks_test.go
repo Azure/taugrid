@@ -419,3 +419,202 @@ func TestThermalReader_ThermalViolationIgnoresStaleTemp(t *testing.T) {
 		t.Errorf("message %q included stale temperature", res.Message)
 	}
 }
+
+func TestIssue465_LinkStatusDoesNotMaskCounterOutageAcrossAllReaders(t *testing.T) {
+	ctx := context.Background()
+	cfg := newChecksTestConfig(t, 2)
+	db := newChecksTestDB(t)
+
+	now := time.Now().Unix()
+	old := now - 300
+	insertHealthyGPUCycle(t, db, 0, old)
+	insertHealthyGPUCycle(t, db, 1, old)
+	insertHealthyGPUCycle(t, db, 0, now)
+	if err := db.InsertSamples([]store.Sample{
+		{Timestamp: now, GPU: 1, Field: fieldnames.NVLinkActiveLinks, Value: 18},
+		{Timestamp: now, GPU: 1, Field: fieldnames.NVLinkTotalLinks, Value: 18},
+	}); err != nil {
+		t.Fatalf("insert link status: %v", err)
+	}
+
+	for _, r := range All() {
+		t.Run("stale_counter_fresh_link/"+r.Name(), func(t *testing.T) {
+			res, err := r.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read %s: %v", r.Name(), err)
+			}
+			if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{1}) {
+				t.Errorf("%s: got %+v, want ExitCode=1 FailedGPUs=[1]", r.Name(), res)
+			}
+		})
+	}
+
+	if err := db.Prune(4 * time.Minute); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	for _, r := range All() {
+		t.Run("pruned_counter_fresh_link/"+r.Name(), func(t *testing.T) {
+			res, err := r.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read %s: %v", r.Name(), err)
+			}
+			if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{1}) {
+				t.Errorf("%s after prune: got %+v, want ExitCode=1 FailedGPUs=[1]", r.Name(), res)
+			}
+		})
+	}
+
+	insertHealthyGPUCycle(t, db, 1, now)
+	for _, r := range All() {
+		t.Run("recovered/"+r.Name(), func(t *testing.T) {
+			res, err := r.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read %s: %v", r.Name(), err)
+			}
+			if res.ExitCode != 0 {
+				t.Errorf("%s after recovery: got %+v, want ExitCode=0", r.Name(), res)
+			}
+		})
+	}
+}
+
+func TestIssue465_OneGPURequiredFieldPrunedReturnsNonOK(t *testing.T) {
+	ctx := context.Background()
+	cfg := newChecksTestConfig(t, 1)
+	now := time.Now().Unix()
+	old := now - 300
+
+	cases := []struct {
+		name   string
+		field  string
+		reader reader.Reader
+		value  float64
+	}{
+		{"thermal_gpu_temp", fieldnames.GPUTemp, &ThermalReader{}, 55},
+		{"ecc_dbe_vol", fieldnames.ECCDBEVol, &ECCReader{}, 0},
+		{"ecc_dbe_agg", fieldnames.ECCDBEAgg, &ECCReader{}, 0},
+		{"ecc_sbe_vol", fieldnames.ECCSBEVol, &ECCReader{}, 0},
+		{"clocks", fieldnames.ClockThrottleReasons, &ClocksReader{}, 0},
+		{"pcie", fieldnames.PCIeReplay, &PCIeReader{}, 0},
+		{"nvlink_active", fieldnames.NVLinkActiveLinks, &NVLinkReader{}, 18},
+		{"nvlink_c2c", fieldnames.C2CLinkStatus, &NVLinkReader{}, 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newChecksTestDB(t)
+			insertHealthyGPUCycle(t, db, 0, old)
+			for _, field := range fieldnames.AllFields() {
+				if field == tc.field || field == fieldnames.NVSwitchActiveLinks ||
+					field == fieldnames.NVSwitchTotalLinks || field == fieldnames.CPUTemp ||
+					field == fieldnames.NVSwitchTemp {
+					continue
+				}
+				val := 0.0
+				switch field {
+				case fieldnames.GPUTemp:
+					val = 55
+				case fieldnames.MemoryTemp:
+					val = 60
+				case fieldnames.PowerUsage:
+					val = 250
+				case fieldnames.C2CLinkStatus:
+					val = 1
+				case fieldnames.NVLinkActiveLinks, fieldnames.NVLinkTotalLinks:
+					val = 18
+				}
+				if err := db.InsertSamples([]store.Sample{
+					{Timestamp: now, GPU: 0, Field: field, Value: val},
+				}); err != nil {
+					t.Fatalf("insert %s: %v", field, err)
+				}
+			}
+
+			res, err := tc.reader.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read stale: %v", err)
+			}
+			if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{0}) {
+				t.Fatalf("before prune: got %+v, want ExitCode=1 FailedGPUs=[0]", res)
+			}
+
+			if err := db.Prune(4 * time.Minute); err != nil {
+				t.Fatalf("prune: %v", err)
+			}
+			remaining, err := db.QuerySamples(ctx, tc.field, 0, time.Time{})
+			if err != nil {
+				t.Fatalf("query remaining: %v", err)
+			}
+			if len(remaining) != 0 {
+				t.Fatalf("expected 0 remaining rows for %s, got %d", tc.field, len(remaining))
+			}
+
+			res, err = tc.reader.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read pruned: %v", err)
+			}
+			if res.ExitCode != 1 || !reflect.DeepEqual(res.FailedGPUs, []int{0}) {
+				t.Fatalf("after prune: got %+v, want ExitCode=1 FailedGPUs=[0]", res)
+			}
+
+			if err := db.InsertSamples([]store.Sample{
+				{Timestamp: now, GPU: 0, Field: tc.field, Value: tc.value},
+			}); err != nil {
+				t.Fatalf("insert recovery: %v", err)
+			}
+			res, err = tc.reader.Read(ctx, db, cfg)
+			if err != nil {
+				t.Fatalf("read recovered: %v", err)
+			}
+			if res.ExitCode != 0 {
+				t.Fatalf("after recovery: got %+v, want ExitCode=0", res)
+			}
+		})
+	}
+}
+
+func TestReaders_PreserveUnsupportedArchitectureFields(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	t.Run("ecc without row remapping on older gpu", func(t *testing.T) {
+		cfg := newChecksTestConfig(t, 1)
+		db := newChecksTestDB(t)
+		if err := db.InsertSamples([]store.Sample{
+			{Timestamp: now, GPU: 0, Field: fieldnames.ECCDBEVol, Value: 0},
+			{Timestamp: now, GPU: 0, Field: fieldnames.ECCDBEAgg, Value: 0},
+			{Timestamp: now, GPU: 0, Field: fieldnames.ECCSBEVol, Value: 0},
+			{Timestamp: now, GPU: 0, Field: fieldnames.RetiredDBE, Value: 0},
+			{Timestamp: now, GPU: 0, Field: fieldnames.RetiredSBE, Value: 0},
+		}); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		res, err := (&ECCReader{}).Read(ctx, db, cfg)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Errorf("got %+v, want ExitCode=0", res)
+		}
+	})
+
+	t.Run("nvlink disabled subfeatures on pcie node", func(t *testing.T) {
+		cfg := newChecksTestConfig(t, 1)
+		cfg.NVLink.ExpectedActiveLinksPerGPU = 0
+		cfg.NVLink.CheckC2C = false
+		cfg.NVLink.CheckNVSwitch = false
+		db := newChecksTestDB(t)
+		if err := db.InsertSamples([]store.Sample{
+			{Timestamp: now, GPU: 0, Field: fieldnames.GPUTemp, Value: 55},
+		}); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		res, err := (&NVLinkReader{}).Read(ctx, db, cfg)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Errorf("got %+v, want ExitCode=0", res)
+		}
+	})
+}

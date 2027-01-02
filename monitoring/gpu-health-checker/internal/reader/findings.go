@@ -71,7 +71,15 @@ func (f *CheckFindings) AddStale(gpu int, msg string) {
 	f.staleParts = append(f.staleParts, msg)
 }
 
-func (f *CheckFindings) QueryLatestFreshSamples(ctx context.Context, db *store.DB, field string, requireCoverage bool) ([]store.Sample, error) {
+type CoverageMode int
+
+const (
+	CoverageOptional CoverageMode = iota
+	CoverageIfSupported
+	CoverageRequired
+)
+
+func (f *CheckFindings) QueryLatestFreshSamples(ctx context.Context, db *store.DB, field string, coverage CoverageMode) ([]store.Sample, error) {
 	samples, err := db.QueryLatestSamples(ctx, field)
 	if err != nil {
 		return nil, err
@@ -96,7 +104,8 @@ func (f *CheckFindings) QueryLatestFreshSamples(ctx context.Context, db *store.D
 			seenFreshGPU[s.GPU] = true
 		}
 	}
-	if requireCoverage && f.expectedGPUs > 0 && len(seenFreshGPU) > 0 {
+	needsCoverage := coverage == CoverageRequired || (coverage == CoverageIfSupported && len(seenFreshGPU) > 0)
+	if needsCoverage && f.expectedGPUs > 0 {
 		for g := 0; g < f.expectedGPUs; g++ {
 			if !seenFreshGPU[g] {
 				f.AddStale(g, fmt.Sprintf("GPU %d: missing fresh %s samples", g, field))
@@ -106,8 +115,8 @@ func (f *CheckFindings) QueryLatestFreshSamples(ctx context.Context, db *store.D
 	return fresh, nil
 }
 
-func (f *CheckFindings) CheckFieldFreshness(ctx context.Context, db *store.DB, field string, requireCoverage bool) error {
-	_, err := f.QueryLatestFreshSamples(ctx, db, field, requireCoverage)
+func (f *CheckFindings) CheckFieldFreshness(ctx context.Context, db *store.DB, field string, coverage CoverageMode) error {
+	_, err := f.QueryLatestFreshSamples(ctx, db, field, coverage)
 	return err
 }
 

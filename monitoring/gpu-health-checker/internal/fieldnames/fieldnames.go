@@ -37,6 +37,15 @@ const (
 	NVSwitchTotalLinks  = "NVSWITCH_TOTAL_LINKS"
 )
 
+func LinkStatusFields() []string {
+	return []string{
+		NVLinkActiveLinks,
+		NVLinkTotalLinks,
+		NVSwitchActiveLinks,
+		NVSwitchTotalLinks,
+	}
+}
+
 func AllFields() []string {
 	return []string{
 		XIDErrors, ECCDBEVol, ECCDBEAgg, ECCSBEVol, ECCSBEAgg,

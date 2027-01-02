@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Azure/taugrid/monitoring/gpu-health-checker/internal/fieldnames"
 )
 
 func tempDB(t *testing.T) *DB {
@@ -400,11 +402,11 @@ func TestQueryLatestSamplesSince(t *testing.T) {
 	}
 }
 
-func TestLatestTimestampsByGPU(t *testing.T) {
+func TestLatestCounterTimestampsByGPU(t *testing.T) {
 	db := tempDB(t)
 	ctx := context.Background()
 
-	empty, err := db.LatestTimestampsByGPU(ctx)
+	empty, err := db.LatestCounterTimestampsByGPU(ctx, fieldnames.LinkStatusFields())
 	if err != nil {
 		t.Fatalf("empty query: %v", err)
 	}
@@ -413,16 +415,18 @@ func TestLatestTimestampsByGPU(t *testing.T) {
 	}
 
 	if err := db.InsertSamples([]Sample{
-		{Timestamp: 100, GPU: 0, Field: "GPU_TEMP", Value: 50},
-		{Timestamp: 300, GPU: 0, Field: "POWER_USAGE", Value: 200},
-		{Timestamp: 150, GPU: 1, Field: "GPU_TEMP", Value: 52},
-		{Timestamp: 400, GPU: -1, Field: "NVSWITCH_ACTIVE_LINKS", Value: 18},
-		{Timestamp: 500, GPU: -2, Field: "NVSWITCH_TOTAL_LINKS", Value: 18},
+		{Timestamp: 100, GPU: 0, Field: fieldnames.GPUTemp, Value: 50},
+		{Timestamp: 300, GPU: 0, Field: fieldnames.PowerUsage, Value: 200},
+		{Timestamp: 150, GPU: 1, Field: fieldnames.GPUTemp, Value: 52},
+		{Timestamp: 300, GPU: 1, Field: fieldnames.NVLinkActiveLinks, Value: 18},
+		{Timestamp: 300, GPU: 1, Field: fieldnames.NVLinkTotalLinks, Value: 18},
+		{Timestamp: 400, GPU: -1, Field: fieldnames.NVSwitchActiveLinks, Value: 18},
+		{Timestamp: 500, GPU: -2, Field: fieldnames.NVSwitchTotalLinks, Value: 18},
 	}); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 
-	got, err := db.LatestTimestampsByGPU(ctx)
+	got, err := db.LatestCounterTimestampsByGPU(ctx, fieldnames.LinkStatusFields())
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -431,5 +435,13 @@ func TestLatestTimestampsByGPU(t *testing.T) {
 	}
 	if got[0] != 300 || got[1] != 150 {
 		t.Errorf("got %v, want map[0:300 1:150]", got)
+	}
+
+	unfiltered, err := db.LatestCounterTimestampsByGPU(ctx, nil)
+	if err != nil {
+		t.Fatalf("unfiltered query: %v", err)
+	}
+	if unfiltered[1] != 300 {
+		t.Errorf("unfiltered GPU 1: got %d, want 300", unfiltered[1])
 	}
 }

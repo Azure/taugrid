@@ -47,7 +47,7 @@ func (r *ClocksReader) Read(ctx context.Context, db *store.DB, cfg *config.Confi
 }
 
 func (r *ClocksReader) checkThrottleReasons(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ClockThrottleReasons, true)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ClockThrottleReasons, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query CLOCK_THROTTLE_REASONS: %w", err)
 	}

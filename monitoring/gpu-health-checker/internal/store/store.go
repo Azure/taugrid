@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -292,10 +293,23 @@ func (d *DB) LatestTimestamp() (int64, error) {
 	return ts.Int64, nil
 }
 
-func (d *DB) LatestTimestampsByGPU(ctx context.Context) (map[int]int64, error) {
-	rows, err := d.db.QueryContext(ctx, "SELECT gpu, MAX(ts) FROM samples WHERE gpu >= 0 GROUP BY gpu")
+func (d *DB) LatestCounterTimestampsByGPU(ctx context.Context, excludedFields []string) (map[int]int64, error) {
+	var rows *sql.Rows
+	var err error
+	if len(excludedFields) == 0 {
+		rows, err = d.db.QueryContext(ctx, "SELECT gpu, MAX(ts) FROM samples WHERE gpu >= 0 GROUP BY gpu")
+	} else {
+		placeholders := make([]string, len(excludedFields))
+		args := make([]any, len(excludedFields))
+		for i, field := range excludedFields {
+			placeholders[i] = "?"
+			args[i] = field
+		}
+		query := "SELECT gpu, MAX(ts) FROM samples WHERE gpu >= 0 AND field NOT IN (" + strings.Join(placeholders, ", ") + ") GROUP BY gpu"
+		rows, err = d.db.QueryContext(ctx, query, args...)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("query latest timestamps by gpu: %w", err)
+		return nil, fmt.Errorf("query latest counter timestamps by gpu: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -304,12 +318,12 @@ func (d *DB) LatestTimestampsByGPU(ctx context.Context) (map[int]int64, error) {
 		var gpu int
 		var ts int64
 		if err := rows.Scan(&gpu, &ts); err != nil {
-			return nil, fmt.Errorf("scan gpu timestamp: %w", err)
+			return nil, fmt.Errorf("scan gpu counter timestamp: %w", err)
 		}
 		result[gpu] = ts
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate gpu timestamps: %w", err)
+		return nil, fmt.Errorf("iterate gpu counter timestamps: %w", err)
 	}
 	return result, nil
 }

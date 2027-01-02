@@ -42,7 +42,7 @@ func (r *NVLinkReader) Read(ctx context.Context, db *store.DB, cfg *config.Confi
 func (r *NVLinkReader) checkCRCErrors(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
 	since := time.Now().Add(-cfg.CheckInterval)
 	for _, field := range []string{fieldnames.NVLinkCRCFlit, fieldnames.NVLinkCRCData, fieldnames.NVLinkReplay, fieldnames.NVLinkRecovery} {
-		if err := f.CheckFieldFreshness(ctx, db, field, false); err != nil {
+		if err := f.CheckFieldFreshness(ctx, db, field, reader.CoverageOptional); err != nil {
 			return fmt.Errorf("check %s freshness: %w", field, err)
 		}
 		samples, err := db.QuerySamples(ctx, field, -1, since)
@@ -57,7 +57,7 @@ func (r *NVLinkReader) checkCRCErrors(ctx context.Context, db *store.DB, cfg *co
 }
 
 func (r *NVLinkReader) checkNVLinkErrors(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.GPUNVLinkErrors, true)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.GPUNVLinkErrors, reader.CoverageIfSupported)
 	if err != nil {
 		return fmt.Errorf("query GPU_NVLINK_ERRORS: %w", err)
 	}
@@ -73,7 +73,7 @@ func (r *NVLinkReader) checkC2CLink(ctx context.Context, db *store.DB, cfg *conf
 	if !cfg.NVLink.CheckC2C {
 		return nil
 	}
-	c2cSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.C2CLinkStatus, true)
+	c2cSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.C2CLinkStatus, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query C2C_LINK_STATUS: %w", err)
 	}
@@ -89,7 +89,7 @@ func (r *NVLinkReader) checkActiveLinkCount(ctx context.Context, db *store.DB, c
 	if cfg.NVLink.ExpectedActiveLinksPerGPU <= 0 {
 		return nil
 	}
-	linkSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVLinkActiveLinks, true)
+	linkSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVLinkActiveLinks, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query NVLINK_ACTIVE_LINKS: %w", err)
 	}
@@ -111,11 +111,11 @@ func (r *NVLinkReader) checkNVSwitchLinks(ctx context.Context, db *store.DB, cfg
 	if !cfg.NVLink.CheckNVSwitch {
 		return nil
 	}
-	swSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVSwitchActiveLinks, false)
+	swSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVSwitchActiveLinks, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query NVSWITCH_ACTIVE_LINKS: %w", err)
 	}
-	totalSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVSwitchTotalLinks, false)
+	totalSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVSwitchTotalLinks, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query NVSWITCH_TOTAL_LINKS: %w", err)
 	}
