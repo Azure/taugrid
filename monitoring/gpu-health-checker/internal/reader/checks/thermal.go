@@ -21,14 +21,14 @@ type ThermalReader struct{}
 func (r *ThermalReader) Name() string { return "thermal" }
 
 func (r *ThermalReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) (reader.Result, error) {
-	return reader.RunChecks(db, cfg, reader.ReadParams{
+	return reader.RunChecks(ctx, db, cfg, reader.ReadParams{
 		Name:    "thermal",
 		Enabled: cfg.Checks.Thermal.Enabled,
 		Checks: func(f *reader.CheckFindings) []func() error {
 			return []func() error{
 				func() error { return r.checkThermalViolations(ctx, db, cfg, f) },
 				func() error { return r.checkGPUTemp(ctx, db, cfg, f) },
-				func() error { r.logMemoryTemps(ctx, db); return nil },
+				func() error { r.logMemoryTemps(ctx, db, f); return nil },
 				func() error { return r.checkPowerViolations(ctx, db, cfg, f) },
 				func() error { return r.checkCPUTemp(ctx, db, cfg, f) },
 				func() error { return r.checkNVSwitchTemp(ctx, db, cfg, f) },
@@ -41,31 +41,39 @@ func (r *ThermalReader) Read(ctx context.Context, db *store.DB, cfg *config.Conf
 }
 
 func (r *ThermalReader) checkThermalViolations(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
+	if err := f.CheckFieldFreshness(ctx, db, fieldnames.ThermalViolation, reader.CoverageOptional); err != nil {
+		return fmt.Errorf("check THERMAL_VIOLATION freshness: %w", err)
+	}
 	samples, err := db.QuerySamples(ctx, fieldnames.ThermalViolation, -1, time.Now().Add(-cfg.CheckInterval))
 	if err != nil {
 		return fmt.Errorf("query THERMAL_VIOLATION: %w", err)
 	}
+	cutoff := f.Cutoff()
 	for _, delta := range deltasAboveThreshold(samples, 0) {
-		tempStr := getLatestTemp(ctx, db, delta.gpu)
+		tempStr := getLatestTemp(ctx, db, delta.gpu, cutoff)
 		f.AddWarning(delta.gpu, fmt.Sprintf("GPU %d: thermal violations delta=%.0f%s", delta.gpu, delta.value, tempStr))
 	}
 	return nil
 }
 
-func (r *ThermalReader) logMemoryTemps(ctx context.Context, db *store.DB) {
-	memTempSamples, err := db.QueryLatestSamples(ctx, fieldnames.MemoryTemp)
+func (r *ThermalReader) logMemoryTemps(ctx context.Context, db *store.DB, f *reader.CheckFindings) {
+	memTempSamples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.MemoryTemp, reader.CoverageOptional)
 	if err != nil {
 		return
 	}
+	cutoff := f.Cutoff()
 	for _, s := range memTempSamples {
 		if s.Value > 0 {
-			gpuTemp := getLatestTemp(ctx, db, s.GPU)
+			gpuTemp := getLatestTemp(ctx, db, s.GPU, cutoff)
 			slog.Debug("memory temp", "gpu", s.GPU, "memTemp", s.Value, "gpuTemp", gpuTemp)
 		}
 	}
 }
 
 func (r *ThermalReader) checkPowerViolations(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
+	if err := f.CheckFieldFreshness(ctx, db, fieldnames.PowerViolation, reader.CoverageOptional); err != nil {
+		return fmt.Errorf("check POWER_VIOLATION freshness: %w", err)
+	}
 	samples, err := db.QuerySamples(ctx, fieldnames.PowerViolation, -1, time.Now().Add(-cfg.CheckInterval))
 	if err != nil {
 		return fmt.Errorf("query POWER_VIOLATION: %w", err)
@@ -77,7 +85,7 @@ func (r *ThermalReader) checkPowerViolations(ctx context.Context, db *store.DB, 
 }
 
 func (r *ThermalReader) checkGPUTemp(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
-	samples, err := db.QueryLatestSamples(ctx, fieldnames.GPUTemp)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.GPUTemp, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query GPU_TEMP: %w", err)
 	}
@@ -96,7 +104,7 @@ func (r *ThermalReader) checkGPUTemp(ctx context.Context, db *store.DB, cfg *con
 }
 
 func (r *ThermalReader) checkCPUTemp(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
-	samples, err := db.QueryLatestSamples(ctx, fieldnames.CPUTemp)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.CPUTemp, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query CPU_TEMP: %w", err)
 	}
@@ -115,7 +123,7 @@ func (r *ThermalReader) checkCPUTemp(ctx context.Context, db *store.DB, cfg *con
 }
 
 func (r *ThermalReader) checkNVSwitchTemp(ctx context.Context, db *store.DB, cfg *config.Config, f *reader.CheckFindings) error {
-	samples, err := db.QueryLatestSamples(ctx, fieldnames.NVSwitchTemp)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.NVSwitchTemp, reader.CoverageOptional)
 	if err != nil {
 		return fmt.Errorf("query NVSWITCH_TEMP: %w", err)
 	}
@@ -133,8 +141,8 @@ func (r *ThermalReader) checkNVSwitchTemp(ctx context.Context, db *store.DB, cfg
 	return nil
 }
 
-func getLatestTemp(ctx context.Context, db *store.DB, gpu int) string {
-	samples, err := db.QuerySamples(ctx, fieldnames.GPUTemp, gpu, time.Time{})
+func getLatestTemp(ctx context.Context, db *store.DB, gpu int, since time.Time) string {
+	samples, err := db.QuerySamples(ctx, fieldnames.GPUTemp, gpu, since)
 	if err != nil || len(samples) == 0 {
 		return ""
 	}

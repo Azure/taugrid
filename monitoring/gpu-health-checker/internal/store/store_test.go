@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Azure/taugrid/monitoring/gpu-health-checker/internal/fieldnames"
 )
 
 func tempDB(t *testing.T) *DB {
@@ -361,5 +363,85 @@ func TestDBNotExist(t *testing.T) {
 	_, err := Open(path)
 	if err != nil {
 		t.Logf("expected-ish error for missing parent dir: %v", err)
+	}
+}
+
+func TestQueryLatestSamplesSince(t *testing.T) {
+	db := tempDB(t)
+	ctx := context.Background()
+
+	if err := db.InsertSamples([]Sample{
+		{Timestamp: 100, GPU: 0, Field: "GPU_TEMP", Value: 50},
+		{Timestamp: 300, GPU: 0, Field: "GPU_TEMP", Value: 55},
+		{Timestamp: 100, GPU: 1, Field: "GPU_TEMP", Value: 52},
+		{Timestamp: 200, GPU: 2, Field: "GPU_TEMP", Value: 60},
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	fresh, err := db.QueryLatestSamplesSince(ctx, "GPU_TEMP", time.Unix(200, 0))
+	if err != nil {
+		t.Fatalf("query since: %v", err)
+	}
+	if len(fresh) != 2 {
+		t.Fatalf("expected 2 fresh samples, got %d (%v)", len(fresh), fresh)
+	}
+	if fresh[0].GPU != 0 || fresh[0].Value != 55 {
+		t.Errorf("first sample: got %+v, want GPU 0 value 55", fresh[0])
+	}
+	if fresh[1].GPU != 2 || fresh[1].Value != 60 {
+		t.Errorf("second sample: got %+v, want GPU 2 value 60", fresh[1])
+	}
+
+	all, err := db.QueryLatestSamplesSince(ctx, "GPU_TEMP", time.Time{})
+	if err != nil {
+		t.Fatalf("query unbounded: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("expected 3 unbounded samples, got %d", len(all))
+	}
+}
+
+func TestLatestCounterTimestampsByGPU(t *testing.T) {
+	db := tempDB(t)
+	ctx := context.Background()
+
+	empty, err := db.LatestCounterTimestampsByGPU(ctx, fieldnames.LinkStatusFields())
+	if err != nil {
+		t.Fatalf("empty query: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("expected empty map, got %v", empty)
+	}
+
+	if err := db.InsertSamples([]Sample{
+		{Timestamp: 100, GPU: 0, Field: fieldnames.GPUTemp, Value: 50},
+		{Timestamp: 300, GPU: 0, Field: fieldnames.PowerUsage, Value: 200},
+		{Timestamp: 150, GPU: 1, Field: fieldnames.GPUTemp, Value: 52},
+		{Timestamp: 300, GPU: 1, Field: fieldnames.NVLinkActiveLinks, Value: 18},
+		{Timestamp: 300, GPU: 1, Field: fieldnames.NVLinkTotalLinks, Value: 18},
+		{Timestamp: 400, GPU: -1, Field: fieldnames.NVSwitchActiveLinks, Value: 18},
+		{Timestamp: 500, GPU: -2, Field: fieldnames.NVSwitchTotalLinks, Value: 18},
+	}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	got, err := db.LatestCounterTimestampsByGPU(ctx, fieldnames.LinkStatusFields())
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 GPU timestamps, got %v", got)
+	}
+	if got[0] != 300 || got[1] != 150 {
+		t.Errorf("got %v, want map[0:300 1:150]", got)
+	}
+
+	unfiltered, err := db.LatestCounterTimestampsByGPU(ctx, nil)
+	if err != nil {
+		t.Fatalf("unfiltered query: %v", err)
+	}
+	if unfiltered[1] != 300 {
+		t.Errorf("unfiltered GPU 1: got %d, want 300", unfiltered[1])
 	}
 }

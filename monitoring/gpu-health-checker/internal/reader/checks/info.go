@@ -17,7 +17,7 @@ type InfoReader struct{}
 func (r *InfoReader) Name() string { return "info" }
 
 func (r *InfoReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) (reader.Result, error) {
-	return reader.RunChecks(db, cfg, reader.ReadParams{
+	return reader.RunChecks(ctx, db, cfg, reader.ReadParams{
 		Name:    "info",
 		Enabled: cfg.Checks.Info.Enabled,
 		Checks: func(f *reader.CheckFindings) []func() error {

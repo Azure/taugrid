@@ -33,7 +33,7 @@ var throttleReasonNames = map[uint64]string{
 }
 
 func (r *ClocksReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) (reader.Result, error) {
-	return reader.RunChecks(db, cfg, reader.ReadParams{
+	return reader.RunChecks(ctx, db, cfg, reader.ReadParams{
 		Name:    "clocks",
 		Enabled: cfg.Checks.Clocks.Enabled,
 		Checks: func(f *reader.CheckFindings) []func() error {
@@ -47,7 +47,7 @@ func (r *ClocksReader) Read(ctx context.Context, db *store.DB, cfg *config.Confi
 }
 
 func (r *ClocksReader) checkThrottleReasons(ctx context.Context, db *store.DB, f *reader.CheckFindings) error {
-	samples, err := db.QueryLatestSamples(ctx, fieldnames.ClockThrottleReasons)
+	samples, err := f.QueryLatestFreshSamples(ctx, db, fieldnames.ClockThrottleReasons, reader.CoverageRequired)
 	if err != nil {
 		return fmt.Errorf("query CLOCK_THROTTLE_REASONS: %w", err)
 	}

@@ -19,7 +19,7 @@ type XIDReader struct{}
 func (r *XIDReader) Name() string { return "xid" }
 
 func (r *XIDReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) (reader.Result, error) {
-	return reader.RunChecks(db, cfg, reader.ReadParams{
+	return reader.RunChecks(ctx, db, cfg, reader.ReadParams{
 		Name:    "xid",
 		Enabled: cfg.Checks.XID.Enabled,
 		Checks: func(f *reader.CheckFindings) []func() error {

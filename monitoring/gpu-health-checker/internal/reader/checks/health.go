@@ -18,7 +18,7 @@ type HealthReader struct{}
 func (r *HealthReader) Name() string { return "health" }
 
 func (r *HealthReader) Read(ctx context.Context, db *store.DB, cfg *config.Config) (reader.Result, error) {
-	return reader.RunChecks(db, cfg, reader.ReadParams{
+	return reader.RunChecks(ctx, db, cfg, reader.ReadParams{
 		Name:    "health",
 		Enabled: cfg.Checks.Health.Enabled,
 		Checks: func(f *reader.CheckFindings) []func() error {
